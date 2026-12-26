@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { posted_cells } from './helpers/row-page';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as vscode from 'vscode';
 import type { ExtensionContext } from 'vscode';
@@ -19,6 +20,7 @@ import { create_memento_file_state_store } from './helpers/memento-file-state';
 import type { HostMessage, PerFileState, SheetViewRecord } from '../types';
 import type { DataSource, RawColumnWindow, RowWindow, WorkbookMeta } from '../data-source/interface';
 import { read_source_raw_columns_async } from '../data-source/interface';
+import { CsvDataSource } from '../data-source/csv-source';
 import { versioned_state_store } from './helpers/versioned-state-store';
 import * as vscode_mock from './mocks/vscode';
 import { fake_viewer_host } from './mocks/host-ports';
@@ -5037,15 +5039,7 @@ describe('CSV edit sessions', () => {
             requestId: 'natural',
             generation: ready_snapshot.generation,
         });
-        expect(panel.__messages).toContainEqual(expect.objectContaining({
-            type: 'rowData',
-            requestId: 'natural',
-            rows: [
-                [expect.objectContaining({ raw: 'c' })],
-                [expect.objectContaining({ raw: 'a' })],
-                [expect.objectContaining({ raw: 'b' })],
-            ],
-        }));
+        expect(posted_cells(panel.__messages, 'natural').map((row) => row[0]?.raw)).toEqual(['c', 'a', 'b']);
     });
 
     it('reconciles a superseded durable transform when newer Cancel persistence fails', async () => {
@@ -5146,15 +5140,7 @@ describe('CSV edit sessions', () => {
             requestId: 'converged-rows',
             generation: converged.generation,
         });
-        expect(panel.__messages).toContainEqual(expect.objectContaining({
-            type: 'rowData',
-            requestId: 'converged-rows',
-            rows: [
-                [expect.objectContaining({ raw: 'a' })],
-                [expect.objectContaining({ raw: 'b' })],
-                [expect.objectContaining({ raw: 'c' })],
-            ],
-        }));
+        expect(posted_cells(panel.__messages, 'converged-rows').map((row) => row[0]?.raw)).toEqual(['a', 'b', 'c']);
         // Each request is settled once. A at Cancel-B's takeover; Cancel-B only after
         // the reconciliation, carrying what it installed and that A committed it, so a
         // window can record A's step without waiting for the snapshot (plan I3).
@@ -5286,15 +5272,7 @@ describe('CSV edit sessions', () => {
             requestId: 'natural-after-clear',
             generation: reconciled.generation,
         });
-        expect(retaining.__messages).toContainEqual(expect.objectContaining({
-            type: 'rowData',
-            requestId: 'natural-after-clear',
-            rows: [
-                [expect.objectContaining({ raw: 'c' })],
-                [expect.objectContaining({ raw: 'a' })],
-                [expect.objectContaining({ raw: 'b' })],
-            ],
-        }));
+        expect(posted_cells(retaining.__messages, 'natural-after-clear').map((row) => row[0]?.raw)).toEqual(['c', 'a', 'b']);
     });
 
     it('revalidates durable state before installing a ready transform', async () => {
@@ -5358,15 +5336,7 @@ describe('CSV edit sessions', () => {
             requestId: 'stable-natural',
             generation: settled.generation,
         });
-        expect(retaining.__messages).toContainEqual(expect.objectContaining({
-            type: 'rowData',
-            requestId: 'stable-natural',
-            rows: [
-                [expect.objectContaining({ raw: 'c' })],
-                [expect.objectContaining({ raw: 'a' })],
-                [expect.objectContaining({ raw: 'b' })],
-            ],
-        }));
+        expect(posted_cells(retaining.__messages, 'stable-natural').map((row) => row[0]?.raw)).toEqual(['c', 'a', 'b']);
     });
 
     it('rebases ready after source replacement cancels transform reconciliation', async () => {
@@ -5376,20 +5346,7 @@ describe('CSV edit sessions', () => {
             filters: [],
             schema: '["Sheet1",1,["h"]]',
         };
-        const versioned = state_store({ transforms: [saved_transform] });
-        const ready_read_started = deferred();
-        let signal_ready_read = false;
-        const store: FileStateStore = {
-            ...versioned.store,
-            async read(path) {
-                const snapshot = await versioned.store.read(path);
-                if (signal_ready_read) {
-                    signal_ready_read = false;
-                    ready_read_started.resolve();
-                }
-                return snapshot;
-            },
-        };
+        const { store } = state_store({ transforms: [saved_transform] });
         let bytes = enc.encode('h\nc\na\nb\n');
         vscode_mock.__setReadFileImplementation(async () => bytes);
         vscode_mock.__setStatImplementation(async () => ({ size: bytes.byteLength, mtime: 1 }));
@@ -5398,13 +5355,27 @@ describe('CSV edit sessions', () => {
         const before = latest_snapshot(panel);
 
         panel.__messages.length = 0;
-        signal_ready_read = true;
-        const ready = panel.__receive({ type: 'ready' });
-        await ready_read_started.promise;
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        bytes = enc.encode('h\nz\ny\nx\n');
-        await vscode_mock.__getActiveWatchers()[0].__fireChange(uri(file_path) as never);
-        await ready;
+        // Hold the read of the sorted column, so the file changes while the
+        // saved sort is still being prepared.
+        const read_started = deferred();
+        const release_read = deferred();
+        (CsvDataSource.prototype as DataSource).read_raw_columns_async = async function (
+            ...[sheet, start, count, columns]
+        ) {
+            read_started.resolve();
+            await release_read.promise;
+            return this.read_columns!(sheet, start, count, columns);
+        };
+        try {
+            const ready = panel.__receive({ type: 'ready' });
+            await read_started.promise;
+            bytes = enc.encode('h\nz\ny\nx\n');
+            await vscode_mock.__getActiveWatchers()[0].__fireChange(uri(file_path) as never);
+            release_read.resolve();
+            await ready;
+        } finally {
+            delete (CsvDataSource.prototype as DataSource).read_raw_columns_async;
+        }
 
         const rebased = latest_snapshot(panel);
         expect(rebased.sourceGeneration).toBeGreaterThan(before.sourceGeneration);
@@ -5416,15 +5387,7 @@ describe('CSV edit sessions', () => {
             requestId: 'rebased-sorted',
             generation: rebased.generation,
         });
-        expect(panel.__messages).toContainEqual(expect.objectContaining({
-            type: 'rowData',
-            requestId: 'rebased-sorted',
-            rows: [
-                [expect.objectContaining({ raw: 'x' })],
-                [expect.objectContaining({ raw: 'y' })],
-                [expect.objectContaining({ raw: 'z' })],
-            ],
-        }));
+        expect(posted_cells(panel.__messages, 'rebased-sorted').map((row) => row[0]?.raw)).toEqual(['x', 'y', 'z']);
 
         const delivered_generation = rebased.sourceGeneration;
         bytes = enc.encode('h\nq\np\no\n');
@@ -5642,7 +5605,7 @@ describe('CSV edit sessions', () => {
         expect(cleanup_commits).toBe(17);
         expect(versioned.get_state(file_path).transforms).toEqual([invalid]);
         expect(error).toHaveBeenCalledWith(
-            'Frames state kept changing during ready; using retained state',
+            'Table viewer state kept changing during ready; using retained state',
         );
     });
 
@@ -6081,15 +6044,8 @@ describe('CSV edit sessions', () => {
             type: 'requestRows', sheetIndex: 0, startRow: 0, count: 3,
             requestId: 'owner-sorted-rows', generation: applied.generation,
         });
-        const rows = panel.__messages.find((message) => (
-            typeof message === 'object'
-            && message !== null
-            && 'type' in message
-            && message.type === 'rowData'
-            && 'requestId' in message
-            && message.requestId === 'owner-sorted-rows'
-        )) as { rows: Array<Array<{ raw: string }>> };
-        expect(rows.rows.map((row) => row[0].raw)).toEqual(['a', 'b', 'c']);
+        expect(posted_cells(panel.__messages, 'owner-sorted-rows').map((row) => row[0]?.raw))
+            .toEqual(['a', 'b', 'c']);
     });
 
     it('keeps csvEditable true after the owning panel installs a transform', async () => {
@@ -6349,12 +6305,7 @@ describe('CSV edit sessions', () => {
             return panel.__receive({
                 type: 'requestRows', sheetIndex: 0, startRow: 0, count: 3,
                 requestId: request_id, generation,
-            }).then(() => {
-                const rows = panel.__messages.find((message: any) => (
-                    message?.type === 'rowData' && message.requestId === request_id
-                )) as { rows: Array<Array<{ raw: string }>> };
-                return rows.rows.map((row) => row[0].raw);
-            });
+            }).then(() => posted_cells(panel.__messages, request_id).map((row) => row[0]?.raw));
         }
 
         const before = await displayed_rows('sorted-before-edit', applied.generation);
@@ -6960,9 +6911,7 @@ describe('CSV edit sessions', () => {
         const natural = await reopened.__receive({
             type: 'requestRows', sheetIndex: 0, startRow: 0, count: 3,
             requestId: 'before-sibling-commit', generation: rehydrated.generation,
-        }).then(() => (reopened.__messages.find((message: any) => (
-            message?.type === 'rowData' && message.requestId === 'before-sibling-commit'
-        )) as { rows: Array<Array<{ raw: string }>> }).rows.map((row) => row[0].raw));
+        }).then(() => posted_cells(reopened.__messages, 'before-sibling-commit').map((row) => row[0]?.raw));
         expect(natural).toEqual(['c', 'a', 'b']);
 
         commit_read_gate.resolve();
@@ -7005,9 +6954,7 @@ describe('CSV edit sessions', () => {
         const after = await reopened.__receive({
             type: 'requestRows', sheetIndex: 0, startRow: 0, count: 3,
             requestId: 'after-sibling-commit', generation: rehydrated.generation,
-        }).then(() => (reopened.__messages.find((message: any) => (
-            message?.type === 'rowData' && message.requestId === 'after-sibling-commit'
-        )) as { rows: Array<Array<{ raw: string }>> }).rows.map((row) => row[0].raw));
+        }).then(() => posted_cells(reopened.__messages, 'after-sibling-commit').map((row) => row[0]?.raw));
         expect(after).toEqual(natural);
         expect(sheet_cells(latest_snapshot(reopened).state.pendingEdits)).toMatchObject(pendingEdits);
     });
@@ -7331,9 +7278,7 @@ describe('CSV edit sessions', () => {
                 type: 'requestRows', sheetIndex: 0, startRow: 0, count: 3,
                 requestId, generation: latest_snapshot(reopened).generation,
             });
-            return (reopened.__messages.find((message: any) => (
-                message?.type === 'rowData' && message.requestId === requestId
-            )) as { rows: Array<Array<{ raw: string }>> }).rows.map((row) => row[0].raw);
+            return posted_cells(reopened.__messages, requestId).map((row) => row[0]?.raw);
         };
         const at_session_start = await rows('at-session-start');
 
@@ -7635,9 +7580,7 @@ describe('CSV edit sessions', () => {
             return panel.__receive({
                 type: 'requestRows', sheetIndex: 0, startRow: 0, count: 3,
                 requestId: request_id, generation,
-            }).then(() => (panel.__messages.find((message: any) => (
-                message?.type === 'rowData' && message.requestId === request_id
-            )) as { rows: Array<Array<{ raw: string }>> }).rows.map((row) => row[0].raw));
+            }).then(() => posted_cells(panel.__messages, request_id).map((row) => row[0]?.raw));
         }
 
         /** The restore the webview's effect sends for whatever rules it was given. */
@@ -8472,15 +8415,7 @@ describe('CSV edit sessions', () => {
             type: 'requestRows', sheetIndex: 0, startRow: 0, count: 3,
             requestId: 'natural-owned-rows', generation: remounted.generation,
         });
-        expect(owner.__messages).toContainEqual(expect.objectContaining({
-            type: 'rowData',
-            requestId: 'natural-owned-rows',
-            rows: [
-                [expect.objectContaining({ raw: 'c' })],
-                [expect.objectContaining({ raw: 'a' })],
-                [expect.objectContaining({ raw: 'b' })],
-            ],
-        }));
+        expect(posted_cells(owner.__messages, 'natural-owned-rows').map((row) => row[0]?.raw)).toEqual(['c', 'a', 'b']);
 
         await owner.__receive({
             type: 'saveCsv',
@@ -8536,15 +8471,7 @@ describe('CSV edit sessions', () => {
             type: 'requestRows', sheetIndex: 0, startRow: 0, count: 3,
             requestId: 'owner-sorted-before-save', generation: applied.generation,
         });
-        const rows = owner.__messages.find((message) => (
-            typeof message === 'object'
-            && message !== null
-            && 'type' in message
-            && message.type === 'rowData'
-            && 'requestId' in message
-            && message.requestId === 'owner-sorted-before-save'
-        )) as { rows: Array<Array<{ raw: string }>> };
-        expect(rows.rows.map((row) => row[0].raw)).toEqual(['a', 'b', 'c']);
+        expect(posted_cells(owner.__messages, 'owner-sorted-before-save').map((row) => row[0]?.raw)).toEqual(['a', 'b', 'c']);
 
         // Source row 0 ('c'), which the sort moved to display row 2.
         await owner.__receive({
@@ -9989,15 +9916,7 @@ describe('CSV edit sessions', () => {
             requestId: 'natural-preview-rows',
             generation: snapshot.generation,
         });
-        const rows = panel.__messages.find((message) => (
-            typeof message === 'object'
-            && message !== null
-            && 'type' in message
-            && message.type === 'rowData'
-            && 'requestId' in message
-            && message.requestId === 'natural-preview-rows'
-        )) as { rows: Array<Array<{ raw: string }>> };
-        expect(rows.rows.map((row) => row[0].raw)).toEqual(['c', 'a', 'b']);
+        expect(posted_cells(panel.__messages, 'natural-preview-rows').map((row) => row[0]?.raw)).toEqual(['c', 'a', 'b']);
     });
 
     it('continues to apply transforms for a normal table profile', async () => {
@@ -10043,15 +9962,7 @@ describe('CSV edit sessions', () => {
             requestId: 'sorted-table-rows',
             generation: applied.generation,
         });
-        const rows = panel.__messages.find((message) => (
-            typeof message === 'object'
-            && message !== null
-            && 'type' in message
-            && message.type === 'rowData'
-            && 'requestId' in message
-            && message.requestId === 'sorted-table-rows'
-        )) as { rows: Array<Array<{ raw: string }>> };
-        expect(rows.rows.map((row) => row[0].raw)).toEqual(['a', 'b', 'c']);
+        expect(posted_cells(panel.__messages, 'sorted-table-rows').map((row) => row[0]?.raw)).toEqual(['a', 'b', 'c']);
     });
 
     it('fences preview-originated source messages until the current adoption is ACKed', async () => {
@@ -10133,7 +10044,7 @@ describe('CSV edit sessions', () => {
             { type: 'editSessionResult', sheetIndex: 0, granted: false },
         ]);
         expect(warning_spy).not.toHaveBeenCalledWith(
-            'This file is already being edited in another Frames tab.'
+            'This file is already being edited in another Table Viewer tab.'
         );
     });
 });

@@ -3,6 +3,7 @@ import { get_raw_cell_text } from '../cell-display';
 import { rich_text_has_styles, type RichText } from '../cell-content';
 import { cell_edit_base, literal_equals_intent } from '../cell-edit-model';
 import type { RenderedCell } from '../data-source/interface';
+import type { LoadedRow } from '../row-page-codec';
 import type { DisplayRowInterval } from '../types';
 import { xlsx_edit_writes_formula } from '../xlsx-cell-value';
 import type { MergeIndex } from './merge-index';
@@ -258,7 +259,7 @@ export function copied_literal(
  */
 export function format_selection_tsv(
     selection: CopySelection,
-    get_row: (row: number) => (RenderedCell | null)[] | undefined,
+    get_row: (row: number) => LoadedRow | undefined,
     merge_index: MergeIndex,
     formatting: CopyFormatting,
     max_rows: number = DEFAULT_MAX_ROWS,
@@ -301,7 +302,7 @@ export function format_selection_tsv(
                 cells.push('');
                 continue;
             }
-            const cell = row[source_column] ?? null;
+            const cell = row.cell(source_column) ?? null;
             if (cell === null) {
                 cells.push('');
                 continue;

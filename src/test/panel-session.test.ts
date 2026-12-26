@@ -597,6 +597,24 @@ describe('PanelSession lifecycle and reliable snapshot transport', () => {
         expect(scheduler.pending().map(({ delay }) => delay)).toEqual([100]);
     });
 
+    it('sends a source that was taken away to nobody but a receiver that reloads', async () => {
+        const { session, scheduler, posted } = make_session();
+        session.ready();
+        session.replace_adoption(adoption());
+        await settle();
+        expect(posted).toHaveLength(1);
+        // Its reply is still out.
+        session.withdraw_current();
+        expect(scheduler.pending()).toEqual([]);
+        ack(session, snapshot(posted));
+        session.wake_delivery();
+        await settle();
+        expect(posted).toHaveLength(1);
+        session.ready();
+        await settle();
+        expect(posted).toHaveLength(2);
+    });
+
     it('retransmits after a lost ACK, enters dormant probing, and wakes a new burst', async () => {
         const { session, posted, scheduler } = make_session({
             responses: [true, true, false, false],

@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 import '../webview/glide-data-grid/test/vitest.setup';
+import { pack_row_page } from '../row-page-codec';
 import React, { act } from 'react';
 import { cleanup, fireEvent, render } from '@testing-library/react';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { RowWindow } from '../data-source/interface';
 import { XlsxDataSource } from '../data-source/xlsx-source';
 import { CompactSelection } from '../webview/glide-data-grid';
 import { ZipPackage } from '../zip-package';
@@ -18,7 +20,7 @@ import { replay_grid_links } from '../webview/cut-links';
 const ctx = vi.hoisted(() => ({
     props: null as null | Record<string, any>,
     warnings: [] as string[],
-    read: null as null | ((start: number, count: number) => unknown[]),
+    read: null as null | ((start: number, count: number) => RowWindow['rows']),
 }));
 vi.mock('../webview/glide-data-grid/common/resize-detector', () => ({
     useResizeDetector: () => ({ ref: undefined, width: 900, height: 540 }),
@@ -95,7 +97,7 @@ describe('the grid shows and copies a one-cell range link\'s label', () => {
                 data: {
                     ...message,
                     type: 'rowData',
-                    rows,
+                    rows: pack_row_page(rows),
                     sourceRows: rows.map((_, i) => i + message.startRow),
                 },
             })));

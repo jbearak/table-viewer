@@ -1,7 +1,6 @@
-import * as fs from 'node:fs';
-import type { ParquetReader } from 'pqparser';
-import { openParquetFile } from 'pqparser/node';
+import { ParquetReader } from 'pqparser';
 import { assert_value_label_limits } from './table-reader-source';
+import { ParquetFileReads } from './parquet-file-reads';
 import {
     ParquetReaderSource,
     assert_parquet_footer_length,
@@ -14,26 +13,20 @@ import { open_file_source, type ObservedFileSource, type SourceFile } from './so
 
 export type ObservedFileParquetSource = ObservedFileSource<FileParquetDataSource>;
 
-/** The file's last 8 bytes, read through its descriptor. */
-function read_tail(fd: number): { tail: Uint8Array; size: number } {
-    const size = fs.fstatSync(fd).size;
-    const tail = new Uint8Array(Math.min(8, size));
-    if (tail.length > 0) fs.readSync(fd, tail, 0, tail.length, size - tail.length);
-    return { tail, size };
-}
-
 /**
  * Parquet source for a file on disk. The reader reads through the
- * descriptor this source holds, page by page as windows need them, and the
- * source hashes the same descriptor, when it opens or later.
+ * descriptor this source holds, the pages each window needs together (see
+ * `ParquetFileReads`), and the source hashes the same descriptor, when
+ * it opens or later.
  */
 export class FileParquetDataSource extends ParquetReaderSource {
     private constructor(
         reader: ParquetReader,
         private readonly file: SourceFile | null,
         private readonly options: ParquetSourceOptions,
+        reads: ParquetFileReads,
     ) {
-        super(reader);
+        super(reader, reads);
     }
 
     protected override assert_source_current(): void {
@@ -54,9 +47,9 @@ export class FileParquetDataSource extends ParquetReaderSource {
      * `SourceFileChangedError`.
      */
     protected override reopen_reader(): ParquetReader | undefined {
-        if (this.file === null) return undefined;
+        if (this.file === null || this.reads === undefined) return undefined;
         this.file.assert_unchanged();
-        const reader = openParquetFile(this.file.descriptor, parquet_reader_options(this.options));
+        const reader = new ParquetReader(this.reads.read, this.reads.size, parquet_reader_options(this.options));
         try {
             this.file.assert_unchanged();
         } catch (error) {
@@ -81,9 +74,9 @@ export class FileParquetDataSource extends ParquetReaderSource {
     ): Promise<ObservedFileParquetSource> {
         try {
             return await open_file_source(file_path, 'Parquet', include_digest, is_cancelled, (file) => {
-                const { tail, size } = read_tail(file.descriptor);
-                assert_parquet_footer_length(tail, size);
-                const reader = openParquetFile(file.descriptor, parquet_reader_options(options));
+                const reads = new ParquetFileReads(file.descriptor, file.size);
+                assert_parquet_footer_length(reads.tail(), reads.size);
+                const reader = new ParquetReader(reads.read, reads.size, parquet_reader_options(options));
                 try {
                     assert_parquet_limits(reader);
                     assert_value_label_limits(
@@ -91,7 +84,8 @@ export class FileParquetDataSource extends ParquetReaderSource {
                         reader.variables.filter((variable) => variable.columnKind !== null),
                         'Parquet',
                     );
-                    return new FileParquetDataSource(reader, file, options);
+                    reads.map_pages(reader.info.footerBytes);
+                    return new FileParquetDataSource(reader, file, options, reads);
                 } catch (error) {
                     reader.close();
                     throw error;

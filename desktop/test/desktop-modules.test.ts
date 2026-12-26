@@ -74,7 +74,7 @@ import {
 } from '../main/windows-file-associations';
 
 describe('portable Windows file associations', () => {
-    const executable = 'C:\\Tools\\Frames Portable.exe';
+    const executable = 'C:\\Tools\\Table Viewer Portable.exe';
 
     it('registers every supported extension without replacing its default handler', () => {
         const commands = portable_file_association_commands(executable);
@@ -384,19 +384,19 @@ describe('open dialog directory', () => {
         fs.rmSync(dir, { recursive: true, force: true });
     });
 
-    it('returns the remembered directory when it still exists', () => {
-        expect(open_dialog_directory(dir)).toBe(dir);
+    it('returns the remembered directory when it still exists', async () => {
+        expect(await open_dialog_directory(dir)).toBe(dir);
     });
 
-    it('prefers a nearby file parent and falls back when that parent is missing', () => {
+    it('prefers a nearby file parent and falls back when that parent is missing', async () => {
         const nearby = path.join(dir, 'nearby');
         fs.mkdirSync(nearby);
-        expect(open_dialog_directory(dir, path.join(nearby, 'old.csv'))).toBe(nearby);
-        expect(open_dialog_directory(dir, path.join(dir, 'missing', 'old.csv'))).toBe(dir);
+        expect(await open_dialog_directory(dir, path.join(nearby, 'old.csv'))).toBe(nearby);
+        expect(await open_dialog_directory(dir, path.join(dir, 'missing', 'old.csv'))).toBe(dir);
     });
 
-    it('ignores a stale remembered directory and derives the selected directory', () => {
-        expect(open_dialog_directory(path.join(dir, 'gone'))).toBeUndefined();
+    it('ignores a stale remembered directory and derives the selected directory', async () => {
+        expect(await open_dialog_directory(path.join(dir, 'gone'))).toBeUndefined();
         expect(selected_file_directory([path.join(dir, 'chosen.csv')])).toBe(dir);
         expect(selected_file_directory(['', path.join(dir, 'chosen.csv')])).toBe(dir);
         expect(selected_file_directory([])).toBeUndefined();

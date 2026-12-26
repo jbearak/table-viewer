@@ -1,5 +1,5 @@
-// A large XLSX save rebuilds the workbook on a worker thread, so the main
-// process keeps running while it does.
+// A large XLSX workbook is parsed, and rebuilt by a save, on a worker thread,
+// so the main process keeps running while it is.
 //
 // No menu is used and nothing depends on the window holding OS focus.
 import * as fs from 'fs';
@@ -32,7 +32,7 @@ test.afterEach(async () => {
 
 const cell = (column: number, row: number) => page.locator(`#glide-cell-${column}-${row}`);
 
-test('a large XLSX save writes the workbook on a worker thread', async () => {
+test('a large XLSX workbook opens and saves on worker threads', async () => {
     test.setTimeout(240_000);
     const file = path.join(root, 'large.xlsx');
     const rows: string[] = [];
@@ -41,9 +41,11 @@ test('a large XLSX save writes the workbook on a worker thread', async () => {
             + `<c r="B${r}"><v>${r}</v></c><c r="C${r}" t="inlineStr"><is><t>c${r}</t></is></c>`
             + `<c r="D${r}"><v>${r * 0.5}</v></c><c r="E${r}" t="inlineStr"><is><t>note ${r % 997}</t></is></c></row>`);
     }
-    fs.writeFileSync(file, build_fixture_xlsx({
-        sheets: [{ name: 'Sheet1', body: `<sheetData>${rows.join('')}</sheetData>` }],
-    }));
+    const workbook = () => build_fixture_xlsx({
+        // With its size stated, its first rows are shown while the rest is read.
+        sheets: [{ name: 'Sheet1', body: `<dimension ref="A1:E${ROWS}"/><sheetData>${rows.join('')}</sheetData>` }],
+    });
+    fs.writeFileSync(file, workbook());
 
     app = await launch_app(isolated_user_data('tv-xlsx-save-worker-data-'), [file]);
     let stderr = '';
@@ -53,6 +55,8 @@ test('a large XLSX save writes the workbook on a worker thread', async () => {
         { timeout: 60_000 },
     ).toBe(1);
     page = app.windows().find((candidate) => candidate.url().startsWith(VIEWER_URL_PREFIX))!;
+    // Short of the test's own limit, so that a click that hangs says which one.
+    page.setDefaultTimeout(60_000);
     await page.locator(GRID_CANVAS).first().waitFor({ state: 'visible', timeout: 120_000 });
     await expect(cell(1, 0)).toHaveText('n1', { timeout: 120_000 });
     await expect(cell(1, 0)).toHaveAttribute('aria-readonly', 'false', { timeout: 120_000 });
@@ -109,4 +113,14 @@ test('a large XLSX save writes the workbook on a worker thread', async () => {
         const { data } = await parse_xlsx(new Uint8Array(fs.readFileSync(file)));
         return [data.sheets[0]!.rows[0]![0]!.raw, data.sheets[0]!.rows[ROWS - 1]![0]!.raw, data.sheets[0]!.rows.length];
     }, { timeout: 60_000 }).toEqual([saved, `n${ROWS}`, ROWS]);
+
+    // Another program's change is parsed on a worker as well.
+    rows[0] = rows[0]!.replace('n1', 'from outside');
+    fs.writeFileSync(file, workbook());
+    await expect(cell(1, 0)).toHaveText('from outside', { timeout: 60_000 });
+    expect(await app.evaluate(() => (globalThis as unknown as { __xlsx_save_probe: { workers: string[] } })
+        .__xlsx_save_probe.workers.filter((script) => script.endsWith('xlsx-workbook-open-worker.js')).length))
+        .toBeGreaterThan(0);
+    // Neither at launch nor since.
+    expect(stderr).not.toContain('The XLSX open worker failed');
 });

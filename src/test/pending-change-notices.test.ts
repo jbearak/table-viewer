@@ -1,4 +1,4 @@
-// Pending-change notices (ADR 0006): before Save, Frames speaks only
+// Pending-change notices (ADR 0006): before Save, Table Viewer speaks only
 // about what the grid can't show. Plain input, plain output: no App render.
 import { describe, expect, it } from 'vitest';
 import type {
@@ -263,7 +263,7 @@ describe('pending_change_notices', () => {
         })));
         expect(kinds(ranged_first)).toEqual(['saveRefusal', 'changedRanges']);
         expect(ranged_first[0]!.sentences).toEqual([
-            "Frames can't adjust 1 formula for these row and column changes, so Save will refuse it. "
+            "Table Viewer can't adjust 1 formula for these row and column changes, so Save will refuse it. "
                 + 'Undo the change, or edit it.',
         ]);
         expect(ranged_first[0]!.formulas).toBeUndefined();
@@ -374,7 +374,7 @@ describe('pending_change_notices', () => {
             severity: 'refusal',
             sentences: [
                 'Moving these rows would split the conditional formatting on B2:B500 into more than 64 rules. Save will refuse it.',
-                "Frames can't adjust 1 formula for these row and column changes, so Save will refuse it. "
+                "Table Viewer can't adjust 1 formula for these row and column changes, so Save will refuse it. "
                     + 'Undo the change, or edit it.',
             ],
         });
@@ -387,7 +387,7 @@ describe('pending_change_notices', () => {
         const notices = pending_change_notices(with_review(null));
         expect(kinds(notices)).toEqual(['formulaCheckFailed']);
         expect(notices[0]!.sentences).toEqual([
-            "Frames couldn't check what these row and column changes do to formulas.",
+            "Table Viewer couldn't check what these row and column changes do to formulas.",
         ]);
     });
 
@@ -430,14 +430,14 @@ describe('pending_change_notices', () => {
             expect(notice.formulas!.items[5]!.goTo.intent).toEqual({ kind: 'goToCell', sheetIndex: 1, row: 0, column: 0 });
         });
 
-        it('says which ones might show an error, since Frames cannot calculate them', () => {
+        it('says which ones might show an error, since Table Viewer cannot calculate them', () => {
             const notice = notice_for([
                 dependent(5),
                 dependent(1, { sheetIndex: 1, column: 0, formula: '=ROUND(Data!D6,2)', written: '=ROUND(Data!D6,2)', result: 'unchecked' }),
             ]);
             expect(notice.sentences.slice(1)).toEqual([
                 '1 more formula uses their results and will show #REF! too.',
-                "Frames can't calculate 1 more formula that uses their results, so it might show an error too.",
+                "Table Viewer can't calculate 1 more formula that uses their results, so it might show an error too.",
                 'Restore the column, or undo, to keep them working.',
             ]);
             expect(notice.formulas!.items.at(-1)!.note).toBe('Might show an error');
@@ -445,7 +445,7 @@ describe('pending_change_notices', () => {
                 totals: { deleted: 4, deletedCaught: 0, changedRanges: 0, unadjustable: 0, refDependents: 0, uncheckedDependents: 3 },
             });
             expect(several.sentences[1]).toBe(
-                "Frames can't calculate 3 more formulas that use their results, so they might show errors too.");
+                "Table Viewer can't calculate 3 more formulas that use their results, so they might show errors too.");
         });
 
         it('speaks of one broken formula as it, and counts dependents past the cap', () => {
@@ -476,7 +476,7 @@ describe('pending_change_notices', () => {
             });
             expect(pending_change_notices(input([dependent(5)]))).toEqual([]);
             expect(kinds(pending_change_notices(input([dependent(5), dependent(6)])))).toEqual(['deletedReferences']);
-            // The same cell, now one Frames can't calculate.
+            // The same cell, now one Table Viewer can't calculate.
             expect(kinds(pending_change_notices(input([dependent(5, { result: 'unchecked' })]))))
                 .toEqual(['deletedReferences']);
         });
@@ -620,7 +620,7 @@ describe('conflict notices', () => {
             status: 'Checking formulas…',
             sentences: [
                 'Data changed on disk after you inserted, deleted, or moved rows or columns.',
-                "Frames can't tell where those changes belong in the new version.",
+                "Table Viewer can't tell where those changes belong in the new version.",
             ],
         });
         expect(notice!.actions.map((action) => [action.label, action.disabled ?? false])).toEqual([
@@ -707,7 +707,7 @@ describe('conflict notices', () => {
         expect(notice).toMatchObject({
             kind: 'pendingRowConflict',
             sentences: [
-                'A row to be removed was saved by an older version of Frames, '
+                'A row to be removed was saved by an older version of Table Viewer, '
                     + "and what it recorded can't show that the row is safe to remove.",
             ],
         });

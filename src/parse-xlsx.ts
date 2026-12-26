@@ -28,14 +28,18 @@ import {
 } from './xlsx-formula-dependencies';
 import {
     densify,
+    first_formatted_cell,
     make_streaming_sheet,
     packed_has_formatting,
     packed_to_working,
+    render_cell,
     visit_live_records,
+    type FormattedCell,
     type PackedSheet,
     type StreamingSheet,
     type StreamingWorkbook,
 } from './data-source/cell-fill';
+import type { XlsxSavedCell, XlsxSavedSheetCells } from './xlsx-saved-cells';
 import {
     bounded_number_format_code,
 } from './spreadsheet-format';
@@ -238,7 +242,7 @@ function resolve_worksheet_parts(
                 ? `"${other}"`
                 : `"${other}" and "${sheet.name}" (sheet names ignore case)`;
             throw new Error(
-                `This workbook has two sheets named ${named}, so Frames cannot open it safely.`,
+                `This workbook has two sheets named ${named}, so Table Viewer cannot open it safely.`,
             );
         }
         names.set(key, sheet.name);
@@ -256,7 +260,7 @@ function resolve_worksheet_parts(
         if (other !== undefined) {
             throw new Error(
                 `Sheets "${other}" and "${entry.name}" point at the same worksheet part, `
-                + 'so Frames cannot open this workbook safely.',
+                + 'so Table Viewer cannot open this workbook safely.',
             );
         }
         owners.set(key, entry.name);
@@ -285,7 +289,7 @@ function assert_unprefixed_root(xml: string, part: string): void {
         if (xml.slice(at + 1, end).includes(':')) {
             throw new Error(
                 `This workbook writes its ${part} part with a namespace prefix on every `
-                + 'element, which Frames cannot read. Re-saving the file in Excel '
+                + 'element, which Table Viewer cannot read. Re-saving the file in Excel '
                 + 'will normally fix it.',
             );
         }
@@ -328,7 +332,7 @@ function parse_shared_strings(xml: string, compressed_bytes: number): ParsedXlsx
         if (sst.length >= most) {
             throw new Error(
                 `This workbook's shared strings list more than ${most.toLocaleString()} `
-                + 'entries, more than a file its size can hold, so Frames cannot open it safely.',
+                + 'entries, more than a file its size can hold, so Table Viewer cannot open it safely.',
             );
         }
         sst.push(parse_xlsx_string_item(inner));
@@ -351,7 +355,7 @@ export function style_element_counter(what: string): () => void {
         if (count > MAX_STYLE_ELEMENTS) {
             throw new Error(
                 `This workbook's styles list more than ${MAX_STYLE_ELEMENTS.toLocaleString()} `
-                + `${what}, more than Excel allows, so Frames cannot open it safely.`,
+                + `${what}, more than Excel allows, so Table Viewer cannot open it safely.`,
             );
         }
     };
@@ -1398,10 +1402,10 @@ interface OpenedXlsxWorkbook {
     budget: WorkbookBudget;
 }
 
-function open_xlsx_workbook(buffer: Uint8Array): OpenedXlsxWorkbook {
+function open_xlsx_workbook(buffer: Uint8Array | ZipPackage): OpenedXlsxWorkbook {
     let zip: ZipPackage;
     try {
-        zip = ZipPackage.open(buffer);
+        zip = buffer instanceof ZipPackage ? buffer : ZipPackage.open(buffer);
     } catch {
         throw new Error('Not a valid .xlsx file');
     }
@@ -1546,14 +1550,14 @@ function finish_formula_cache(budget: WorkbookBudget, sheet: SheetData | Streami
  * intermediate (CellData|null)[][]. Lets a consumer build its own columnar store
  * directly, eliminating the transient 2x representation peak (Task A7).
  */
-export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<StreamingWorkbook> {
+export async function parse_xlsx_streaming(buffer: Uint8Array | ZipPackage): Promise<StreamingWorkbook> {
     const { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget, names, groups, tables, layout } =
         open_xlsx_workbook(buffer);
 
     const sheets: StreamingSheet[] = [];
     // Computed per sheet rather than over a list of every sheet's working set,
     // so each sheet's cells and merges are released once its store is filled.
-    let has_formatting = false;
+    let formatted_cell: FormattedCell | undefined;
     const three_d: number[][] = [];
     const on_edit: number[][] = [];
 
@@ -1581,7 +1585,10 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
         );
         // The working set holds packed values and decoded text, no view of the part.
         release_bytes(ws_content);
-        has_formatting ||= packed_has_formatting([working]);
+        if (formatted_cell === undefined) {
+            const cell = first_formatted_cell(working);
+            if (cell !== undefined) formatted_cell = { sheetIndex: sheet_index, ...cell };
+        }
         three_d.push(working.three_d_formula_dependencies);
         on_edit.push(working.formula_cache.onEdit);
         const sheet = make_streaming_sheet(
@@ -1611,5 +1618,72 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
         if (layout) first.layout = layout.inputs;
         if (names) first.names = names.graph;
     }
-    return { sheets, hasFormatting: has_formatting, warnings: [] };
+    return {
+        sheets,
+        hasFormatting: formatted_cell !== undefined,
+        ...(formatted_cell === undefined ? {} : { formattedCell: formatted_cell }),
+        warnings: [],
+    };
+}
+
+/**
+ * Literal cells just written to a workbook, as a parse of the whole file reads
+ * them, without reading the worksheets they are in: a literal's value and
+ * style need only the workbook's own tables. `zip` is the written package,
+ * and each `xml` an unprefixed `<c>` of its worksheet, holding no formula.
+ */
+export function parse_written_cells(
+    zip: ZipPackage,
+    worksheets: readonly {
+        readonly path: string;
+        readonly cells: readonly { readonly row: number; readonly col: number; readonly xml: string }[];
+    }[],
+): Pick<XlsxSavedSheetCells, 'extent' | 'cells'>[] {
+    const workbook = get_entry_bytes(zip, '/xl/workbook.xml');
+    if (workbook === null) throw new Error('No workbook data found in .xlsx file');
+    const { datemode } = parse_workbook_xml(utf8_text(workbook));
+    const styles_xml = get_entry_text(zip, '/xl/styles.xml');
+    const { fonts, xfs, format_map } = styles_xml
+        ? parse_styles(styles_xml)
+        : { fonts: [], xfs: [], format_map: new Map<number, string>() };
+    const sst = shared_strings_named_by(zip, worksheets.flatMap(({ cells }) => cells.map(({ xml }) => xml)));
+    return worksheets.map(({ path, cells }) => {
+        const xml = '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+            + cells.map((cell) => `<row r="${cell.row + 1}">${cell.xml}</row>`).join('')
+            + '</sheetData></worksheet>';
+        const { table } = parse_worksheet_core(
+            worksheet_scan_input(Buffer.from(xml, 'utf8')), sst, xfs, fonts, format_map, datemode,
+            create_workbook_budget(), new Map(), 0, [''], new TableDependencies(zip, []), group_context(zip, workbook),
+        );
+        const parsed: XlsxSavedCell[] = [];
+        for (let at = 0; at < table.length; at++) {
+            parsed.push({
+                row: table.row(at), col: table.col(at),
+                cell: render_cell(table.cell(at)), formatted: table.has_formatting(at),
+            });
+        }
+        const written = get_entry_bytes(zip, path);
+        const dimension = written === null ? null : parse_dimension(worksheet_scan_input(written));
+        return {
+            ...(dimension === null ? {} : { extent: { rows: dimension.row_count, columns: dimension.col_count } }),
+            cells: parsed,
+        };
+    });
+}
+
+/** The shared string table with only the items `cells` name read; the rest are blank. Throws when a cell names its item in a way not read here. */
+function shared_strings_named_by(zip: ZipPackage, cells: readonly string[]): ParsedXlsxString[] {
+    const named = new Set<number>();
+    for (const cell of cells) {
+        if (!/^<c[^>]* t="s"/.test(cell)) continue;
+        const index = /^<c[^>]*><v>\s*(\d{1,10})\s*</.exec(cell)?.[1];
+        if (index === undefined) throw new Error('A shared string index was not read');
+        named.add(Number(index));
+    }
+    const sst: ParsedXlsxString[] = [];
+    const xml = named.size === 0 ? null : get_entry_text(zip, '/xl/sharedStrings.xml');
+    if (xml !== null) iter_elements(xml, 'si', (_open, inner) => {
+        sst.push(named.has(sst.length) ? parse_xlsx_string_item(inner) : '');
+    });
+    return sst;
 }

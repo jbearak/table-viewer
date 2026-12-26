@@ -21,6 +21,8 @@ export interface PhysicalSourceObservation {
     readonly fileRevision?: string;
     readonly comparisonFingerprint?: string;
     readonly comparisonDigest?: string;
+    /** Byte length of the original's bytes `comparisonDigest` covers. */
+    readonly comparisonByteLength?: number;
 }
 
 /**

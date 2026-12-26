@@ -29,10 +29,9 @@ function analyze(source: DataSource, column: number, limit?: number) {
         0,
         column,
         source.meta().sheets[0].rowCount,
-        'complete',
+        'identities',
         undefined,
         () => false,
-        undefined,
         limit,
     );
 }
@@ -67,7 +66,7 @@ describe('column scan byte limit', () => {
                 expect(reads).toBe(0);
                 // Under the default limit the same column analyzes.
                 const analysis = await analyze(source, unique);
-                expect(analysis.values).toHaveLength(source.meta().sheets[0].rowCount);
+                expect(analysis.codes).toHaveLength(source.meta().sheets[0].rowCount);
             } finally {
                 source.close();
             }
@@ -81,7 +80,7 @@ describe('column scan byte limit', () => {
                 expect(bytes).toBeGreaterThan(source.meta().sheets[0].rowCount * 16);
                 expect(bytes).toBeLessThan(SMALL_LIMIT);
                 const analysis = await analyze(source, word, SMALL_LIMIT);
-                expect(analysis.values).toHaveLength(source.meta().sheets[0].rowCount);
+                expect(analysis.codes).toHaveLength(source.meta().sheets[0].rowCount);
             } finally {
                 source.close();
             }

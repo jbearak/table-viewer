@@ -2,7 +2,9 @@ import { OutputReaders, output_walk_budget } from './formula-output-readers';
 import { spill_formula, spill_origin, table_owner } from './xlsx-formula-cache';
 import type { A1FormulaReference } from './xlsx-formula';
 import type {
+    PackedFormulaCells,
     PackedFormulaDependencies,
+    PackedPendingFormulaCells,
     PackedStructuredFormulaReferences,
 } from './data-source/interface';
 import {
@@ -117,7 +119,7 @@ export function assert_safe_workbook_formula_edits(
         readonly name: string;
         readonly formulaDependencies?: PackedFormulaDependencies;
         readonly structuredFormulaReferences?: PackedStructuredFormulaReferences;
-        readonly formulaCells?: readonly number[];
+        readonly formulaCells?: PackedFormulaCells;
     }[],
     batches: readonly WorkbookFormulaEditBatch[],
 ): void {
@@ -244,7 +246,7 @@ export function assert_safe_workbook_formula_edits(
 
 /** Mark every source formula stale when an edit set is too large to traverse live. */
 export function all_workbook_formula_cells_impact(
-    sheets: readonly { readonly formulaCells?: readonly number[] }[],
+    sheets: readonly { readonly formulaCells?: PackedFormulaCells }[],
 ): WorkbookFormulaImpact {
     const affected_by_sheet = sheets.map((sheet) => {
         const affected = new Set<number>();
@@ -369,7 +371,7 @@ function impact_with_added_cells(
 
 /** Project packed pending formula pairs without leaking their storage layout. */
 export function pending_workbook_formula_targets(
-    sheets: readonly { readonly pendingFormulaCells?: readonly number[] }[],
+    sheets: readonly { readonly pendingFormulaCells?: PackedPendingFormulaCells }[],
 ): readonly WorkbookCellAddress[] {
     const targets: WorkbookCellAddress[] = [];
     sheets.forEach((sheet, sheetIndex) => {
@@ -548,7 +550,7 @@ function cell_number(row: number, column: number): number {
     return row * MAX_COLUMN + column;
 }
 
-function validate_formula_cells(packed: readonly number[]): number {
+function validate_formula_cells(packed: PackedFormulaCells): number {
     if (packed.length % 2 !== 0) throw new Error('Malformed packed formula cells');
     let previous = -1;
     for (let offset = 0; offset < packed.length; offset += 2) {
@@ -563,7 +565,7 @@ function validate_formula_cells(packed: readonly number[]): number {
 }
 
 export interface FormulaDependencySheet {
-    readonly formulaCache?: import('./xlsx-formula-cache').FormulaCacheDependencies;
+    readonly formulaCache?: import('./xlsx-formula-cache').FormulaCacheFacts;
     readonly formulaDependencies?: PackedFormulaDependencies;
     /**
      * Records read through 3D references, in the same layout, one formula's
@@ -573,7 +575,7 @@ export interface FormulaDependencySheet {
      */
     readonly optionalFormulaDependencies?: PackedFormulaDependencies;
     readonly structuredFormulaReferences?: PackedStructuredFormulaReferences;
-    readonly formulaCells?: readonly number[];
+    readonly formulaCells?: PackedFormulaCells;
     readonly sourceRowCount?: number;
     readonly columnNames?: readonly string[];
     /** The webview's snapshot cut `columnNames` (see `header_names_shortened`). */
@@ -761,10 +763,9 @@ export function compile_workbook_formula_graph(
                 + `(max ${MAX_WORKBOOK_FORMULAS.toLocaleString()})`,
             );
         }
-        const dependencies = [
-            ...(sheet.formulaDependencies ?? []),
-            ...resolved_structured_dependencies(sheets, formula_sheet, header_index),
-        ];
+        const stored = sheet.formulaDependencies ?? [];
+        const resolved = resolved_structured_dependencies(sheets, formula_sheet, header_index);
+        const dependencies = resolved.length === 0 ? stored : [...stored, ...resolved];
         if (dependencies.length % DEPENDENCY_STRIDE !== 0) {
             throw new Error('Malformed packed formula dependencies');
         }
@@ -774,7 +775,7 @@ export function compile_workbook_formula_graph(
         for (let offset = 0; offset < dependencies.length; offset += DEPENDENCY_STRIDE) {
             const replaced = superseded?.[next] === offset;
             if (replaced) next++;
-            const table = offset >= (sheet.formulaDependencies?.length ?? 0)
+            const table = offset >= stored.length
                 && dependencies[offset + 2] === formula_sheet
                 && table_owner(sheet.formulaCache, dependencies[offset], dependencies[offset + 1]);
             add_dependency(formula_sheet, dependencies, offset, replaced || table);
@@ -805,7 +806,7 @@ export function compile_workbook_formula_graph(
         if (sheet.formulaCache?.groupInputs) admit_optional(index, sheet.formulaCache.groupInputs);
     });
 
-    function admit_optional(formula_sheet: number, optional: readonly number[]): void {
+    function admit_optional(formula_sheet: number, optional: PackedFormulaDependencies): void {
         if (optional.length % DEPENDENCY_STRIDE !== 0) {
             throw new Error('Malformed packed formula dependencies');
         }
@@ -1225,7 +1226,7 @@ export function compile_workbook_formula_graph(
  * every stored result. A replacement can leave the count unchanged.
  * Live layouts have their own worksheet-wide plan. */
 export function plan_workbook_cache_reset(
-    sheets: readonly { readonly sourceRowCount: number; readonly formulaCells?: readonly number[] }[],
+    sheets: readonly { readonly sourceRowCount: number; readonly formulaCells?: PackedFormulaCells }[],
     prospectiveRowCounts: readonly number[],
     removedRows: readonly { sheetIndex: number; row: number }[],
     headerRename: boolean,
@@ -1247,7 +1248,7 @@ export function plan_workbook_cache_reset(
  */
 export function plan_workbook_formula_recalculation(
     sheets: readonly (FormulaDependencySheet & {
-        readonly pendingFormulaCells?: readonly number[];
+        readonly pendingFormulaCells?: PackedPendingFormulaCells;
     })[],
     edits: readonly WorkbookFormulaEdit[],
     options: WorkbookFormulaPlanningOptions = {},

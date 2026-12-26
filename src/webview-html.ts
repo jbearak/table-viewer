@@ -108,7 +108,7 @@ export function build_webview_html(
                img-src ${assets.cspSource} data: blob:;
                script-src 'nonce-${nonce}';
                font-src ${assets.cspSource};">
-<title>Frames</title>
+<title>Table Viewer</title>
 ${bootstrap}<link nonce="${nonce}" rel="stylesheet" href="${assets.styleUrl}">
 </head>
 <body>

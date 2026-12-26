@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { on_drive } from '../drive-queue';
 
 const FILE_DIGEST_CHUNK_BYTES = 4 * 1024 * 1024;
 /** Read at a time while a window shows the file, so a page it asks for waits for one at most. */
@@ -100,7 +101,7 @@ export async function assert_file_revision(file_path: string, revision: string, 
         .then((): never => { throw new Error(`The drive of the ${format} file does not answer.`); });
     late.catch(() => {});
     try {
-        const stat = await Promise.race([fs.promises.stat(file_path), late]);
+        const stat = await Promise.race([on_drive(file_path, () => fs.promises.stat(file_path)), late]);
         if (name_revision(stat) !== revision) throw new SourceFileChangedError(format);
     } finally {
         answered.abort();
@@ -196,6 +197,11 @@ export class SourceFile {
         if (this.check_changed()) throw new SourceFileChangedError(this.format);
     }
 
+    /** The file's size when it opened: what every check compares. */
+    get size(): number {
+        return this.opened.size;
+    }
+
     get descriptor(): number {
         if (this.fd === null) throw new Error(`${this.format} source is closed`);
         return this.fd;
@@ -261,7 +267,10 @@ export class SourceFile {
                 if (this._changed) throw new SourceFileChangedError(this.format);
             });
             const [current, at_path] = await this.unless_lost(fd, () =>
-                Promise.all([fstat(fd), fs.promises.stat(this.file_path)]));
+                Promise.all([
+                    on_drive(this.file_path, () => fstat(fd)),
+                    on_drive(this.file_path, () => fs.promises.stat(this.file_path)),
+                ]));
             if (stopped()) throw abort_error(this.format);
             if (!same_revision(this.opened, current) || !same_descriptor(current, at_path)) {
                 this._changed = true;
@@ -337,12 +346,12 @@ export class SourceFile {
             await before_chunk?.();
             if (is_cancelled()) throw abort_error(this.format);
             const length = Math.min(chunk.byteLength, size - position);
-            const read = () => new Promise<number>((resolve, reject) => {
+            const read = () => on_drive(this.file_path, () => new Promise<number>((resolve, reject) => {
                 fs.read(fd, chunk, 0, length, position, (error, read) => {
                     if (error) reject(error);
                     else resolve(read);
                 });
-            });
+            }));
             const bytes_read = await (before_chunk === undefined ? read() : this.unless_lost(fd, read));
             if (bytes_read === 0) {
                 throw new Error(`Unexpected EOF while hashing ${this.format} file`);

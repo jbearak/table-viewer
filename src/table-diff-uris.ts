@@ -40,7 +40,7 @@ export interface TableDiffUris {
     readonly original: vscode.Uri;
 }
 
-/** A Git SCM diff shape that Frames can collapse into one compare panel. */
+/** A Git SCM diff shape that Table Viewer can collapse into one compare panel. */
 export function table_diff_uris(
     original: vscode.Uri,
     modified: vscode.Uri,
@@ -138,7 +138,7 @@ function parse_uri(value: unknown): vscode.Uri | undefined {
     return vscode.Uri.from({ scheme, authority, path, query, fragment });
 }
 
-/** A stable custom-document identity for one Frames Git comparison. */
+/** A stable custom-document identity for one Table Viewer Git comparison. */
 export function table_diff_document_uri(diff: TableDiffUris): vscode.Uri {
     const payload: SerializedTableDiff = {
         version: 1,
@@ -152,7 +152,7 @@ export function table_diff_document_uri(diff: TableDiffUris): vscode.Uri {
     });
 }
 
-/** Decode and revalidate a Frames comparison custom-document URI. */
+/** Decode and revalidate a Table Viewer comparison custom-document URI. */
 export function table_diff_document_uris(uri: vscode.Uri): TableDiffUris | undefined {
     if (uri.scheme !== TABLE_DIFF_SCHEME || !uri.query) return undefined;
     try {

@@ -8,6 +8,7 @@
 // out around, and zoom is simply per-window.
 import { randomUUID } from 'node:crypto';
 import * as path from 'path';
+import { create_worker_xlsx_workbook_opener } from '../../src/xlsx-workbook-opener';
 import { capture_in_worker } from '../../src/xlsx-worker';
 import {
     BrowserWindow,
@@ -78,6 +79,12 @@ const desktop_xlsx_workbook_writer = create_worker_xlsx_workbook_writer({
     worker_path: path.join(__dirname, 'xlsx-workbook-write-worker.js'),
     min_worker_bytes: DEFAULT_MIN_WORKER_BYTES,
     on_fallback: (error) => console.error('The XLSX write worker failed; writing on the main thread', error),
+});
+
+// Shared by every window, so that they parse one at a time. Built beside main.js.
+const desktop_xlsx_workbook_opener = create_worker_xlsx_workbook_opener({
+    worker_path: path.join(__dirname, 'xlsx-workbook-open-worker.js'),
+    on_fallback: (error) => console.error('The XLSX open worker failed; parsing on the main thread', error),
 });
 
 const ERR_ABORTED = -3;
@@ -1430,8 +1437,8 @@ export class ViewerWindowManager {
                     void dialog.showMessageBox(entry.window, {
                         type: 'error',
                         message: closing
-                            ? 'Frames could not safely close this window.'
-                            : 'Frames could not safely reload this window.',
+                            ? 'Table Viewer could not safely close this window.'
+                            : 'Table Viewer could not safely reload this window.',
                         detail: closing
                             ? 'The latest edits have not been acknowledged by the current state backend. The window will remain open so you can retry.'
                             : 'The current state backend has not acknowledged the latest edits. The window was not reloaded so you can retry.',
@@ -1656,7 +1663,7 @@ export class ViewerWindowManager {
                     message: 'Run Git in this folder?',
                     detail: `Downloading the contents runs Git in ${directory}, using the settings of the repository that contains it. `
                         + 'Those settings can run programs on your computer, so continue only if you trust where this folder came from. '
-                        + 'Frames will not ask again about this folder until you quit.',
+                        + 'Table Viewer will not ask again about this folder until you quit.',
                     buttons: ['Run Git', 'Cancel'],
                     // Cancel on Enter: running Git is the step that needs a deliberate choice.
                     defaultId: 1,
@@ -1665,6 +1672,7 @@ export class ViewerWindowManager {
                 });
                 return response === 0;
             }, this.trusted_git_directories),
+            xlsxWorkbookOpener: desktop_xlsx_workbook_opener,
             xlsxWorkbookWriter: desktop_xlsx_workbook_writer,
             captureXlsxCells: capture_in_worker,
         };

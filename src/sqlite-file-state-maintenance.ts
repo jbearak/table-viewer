@@ -24,6 +24,8 @@
  *     snapshot is how a file that became busy in the meantime gets destroyed.
  */
 import * as fs from 'node:fs';
+import { on_drive } from './drive-queue';
+import { find_drive, type LinksRead } from './drives';
 import { is_provider_state_key } from './resource-identity';
 import {
     create_sqlite_file_state_write_repository,
@@ -38,6 +40,22 @@ import {
 export type { StoredFileStateEntry };
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+/**
+ * How many files the listing looks for at once.
+ *
+ * Node does all file work on a few shared threads, in order. Asking about ten
+ * thousand files together would hold every open, read, and save in the app
+ * behind all of them, for as long as a slow network drive takes to answer.
+ * Fewer than this makes the listing itself slower on a fast disk.
+ */
+const MAX_DISK_CHECKS = 16;
+
+/**
+ * How long the listing waits for a drive's answer about a file. A drive that
+ * takes longer is asked nothing more, and none of its files is called missing.
+ */
+const DRIVE_PATIENCE_MS = 3_000;
 
 export interface StoredFileStateInventory {
     readonly entries: readonly StoredFileStateEntry[];
@@ -158,13 +176,44 @@ export function create_sqlite_file_state_maintenance(
             ...(row.touchedAtMs === undefined ? {} : { touchedAtMs: row.touchedAtMs }),
         }));
         if (!checkDisk) return entries;
-        // Not every key is a filesystem path. Virtual providers and untitled
-        // buffers are stored under synthetic keys that no stat could ever find,
-        // so asking about them would report every one of them as missing.
-        const missing = await Promise.all(entries.map(async (entry) => (
-            is_provider_state_key(entry.path) ? false : !await file_exists(entry.path)
-        )));
-        return entries.map((entry, index) => ({ ...entry, isMissing: missing[index] }));
+        const checked: StoredFileStateEntry[] = [...entries];
+        const links_read: LinksRead = new Map();
+        const silent = new Set<string>();
+        const is_missing = async (file_path: string): Promise<boolean> => {
+            const drive = find_drive(file_path, links_read);
+            if (drive === undefined) return !await file_exists(file_path);
+            if (silent.has(drive)) return false;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const silence = new Promise<boolean>((resolve) => {
+                timer = setTimeout(() => {
+                    silent.add(drive);
+                    resolve(true);
+                }, DRIVE_PATIENCE_MS);
+            });
+            const exists = await Promise.race([
+                // Its turn can come once nobody waits for the answer any more.
+                on_drive(file_path, async () => silent.has(drive) || await file_exists(file_path)),
+                silence,
+            ]);
+            clearTimeout(timer);
+            return !exists;
+        };
+        let next = 0;
+        const check_in_turn = async (): Promise<void> => {
+            while (next < entries.length) {
+                const index = next++;
+                const entry = entries[index];
+                // Not every key is a filesystem path. Virtual providers and untitled
+                // buffers are stored under synthetic keys that no stat could ever find,
+                // so asking about them would report every one of them as missing.
+                const isMissing = is_provider_state_key(entry.path)
+                    ? false
+                    : await is_missing(entry.path);
+                checked[index] = { ...entry, isMissing };
+            }
+        };
+        await Promise.all(Array.from({ length: MAX_DISK_CHECKS }, check_in_turn));
+        return checked;
     }
 
     function select(

@@ -5,7 +5,8 @@
  * viewer's React and canvas-grid stack exists to make a million-row spreadsheet
  * scroll, and none of that helps here. Plain DOM also means the desktop
  * renderer bundle and the VS Code webview bundle are built from this same file
- * with no framework in either.
+ * with no framework in either. A long list does need its rows drawn only where
+ * they can be seen, which `windowed-rows.ts` does.
  *
  * It talks to its host only through a `StateInspectorTransport`, and it never
  * decides on its own that something is safe to delete: every deletion is
@@ -27,6 +28,7 @@ import {
     trim_outcome_message,
     type TrimConfirmation,
 } from './trim-policy';
+import { rows_are_windowed, windowed_rows, type WindowedRows } from './windowed-rows';
 
 type SortKey = 'path' | 'sizeBytes' | 'activity' | 'status';
 
@@ -126,6 +128,54 @@ function format_date(value: number | undefined): string {
     });
 }
 
+function status_cell(entry: StoredFileStateEntry): HTMLTableCellElement {
+    const cell = element('td');
+    if (entry.hasPendingEdits) {
+        cell.append(element('span', 'badge unsaved', 'Unsaved edits'));
+    }
+    // Claimed only for our own session's lease, the one kind that proves
+    // a window has the file open now.
+    if (entry.openHere) cell.append(element('span', 'badge open', 'Open'));
+    // Named on the row, so the bulk action acts on something the user
+    // can already see rather than on an invisible criterion. "Not on
+    // disk" rather than "missing" because that is exactly what was
+    // checked — a stat that found nothing — and it does not imply
+    // Table Viewer lost anything or that the file was deleted rather than
+    // moved or on an unmounted volume.
+    if (entry.isMissing) cell.append(element('span', 'badge absent', 'Not on disk'));
+    return cell;
+}
+
+/**
+ * A hidden row holding the widest value of every column.
+ *
+ * A long list has only some of its rows in the table, and columns sized by those
+ * alone would shift, re-wrapping every path, whenever others were drawn. Text
+ * length stands in for width, except for dates: months of equal length differ
+ * enough to matter, so the cell holds one of each.
+ */
+function column_sizer(entries: readonly StoredFileStateEntry[]): HTMLTableRowElement {
+    const longest = (text_length: (entry: StoredFileStateEntry) => number): StoredFileStateEntry => (
+        entries.reduce((best, entry) => text_length(entry) > text_length(best) ? entry : best)
+    );
+    const size = longest((entry) => format_bytes(entry.sizeBytes).length).sizeBytes;
+    const dates = element('td');
+    for (let month = 0; month < 12; month++) {
+        dates.append(element('div', undefined, format_date(new Date(2000, month, 28).getTime())));
+    }
+    const row = element('tr', 'column-sizer');
+    row.append(
+        element('td'),
+        element('td', 'path', longest((entry) => entry.path.length).path),
+        element('td', 'numeric', format_bytes(size)),
+        dates,
+        status_cell(longest((entry) => (entry.hasPendingEdits ? 'Unsaved edits'.length : 0)
+            + (entry.openHere ? 'Open'.length : 0)
+            + (entry.isMissing ? 'Not on disk'.length : 0))),
+    );
+    return row;
+}
+
 /**
  * Install the stylesheet, once per document.
  *
@@ -171,7 +221,7 @@ export function mount_state_inspector(
     const explanation = element(
         'p',
         'explanation',
-        'Frames remembers how you were viewing each file: sorts, filters, '
+        'Table Viewer remembers how you were viewing each file: sorts, filters, '
         + 'column widths, scroll positions, and any unsaved edits. This window '
         + 'shows that record and lets you prune it. Clearing an entry never '
         + 'deletes, moves, or changes the file on disk.',
@@ -244,6 +294,48 @@ export function mount_state_inspector(
     toolbar.append(suggestions, viewControls, reviewBar);
 
     const tableScroll = element('div', 'table-scroll');
+    let tableRows: WindowedRows | undefined;
+    // End and Home scroll smoothly to where the ends were when the key was
+    // pressed, and the rows drawn on the way move them. The key stands until
+    // the next input: pressed on the way to one end, Home or End first ends
+    // that trip, and the browser may still move the list after that. A scroll
+    // after a pause is another matter, such as a screen reader's.
+    const PAUSE_MS = 400;
+    let bound_for: 'start' | 'end' | undefined;
+    let moved_at = 0;
+    tableScroll.addEventListener('scroll', () => {
+        const now = performance.now();
+        if (now - moved_at > PAUSE_MS) bound_for = undefined;
+        moved_at = now;
+        tableRows?.draw();
+    });
+    window.addEventListener('keydown', ({ key, metaKey, target }) => {
+        // In a text box they move the caret.
+        const typing = target instanceof HTMLInputElement && target.type !== 'checkbox';
+        bound_for = typing ? undefined
+            : key === 'End' || (metaKey && key === 'ArrowDown') ? 'end'
+            : key === 'Home' || (metaKey && key === 'ArrowUp') ? 'start'
+            : undefined;
+        moved_at = performance.now();
+        // A click on a row's text moves where Tab goes on from, and says nothing.
+        if (key === 'Tab') tableRows?.draw();
+    }, true);
+    for (const type of ['wheel', 'pointerdown']) {
+        window.addEventListener(type, () => { bound_for = undefined; }, { capture: true, passive: true });
+    }
+    window.addEventListener('resize', () => {
+        bound_for = undefined;
+        tableRows?.draw();
+    });
+    tableScroll.addEventListener('scrollend', () => {
+        if (bound_for === undefined) return;
+        const end = bound_for === 'end' ? tableScroll.scrollHeight - tableScroll.clientHeight : 0;
+        if (Math.abs(tableScroll.scrollTop - end) < 1) return;
+        tableScroll.scrollTop = end;
+        tableRows?.draw();
+    });
+    // What Tab reaches next depends on where the focus is.
+    tableScroll.addEventListener('focusin', () => tableRows?.draw());
     const statusBar = element('div', 'status-bar');
     statusBar.setAttribute('role', 'status');
     statusBar.setAttribute('aria-live', 'polite');
@@ -382,6 +474,8 @@ export function mount_state_inspector(
 
     function render_table(): void {
         const entries = visible_entries();
+        const place = tableRows?.place();
+        tableRows = undefined;
         if (entries.length === 0) {
             tableScroll.replaceChildren(element(
                 'div',
@@ -389,7 +483,7 @@ export function mount_state_inspector(
                 state.inventory === undefined
                     ? 'Loading…'
                     : state.inventory.totalEntryCount === 0
-                        ? 'Frames has not stored state for any files yet.'
+                        ? 'Table Viewer has not stored state for any files yet.'
                         : 'No entries match this filter.',
             ));
             return;
@@ -403,8 +497,11 @@ export function mount_state_inspector(
         selectAll.type = 'checkbox';
         selectAll.setAttribute('aria-label', 'Select all shown entries');
         const selectable = entries.filter((entry) => !entry.isProtected);
-        selectAll.checked = selectable.length > 0
-            && selectable.every((entry) => state.selected.has(entry.path));
+        const update_select_all = (): void => {
+            selectAll.checked = selectable.length > 0
+                && selectable.every((entry) => state.selected.has(entry.path));
+        };
+        update_select_all();
         selectAll.disabled = selectable.length === 0;
         selectAll.addEventListener('change', () => {
             for (const entry of selectable) {
@@ -442,8 +539,7 @@ export function mount_state_inspector(
         }
         head.append(headRow);
 
-        const body = element('tbody');
-        for (const entry of entries) {
+        const build_row = (entry: StoredFileStateEntry): HTMLTableRowElement => {
             const row = element('tr', entry.isProtected ? 'protected' : undefined);
 
             const checkbox = element('input');
@@ -458,40 +554,36 @@ export function mount_state_inspector(
                 // still under a ticking finger, and the toolbar nodes are
                 // static, so updating them cannot steal this checkbox's focus.
                 render_toolbar();
-                const shown = visible_entries().filter((candidate) => !candidate.isProtected);
-                selectAll.checked = shown.length > 0
-                    && shown.every((candidate) => state.selected.has(candidate.path));
+                update_select_all();
             });
             const checkCell = element('td');
             checkCell.append(checkbox);
-
-            const status = element('td');
-            if (entry.hasPendingEdits) {
-                status.append(element('span', 'badge unsaved', 'Unsaved edits'));
-            }
-            // Claimed only for our own session's lease, the one kind that proves
-            // a window has the file open now.
-            if (entry.openHere) status.append(element('span', 'badge open', 'Open'));
-            // Named on the row, so the bulk action acts on something the user
-            // can already see rather than on an invisible criterion. "Not on
-            // disk" rather than "missing" because that is exactly what was
-            // checked — a stat that found nothing — and it does not imply
-            // Frames lost anything or that the file was deleted rather than
-            // moved or on an unmounted volume.
-            if (entry.isMissing) status.append(element('span', 'badge absent', 'Not on disk'));
 
             row.append(
                 checkCell,
                 element('td', 'path', entry.path),
                 element('td', 'numeric', format_bytes(entry.sizeBytes)),
                 element('td', undefined, format_date(entry_activity_timestamp(entry))),
-                status,
+                status_cell(entry),
             );
-            body.append(row);
-        }
+            return row;
+        };
 
-        table.append(head, body);
+        const windowed = rows_are_windowed(entries.length);
+        if (windowed) {
+            // Screen readers count the rows in the document, and most of these
+            // are not in it. The header is row 1.
+            table.setAttribute('aria-rowcount', String(entries.length + 1));
+            headRow.setAttribute('aria-rowindex', '1');
+            head.append(column_sizer(entries));
+        }
+        table.append(head);
         tableScroll.replaceChildren(table);
+        tableRows = windowed_rows(tableScroll, table, entries.length, (index) => {
+            const row = build_row(entries[index]);
+            if (windowed) row.setAttribute('aria-rowindex', String(index + 2));
+            return row;
+        }, (index) => !entries[index].isProtected, place);
     }
 
     function render(): void {

@@ -179,6 +179,13 @@ export interface WorkbookSnapshotConfiguration {
      * able to change this without the adopted source changing at all.
      */
     readonly unresolvedLfs?: UnresolvedLfsObject;
+    /**
+     * Present while the workbook is still being read and only the first rows
+     * of this sheet are here. The other sheets' shapes are not known yet. The
+     * snapshot of the whole workbook leaves it out, and keeps this one's
+     * generations when the rows on screen are the same in it.
+     */
+    readonly firstRowsOf?: number;
 }
 
 export interface WorkbookSnapshotCapabilities {

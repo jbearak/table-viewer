@@ -4,6 +4,8 @@ import type { HostMessage, WebviewMessage } from '../types';
 import type { CompareRowStatus } from '../diff-compare/compare-source';
 import { PAGE_SIZE, get_needed_page_starts } from './grid-model';
 import { page_rows_for_row_bytes } from '../data-source/row-text-weight';
+import { open_row_page, type LoadedRow, type PackedRow } from '../row-page-codec';
+import { row_with_cells } from './loaded-row';
 
 type PostFn = (msg: WebviewMessage) => void;
 type RowDataMsg = Extract<HostMessage, { type: 'rowData' }>;
@@ -17,11 +19,10 @@ type RowPageSizeMsg = Extract<HostMessage, { type: 'rowPageSize' }>;
  * sized by the old page size and must be planned again.
  */
 export type OnRepage = 'keep' | 'abandon';
-type Row = (RenderedCell | null)[];
 
 /** A resident row and the canonical source row it shows. */
 export interface LoadedRowSample {
-    readonly cells: Row;
+    readonly cells: LoadedRow;
     readonly source_row: number | undefined;
 }
 
@@ -38,7 +39,10 @@ export interface CompareRowDiff {
 }
 
 interface CachedPage {
-    readonly rows: Row[];
+    readonly rows: readonly PackedRow[];
+    /** The rows with the cells a Save wrote, by offset, shown in place of the
+     *  page's own while saved cells are presented. */
+    saved_rows?: Map<number, LoadedRow>;
     readonly source_rows: number[];
     /** The requestRows id this page answered — the compareDiff sidecar echoes
      *  it, which is what pairs the diff to exactly this delivery. */
@@ -65,6 +69,11 @@ const DEFAULT_MAX_CACHED_CELLS = 1_000_000;
 const DEFAULT_MAX_CACHED_SOURCE_BYTES = 64 * 1024 * 1024;
 /** Keep bulk operations from synchronously flooding the extension host. */
 export const MAX_PENDING_PAGE_REQUESTS = 16;
+
+/** A page's row as every reader sees it: with the saved cells, while they are presented. */
+function shown_row(page: CachedPage, offset: number): LoadedRow | undefined {
+    return page.saved_rows?.get(offset) ?? page.rows[offset];
+}
 
 function sanitize_row_bytes(row_bytes: number): number {
     return Number.isFinite(row_bytes) ? Math.max(0, Math.floor(row_bytes)) : 0;
@@ -135,6 +144,8 @@ export class RowLoader {
      */
     private viewport: readonly { readonly start: number; readonly end: number }[] = [{ start: 0, end: 0 }];
     private viewport_set = false;
+    /** The rows the view paints that are here, which keep the cells they build. */
+    private rows_in_view: ReadonlySet<PackedRow> = new Set();
     private enabled = true;
     private page_size = PAGE_SIZE;
     private column_count = 1;
@@ -143,6 +154,7 @@ export class RowLoader {
     /** The heavier row weight the host measured (see {@link on_row_page_size}). */
     private raised_row_bytes = 0;
     private _repage_count = 0;
+    private configured = false;
     /**
      * The generation an `unavailable` reply came for: its source's file
      * changed on disk, and nothing more is asked of it (every answer would be
@@ -172,15 +184,6 @@ export class RowLoader {
      * {@link present_saved_cells}). Undefined when nothing is shown.
      */
     private saved_cells: SavedCellPatches | undefined;
-    /**
-     * Each patched page's replaced cells, by row offset then column, so a
-     * restore can put them back. Keyed by the page object: a page that is
-     * evicted or replaced takes its originals with it.
-     */
-    private readonly saved_originals = new WeakMap<
-        CachedPage,
-        Map<number, Map<number, RenderedCell | null>>
-    >();
 
     constructor(
         private readonly post: PostFn,
@@ -258,7 +261,8 @@ export class RowLoader {
         const next_meta_row_bytes = sanitize_row_bytes(estimated_row_bytes);
         // A host-measured raise belongs to this sheet and generation; a
         // re-render passing the same estimate keeps it.
-        const same_rows = sheet_index === this.sheet_index && generation === this._generation;
+        const same_rows = this.configured && sheet_index === this.sheet_index && generation === this._generation;
+        this.configured = true;
         const next_raised_row_bytes = same_rows ? this.raised_row_bytes : 0;
         const next_page_size = page_size_for(
             next_column_count,
@@ -278,7 +282,10 @@ export class RowLoader {
         this.raised_row_bytes = next_raised_row_bytes;
         this.page_size = next_page_size;
         if (source_changed) {
-            this.clear();
+            // The rows are the same when the rest of a workbook follows its
+            // first ones, and needs smaller pages: as after a `rowPageSize`.
+            if (same_rows) this.repage();
+            else this.clear();
         } else if (resized) {
             this.anchors.reset(this.page_size, this.row_count);
         }
@@ -304,6 +311,7 @@ export class RowLoader {
         this.anchors.set_view(anchors, this.page_size, this.row_count);
         this.viewport = intervals.map(({ start, end }) => ({ start, end }));
         this.viewport_set = true;
+        this.keep_cells_in_view();
         // The new view may show pages that landed unannounced.
         if (this.change_deferred) this.notify();
         if (!this.enabled || this.row_count <= 0) return;
@@ -505,11 +513,10 @@ export class RowLoader {
             this.notify();
             return true;
         }
-        if (!Array.isArray(msg.rows) || !Array.isArray(msg.sourceRows)) return false;
-        if (msg.rows.length !== msg.sourceRows.length) return false;
-        for (let i = 0; i < msg.rows.length; i++) {
-            if (!(i in msg.rows) || !(i in msg.sourceRows)) return false;
-            if (!Array.isArray(msg.rows[i])) return false;
+        const rows = open_row_page(msg.rows);
+        if (rows === undefined || !Array.isArray(msg.sourceRows)) return false;
+        if (rows.length !== msg.sourceRows.length) return false;
+        for (let i = 0; i < rows.length; i++) {
             const source_row = msg.sourceRows[i];
             if (!Number.isSafeInteger(source_row) || source_row < 0) return false;
         }
@@ -517,7 +524,7 @@ export class RowLoader {
         // Every validation early-return above runs before any indexing below, so a
         // rejected (stale / malformed) page can never pollute the source index.
         const page: CachedPage = {
-            rows: msg.rows,
+            rows,
             source_rows: msg.sourceRows,
             request_id: msg.requestId,
             ...(msg.withheld === true ? { withheld: true as const } : {}),
@@ -549,6 +556,7 @@ export class RowLoader {
         this.pages.delete(start); // re-insert to mark most-recently-used
         this.pages.set(start, page);
         this.index_page(start, page);
+        this.keep_cells_in_view();
         // Index before evicting so `evict` (which retracts what it drops) sees a
         // map consistent with `pages`.
         this.evict();
@@ -614,6 +622,7 @@ export class RowLoader {
     private repage(): void {
         this.anchors.reset(this.page_size, this.row_count);
         this.pages.clear();
+        this.rows_in_view = new Set();
         this.source_to_page.clear();
         this.pending.clear();
         this._repage_count += 1;
@@ -721,16 +730,16 @@ export class RowLoader {
                 if (out.length >= max) return out;
                 const abs = start + i;
                 if (this.row_count > 0 && abs >= this.row_count) break;
-                out.push({ cells: page.rows[i], source_row: page.source_rows[i] });
+                out.push({ cells: shown_row(page, i)!, source_row: page.source_rows[i] });
             }
         }
         return out;
     }
 
-    /** Cells for an absolute display row, or undefined while its page is loading. */
-    get_row(row: number): Row | undefined {
+    /** An absolute display row, or undefined while its page is loading. */
+    get_row(row: number): LoadedRow | undefined {
         const location = this.locate(row);
-        return location?.page.rows[location.offset];
+        return location && shown_row(location.page, location.offset);
     }
 
     /**
@@ -780,9 +789,9 @@ export class RowLoader {
         if (claim === undefined) return undefined;
         const page = this.pages.get(claim.start);
         if (page === undefined) return undefined;
-        const cells = page.rows[claim.offset];
-        if (cells === undefined) return undefined;
-        return cells[col] ?? null;
+        const row = shown_row(page, claim.offset);
+        if (row === undefined) return undefined;
+        return row.cell(col) ?? null;
     }
 
     /** Whether a canonical source row is currently resident on some cached page. */
@@ -806,7 +815,6 @@ export class RowLoader {
      * the first.
      */
     present_saved_cells(patches: SavedCellPatches): void {
-        if (this.saved_cells !== undefined) this.unpatch_pages();
         this.saved_cells = patches;
         for (const page of this.pages.values()) this.patch_page(page, patches);
         this.notify();
@@ -823,44 +831,22 @@ export class RowLoader {
      */
     restore_saved_cells(): boolean {
         if (this.saved_cells === undefined) return false;
-        this.unpatch_pages();
+        for (const page of this.pages.values()) page.saved_rows = undefined;
         this.saved_cells = undefined;
         this.notify();
         return true;
     }
 
     private patch_page(page: CachedPage, patches: SavedCellPatches): void {
-        let originals: Map<number, Map<number, RenderedCell | null>> | undefined;
+        page.saved_rows = undefined;
         for (let offset = 0; offset < page.source_rows.length; offset++) {
             const columns = patches.get(page.source_rows[offset]);
+            if (columns === undefined) continue;
             const row = page.rows[offset];
-            if (columns === undefined || row === undefined) continue;
-            const patched = [...row];
-            const replaced = new Map<number, RenderedCell | null>();
-            for (const [column, patch] of columns) {
-                const original = row[column] ?? null;
-                replaced.set(column, original);
-                patched[column] = patch(original);
-            }
-            page.rows[offset] = patched;
-            originals ??= new Map();
-            originals.set(offset, replaced);
-        }
-        if (originals !== undefined) this.saved_originals.set(page, originals);
-    }
-
-    private unpatch_pages(): void {
-        for (const page of this.pages.values()) {
-            const originals = this.saved_originals.get(page);
-            if (originals === undefined) continue;
-            for (const [offset, columns] of originals) {
-                const row = page.rows[offset];
-                if (row === undefined) continue;
-                const restored = [...row];
-                for (const [column, cell] of columns) restored[column] = cell;
-                page.rows[offset] = restored;
-            }
-            this.saved_originals.delete(page);
+            const cells = new Map<number, RenderedCell | null>();
+            for (const [column, patch] of columns) cells.set(column, patch(row.cell(column) ?? null));
+            page.saved_rows ??= new Map();
+            page.saved_rows.set(offset, row_with_cells(row, cells));
         }
     }
 
@@ -869,6 +855,7 @@ export class RowLoader {
         this.saved_cells = undefined;
         this.anchors.reset(this.page_size, this.row_count);
         this.pages.clear();
+        this.rows_in_view = new Set();
         this.source_to_page.clear();
         this.pending.clear();
         // Drop every pin. The pages they protected are gone, so keeping them would
@@ -883,6 +870,27 @@ export class RowLoader {
         const waiters = this.load_waiters;
         this.load_waiters = [];
         for (const waiter of waiters) waiter.resolve(false);
+    }
+
+    /** Have the rows in view keep the cells they build, and the others let go of theirs. */
+    private keep_cells_in_view(): void {
+        const rows = new Set<PackedRow>();
+        for (const { start, end } of this.viewport) {
+            for (const page_start of get_needed_page_starts(start, end, this.page_size)) {
+                for (const row of this.pages.get(page_start)?.rows.slice(
+                    Math.max(0, start - page_start), Math.max(0, end + 1 - page_start),
+                ) ?? []) rows.add(row);
+            }
+        }
+        // While their pages are here, these are painted from them.
+        for (const row of this.anchors.rows()) {
+            const location = this.locate(row);
+            const anchor = location?.page.rows[location.offset];
+            if (anchor !== undefined) rows.add(anchor);
+        }
+        for (const row of this.rows_in_view) if (!rows.has(row)) row.keep_cells(false);
+        for (const row of rows) row.keep_cells(true);
+        this.rows_in_view = rows;
     }
 
     /** Claim every source row this page carries (last ingest wins). */
@@ -920,10 +928,8 @@ export class RowLoader {
 
     private capture_anchors(start: number, page: CachedPage): void {
         if (!this.anchors.needs(start)) return;
-        this.anchors.capture(start, page.request_id, page.withheld ? [] : page.source_rows, (offset, column) => {
-            const originals = this.saved_originals.get(page)?.get(offset);
-            return originals?.has(column) ? originals.get(column)! : page.rows[offset][column] ?? null;
-        }, page.compare_rows);
+        this.anchors.capture(start, page.request_id, page.withheld ? [] : page.source_rows,
+            (offset, column) => page.rows[offset].cell(column) ?? null, page.compare_rows);
     }
 
     private protected_pages(): Set<number> {
@@ -988,5 +994,6 @@ export class RowLoader {
             }
             if (!removed) break; // everything left is protected by the viewport
         }
+        this.keep_cells_in_view(); // of merge anchors, whose pages may have gone
     }
 }

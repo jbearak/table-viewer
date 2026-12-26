@@ -1,4 +1,4 @@
-// Electron main process for the standalone Frames desktop app.
+// Electron main process for the standalone Table Viewer desktop app.
 // Reuses the shared viewer controller, state store, and webview bundle from
 // the VS Code extension; only the shell (windows, menus, dialogs, protocol)
 // is desktop-specific.
@@ -7,6 +7,7 @@
 // spreadsheets can be resized and placed side by side. With no file open the app
 // shows a small welcome window instead — the launcher for File → Open and
 // File → New Window.
+import './thread-pool';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
@@ -21,6 +22,8 @@ import {
     shell,
 } from 'electron';
 import { autoUpdater } from 'electron-updater';
+import { stop_drive_calls } from '../../src/drive-queue';
+import { canonical_file_key } from '../../src/resource-identity';
 import type { OpenedSqliteFileStateStore } from '../../src/sqlite-file-state-persistence';
 import {
     canonical_existing_path,
@@ -73,19 +76,25 @@ import {
 } from './theme';
 import { notices_file_path } from './notices-path';
 import {
-    is_existing_directory,
+    check_compare_path,
+    checks_for_submit,
     resolve_compare_path,
-    unique_completion,
 } from './compare-path-complete';
 import {
     open_dialog_directory,
     selected_file_directory,
 } from './open-dialog-directory';
-import { save_open_window_paths, take_open_window_paths } from './window-restoration';
+import { gone_files, PATIENCE_MS } from './drive-answers';
+import {
+    PreviousWindows,
+    save_open_window_paths,
+    take_open_window_paths,
+} from './window-restoration';
 import {
     clear_recent_entries,
     is_recent_path,
     read_recent_entries,
+    recent_entry_paths,
     record_recent_entry,
     usable_recent_entries,
     type RecentEntry,
@@ -179,15 +188,6 @@ function is_supported_file(file_path: string): boolean {
     return SUPPORTED_FILE_EXTENSIONS.some((supported) => supported === ext);
 }
 
-function can_restore_file(file_path: string): boolean {
-    if (!is_supported_file(file_path)) return false;
-    try {
-        return fs.statSync(file_path).isFile();
-    } catch {
-        return false;
-    }
-}
-
 /** File arguments from a command line (drop flags and the electron/app paths).
  *  Relative paths resolve against `base_dir` (the invoking process's cwd). */
 function file_args(argv: string[], base_dir: string = process.cwd()): string[] {
@@ -221,6 +221,17 @@ let prefs_renderer_loaded = false;
 let pending_prefs_target: PreferencesTarget | undefined;
 let about_window: BrowserWindow | undefined;
 let state_inspector_window: BrowserWindow | undefined;
+/** Opens the last session's files again, as far as a quit lets it. */
+const previous_windows = new PreviousWindows(
+    () => lifecycle.phase === 'ready',
+    (file) => {
+        const asked_for = files_asked_for;
+        open_files([file]);
+        files_asked_for = asked_for;
+    },
+);
+/** The files a person asked for last, to come forward when startup is done. */
+let files_asked_for: readonly string[] = [];
 /** Open launcher windows; tracked so opening a file can replace the one it was
  *  launched from (a viewer window that opens a file keeps its own file). */
 const welcome_windows = new Set<BrowserWindow>();
@@ -270,7 +281,7 @@ function create_update_window_presenter(): AppUpdateWindowPresenter {
                 modal: false,
                 alwaysOnTop: false,
                 show: false,
-                title: 'Frames Update',
+                title: 'Table Viewer Update',
                 ...TITLEBAR_WINDOW_OPTIONS,
                 backgroundColor: window_background_color(current_theme_id()),
                 webPreferences: {
@@ -455,7 +466,7 @@ function create_packaged_app_updates(portable_executable: string | undefined): A
             show_up_to_date: async () => {
                 await show_update_message_box({
                     type: 'info',
-                    message: 'Frames is up to date.',
+                    message: 'Table Viewer is up to date.',
                     detail: `You are running version ${__APP_VERSION__}.`,
                     buttons: ['OK'],
                 });
@@ -488,6 +499,9 @@ function create_packaged_app_updates(portable_executable: string | undefined): A
     );
 }
 
+/** Whether some drive still owes an answer now that everything is closed. */
+let exits_with_calls_out = false;
+
 /**
  * The quit barrier's view of the backend.
  *
@@ -498,8 +512,16 @@ function create_packaged_app_updates(portable_executable: string | undefined): A
  */
 const quit_shutdown: AppQuitShutdownPort = {
     begin: () => state_backend.begin_shutdown(),
-    abandon: () => state_backend.abandon_shutdown(),
-    drain: () => state_backend.drain(),
+    abandon: () => {
+        state_backend.abandon_shutdown();
+        void previous_windows.resume();
+    },
+    drain: async () => {
+        const outcome = await state_backend.drain();
+        // A call on a drive that works is back at once.
+        exits_with_calls_out = await stop_drive_calls(PATIENCE_MS);
+        return outcome;
+    },
     /** The category-free case: the store swallowed its own error, so there is
      *  nothing here that could carry a path. The user is told because the quit
      *  proceeds anyway — a close that failed cannot be re-attempted (the
@@ -507,7 +529,7 @@ const quit_shutdown: AppQuitShutdownPort = {
      *  visible warning for an app that can be left only by force-quitting. */
     report_close_failure: () => {
         console.error(
-            'Frames could not release its saved view settings cleanly while quitting.'
+            'Table Viewer could not release its saved view settings cleanly while quitting.'
             + ' The connection was closed; quitting continued because the release cannot be'
             + ' retried.',
         );
@@ -529,7 +551,10 @@ const coordinate_app_quit = create_app_quit_coordinator(
     () => {
         app_quit_requested = true;
         app_updates?.begin_shutdown();
-        quitting_viewer_files = viewer_windows?.open_file_paths() ?? [];
+        quitting_viewer_files = [
+            ...viewer_windows?.open_file_paths() ?? [],
+            ...previous_windows.waiting,
+        ];
         return close_desktop_windows(
             () => viewer_windows?.close_all() ?? Promise.resolve(true),
             () => BrowserWindow.getAllWindows(),
@@ -550,7 +575,7 @@ const coordinate_app_quit = create_app_quit_coordinator(
             save_open_window_paths(app.getPath('userData'), quitting_viewer_files);
         } catch {
             try {
-                console.error('Frames could not remember its open windows while quitting.');
+                console.error('Table Viewer could not remember its open windows while quitting.');
             } catch {
                 // Reporting is best-effort; persistence must never prevent quit.
             }
@@ -636,9 +661,12 @@ function register_app_protocol(): void {
  * launcher, so it steps aside once it has produced a viewer window.
  */
 function submit_window_request(request: DesktopWindowRequest, source?: BrowserWindow): void {
+    if ('files' in request) files_asked_for = request.files;
+    else if (request.kind !== 'activate') files_asked_for = [];
     lifecycle.submit(() => {
         const action = route_desktop_window_request(request, {
-            hasViewerWindow: viewer_windows?.has_windows() ?? false,
+            hasViewerWindow: previous_windows.waiting.length > 0
+                || (viewer_windows?.has_windows() ?? false),
             hasLauncherWindow: welcome_windows.size > 0,
         });
         if (action.kind === 'none') return;
@@ -663,14 +691,13 @@ function submit_window_request(request: DesktopWindowRequest, source?: BrowserWi
                     openedAt: Date.now(),
                 });
             }
-            // The dialog is done the moment the comparison is on screen.
-            close_compare_window();
             const launcher = source && welcome_windows.has(source) ? source : undefined;
             if (launcher && launcher_steps_aside(true, true) && !launcher.isDestroyed()) {
                 launcher.close();
             }
             return;
         }
+        previous_windows.leave_out(action.files);
         let opened_any = false;
         for (const file of action.files) {
             if (viewer_windows.open_file(file)) {
@@ -727,7 +754,7 @@ function show_welcome_window(): BrowserWindow {
         resizable: false,
         maximizable: false,
         fullscreenable: false,
-        title: 'Frames',
+        title: 'Table Viewer',
         // macOS themed title bar (desktop/shared/titlebar.ts); the
         // strip is redrawn by this window's renderer.
         ...TITLEBAR_WINDOW_OPTIONS,
@@ -744,13 +771,16 @@ function show_welcome_window(): BrowserWindow {
     return window;
 }
 
-/** The Recent rows worth showing: stored entries whose files are still openable
- *  now, capped at the display limit. Filtered here rather than in the renderer,
- *  which cannot reach the filesystem. */
-function displayable_recent_entries(): RecentEntry[] {
+/** The Recent rows worth showing: stored entries but for those whose files are
+ *  gone, capped at the display limit. A file on a drive that does not answer
+ *  keeps its row. Filtered here rather than in the renderer, which cannot reach
+ *  the filesystem. */
+async function displayable_recent_entries(): Promise<RecentEntry[]> {
+    const entries = read_recent_entries(app.getPath('userData'));
+    const gone = await gone_files(entries.flatMap(recent_entry_paths));
     return usable_recent_entries(
-        read_recent_entries(app.getPath('userData')),
-        can_restore_file,
+        entries,
+        (file_path) => is_supported_file(file_path) && !gone.has(file_path),
     );
 }
 
@@ -758,38 +788,49 @@ function displayable_recent_entries(): RecentEntry[] {
  * What a launcher's Recent click is asking for, or nothing.
  *
  * The renderer sends back the entry it was given, so this re-checks both the
- * shape and the files: an entry is only actionable if its paths are still
- * openable, and the round trip through a renderer is a trust boundary
+ * shape and the files: an entry is not actionable once its files are gone,
+ * and the round trip through a renderer is a trust boundary
  * regardless of where the value originally came from.
  */
-function welcome_recent_request(
+async function welcome_recent_request(
     value: unknown,
-): { kind: 'file'; path: string }
+): Promise<{ kind: 'file'; path: string }
     | { kind: 'comparison'; originalPath: string; modifiedPath: string }
-    | undefined {
+    | undefined> {
+    const can_open = async (...paths: string[]) =>
+        paths.every(is_supported_file) && (await gone_files(paths)).size === 0;
     if (typeof value !== 'object' || value === null) return undefined;
     const entry = value as Record<string, unknown>;
     // Absolute only, like the stored list: a relative path coming back from the
     // renderer would resolve against this launch's cwd, not the one it was
     // opened from.
     if (entry.kind === 'file') {
-        return is_recent_path(entry.path) && can_restore_file(entry.path)
+        return is_recent_path(entry.path) && await can_open(entry.path)
             ? { kind: 'file', path: entry.path }
             : undefined;
     }
     if (entry.kind === 'comparison') {
         const { originalPath, modifiedPath } = entry;
         return is_recent_path(originalPath) && is_recent_path(modifiedPath)
-            && can_restore_file(originalPath) && can_restore_file(modifiedPath)
+            && await can_open(originalPath, modifiedPath)
             ? { kind: 'comparison', originalPath, modifiedPath }
             : undefined;
     }
     return undefined;
 }
 
+let recent_broadcasts = 0;
+/** Counts the clicks in Recent, so that only the last one opens a file. */
+let recent_click = 0;
+
 /** Tell every launcher on screen that the list changed. */
-function broadcast_recent_entries(): void {
-    const entries = displayable_recent_entries();
+async function broadcast_recent_entries(): Promise<void> {
+    recent_broadcasts += 1;
+    if (welcome_windows.size === 0) return;
+    const broadcast = recent_broadcasts;
+    const entries = await displayable_recent_entries();
+    // The list changed again while the drives were asked; that change is sending.
+    if (broadcast !== recent_broadcasts) return;
     for (const window of welcome_windows) {
         if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
             window.webContents.send(CHANNEL_WELCOME_RECENT_CHANGED, entries);
@@ -808,11 +849,13 @@ function remember_recent(entry: RecentEntry): void {
         // Best effort; the document is already open.
         return;
     }
-    broadcast_recent_entries();
+    void broadcast_recent_entries();
 }
 
 async function show_open_dialog(source?: BrowserWindow): Promise<void> {
-    const folder = open_dialog_directory(config_store.settings().lastOpenDirectory);
+    const folder = await open_dialog_directory(config_store.settings().lastOpenDirectory);
+    // Closed while the drive was asked.
+    if (source?.isDestroyed()) return;
     const options: Electron.OpenDialogOptions = {
         ...(folder ? { defaultPath: folder } : {}),
         properties: ['openFile', 'multiSelections'],
@@ -821,7 +864,7 @@ async function show_open_dialog(source?: BrowserWindow): Promise<void> {
             { name: 'All Files', extensions: ['*'] },
         ],
     };
-    const { canceled, filePaths } = await (source && !source.isDestroyed()
+    const { canceled, filePaths } = await (source
         ? dialog.showOpenDialog(source, options)
         : dialog.showOpenDialog(options));
     if (!canceled) {
@@ -918,7 +961,7 @@ function show_preferences_window(target?: PreferencesTarget): void {
         minimizable: false,
         maximizable: false,
         fullscreenable: false,
-        title: 'Frames Preferences',
+        title: 'Table Viewer Preferences',
         // macOS themed title bar (desktop/shared/titlebar.ts); the
         // strip is redrawn by this window's renderer.
         ...TITLEBAR_WINDOW_OPTIONS,
@@ -962,7 +1005,7 @@ function show_about_window(): void {
         minimizable: false,
         maximizable: false,
         fullscreenable: false,
-        title: 'About Frames',
+        title: 'About Table Viewer',
         // macOS themed title bar (desktop/shared/titlebar.ts); the
         // strip is redrawn by this window's renderer.
         ...TITLEBAR_WINDOW_OPTIONS,
@@ -979,7 +1022,7 @@ function show_about_window(): void {
     void about_window.loadFile(path.join(DESKTOP_DIST_DIR, 'about.html'));
 }
 
-/** Browse and trim what Frames has remembered about opened files.
+/** Browse and trim what Table Viewer has remembered about opened files.
  *  Singleton, like Preferences, and resizable because it lists file paths. */
 function show_state_inspector_window(): void {
     if (state_inspector_window && !state_inspector_window.isDestroyed()) {
@@ -1077,7 +1120,7 @@ function build_menu(): void {
                 label: app.name,
                 submenu: [
                     {
-                        label: 'About Frames',
+                        label: 'About Table Viewer',
                         click: () => show_about_window(),
                     },
                     ...(app_updates
@@ -1101,11 +1144,11 @@ function build_menu(): void {
                     { type: 'separator' as const },
                     // Labelled because the default labels use `app.name`, which is the
                     // package name. Renaming that would move the userData folder.
-                    { role: 'hide' as const, label: 'Hide Frames' },
+                    { role: 'hide' as const, label: 'Hide Table Viewer' },
                     { role: 'hideOthers' as const },
                     { role: 'unhide' as const },
                     { type: 'separator' as const },
-                    { role: 'quit' as const, label: 'Quit Frames' },
+                    { role: 'quit' as const, label: 'Quit Table Viewer' },
                 ],
             }]
             : []),
@@ -1278,7 +1321,7 @@ function build_menu(): void {
                     ]
                     : []),
                 {
-                    label: 'Frames on GitHub',
+                    label: 'Table Viewer on GitHub',
                     click: () => void shell.openExternal(REPOSITORY_URL),
                 },
                 // macOS already has About on the app menu, and a mac Help menu
@@ -1288,7 +1331,7 @@ function build_menu(): void {
                     : [
                         { type: 'separator' as const },
                         {
-                            label: 'About Frames',
+                            label: 'About Table Viewer',
                             click: () => show_about_window(),
                         },
                     ]),
@@ -1369,15 +1412,18 @@ function register_ipc(): void {
             BrowserWindow.fromWebContents(event.sender) ?? undefined,
         );
     });
-    ipcMain.on(CHANNEL_WELCOME_OPEN_RECENT, (event, entry: unknown) => {
+    ipcMain.on(CHANNEL_WELCOME_OPEN_RECENT, async (event, entry: unknown) => {
         const source = BrowserWindow.fromWebContents(event.sender) ?? undefined;
+        const click = recent_click += 1;
         // Re-validated here rather than trusted: the row was rendered from a
         // list read at some earlier point, and the file may have moved since.
         // A vanished entry leaves the launcher up with the row still there —
         // the next refresh drops it, and refusing silently beats closing the
         // launcher to show nothing.
-        const request = welcome_recent_request(entry);
-        if (!request) return;
+        const request = await welcome_recent_request(entry);
+        // While its drive was asked, the person can have clicked another row, or
+        // had the launcher open something else and close: that is what they want.
+        if (!request || click !== recent_click || source?.isDestroyed()) return;
         if (request.kind === 'file') {
             open_files([request.path], source);
             return;
@@ -1396,7 +1442,7 @@ function register_ipc(): void {
         // Both lists, so the launcher and the dock menu cannot disagree about
         // what the app remembers.
         app.clearRecentDocuments();
-        broadcast_recent_entries();
+        void broadcast_recent_entries();
     });
     ipcMain.handle(CHANNEL_WELCOME_GET_RECENT, () => displayable_recent_entries());
     ipcMain.on(CHANNEL_APP_UPDATE_GET_STATE, (event) => {
@@ -1412,7 +1458,7 @@ function register_ipc(): void {
     });
     ipcMain.handle(
         CHANNEL_COMPARE_BROWSE,
-        async (_event, side: unknown, near_path: unknown): Promise<string | undefined> => {
+        async (event, side: unknown, near_path: unknown): Promise<string | undefined> => {
             // Opened beside whatever the dialog already names, so browsing for
             // the second file starts where the first one was found rather than
             // back at the default folder. `defaultPath` naming a file selects
@@ -1423,11 +1469,13 @@ function register_ipc(): void {
             // so browsing from a tilde path silently landed on the default
             // folder instead of beside the file already named. If there is no
             // usable path in the field, use the last successful picker folder.
-            const folder = open_dialog_directory(
+            const folder = await open_dialog_directory(
                 config_store.settings().lastOpenDirectory,
                 typeof near_path === 'string' ? near_path : undefined,
                 app.getPath('home'),
             );
+            // Cancelled while the drive was asked.
+            if (!compare_window || BrowserWindow.fromWebContents(event.sender) !== compare_window) return undefined;
             const options: Electron.OpenDialogOptions = {
                 title: side === 'original'
                     ? 'Choose the original file'
@@ -1439,54 +1487,22 @@ function register_ipc(): void {
                     { name: 'All Files', extensions: ['*'] },
                 ],
             };
-            // Sheeted to the dialog when it is still there; the picker outliving
-            // its parent is possible, and a sheet on a dead window throws.
-            const { canceled, filePaths } = compare_window && !compare_window.isDestroyed()
-                ? await dialog.showOpenDialog(compare_window, options)
-                : await dialog.showOpenDialog(options);
+            const { canceled, filePaths } = await dialog.showOpenDialog(compare_window, options);
             if (canceled) return undefined;
             remember_open_dialog_directory(filePaths);
             return filePaths[0];
         },
     );
-    /**
-     * What the main process is willing to say about a candidate path.
-     *
-     * Shared by the check and the submit so the boundary that opens a window
-     * applies the same test the dialog was told to trust — a renderer that
-     * skipped, raced, or lied about the check gets the same answer.
-     */
-    const check_compare_path = (file_path: unknown): ComparePathCheck => {
-        const candidate = typeof file_path === 'string' ? file_path : '';
-        const home = app.getPath('home');
-        // The same resolution the submit handler opens with, so the file
-        // checked here is the file that opens.
-        const resolved = resolve_compare_path(candidate, home, process.cwd());
-        const extension = path.extname(resolved).toLowerCase().replace(/^\./, '');
-        let exists = false;
-        try {
-            exists = fs.statSync(resolved).isFile();
-        } catch {
-            exists = false;
-        }
-        // A directory and a unique completion are both reasons *not* to call a
-        // path missing: the first says the user is navigating, the second that
-        // they have typed enough to be unambiguous but not to the last letter.
-        const is_directory = is_existing_directory(candidate, home);
-        const completion = exists || is_directory
-            ? undefined
-            : unique_completion(candidate, home);
-        return {
-            exists,
-            supported: is_supported_file(resolved),
-            extension,
-            ...(is_directory ? { isDirectory: true } : {}),
-            ...(completion !== undefined ? { completion } : {}),
-        };
-    };
+    const check_path = (file_path: unknown, completes?: boolean): Promise<ComparePathCheck> => check_compare_path(
+        typeof file_path === 'string' ? file_path : '',
+        app.getPath('home'),
+        process.cwd(),
+        is_supported_file,
+        completes,
+    );
     ipcMain.handle(CHANNEL_COMPARE_CHECK_PATH, (_event, file_path: unknown) =>
-        check_compare_path(file_path));
-    ipcMain.handle(CHANNEL_COMPARE_SUBMIT, (_event, request: unknown): CompareSubmitResult => {
+        check_path(file_path));
+    ipcMain.handle(CHANNEL_COMPARE_SUBMIT, async (event, request: unknown): Promise<CompareSubmitResult> => {
         // Re-validated here rather than trusted from the renderer: the dialog
         // has already checked, but this is the boundary that opens a window,
         // and the file may have gone away since the check in any case.
@@ -1495,17 +1511,18 @@ function register_ipc(): void {
         if (typeof originalPath !== 'string' || typeof modifiedPath !== 'string') {
             return { accepted: false };
         }
-        const checks = {
-            original: check_compare_path(originalPath),
-            modified: check_compare_path(modifiedPath),
-        };
+        const { usable, checks } = await checks_for_submit(
+            { original: originalPath, modified: modifiedPath },
+            // Listing the folder of a file that is gone would only delay the news.
+            (file_path) => check_path(file_path, false),
+            is_supported_file,
+        );
+        // Cancelled while the drives were asked.
+        if (BrowserWindow.fromWebContents(event.sender) !== compare_window) return { accepted: false };
         // The fresh verdicts go back either way. Returning silently on failure
         // left the dialog showing its stale successful checks, with Compare
         // enabled and every further click doing nothing visible.
-        const usable = (check: ComparePathCheck) => check.exists && check.supported;
-        if (!usable(checks.original) || !usable(checks.modified)) {
-            return { accepted: false, checks };
-        }
+        if (!usable) return { accepted: false, checks };
         const launcher = compare_source_window;
         compare_source_window = undefined;
         // Expanded here too. The checks above ran against the expanded paths,
@@ -1528,6 +1545,8 @@ function register_ipc(): void {
             },
             launcher && !launcher.isDestroyed() ? launcher : undefined,
         );
+        // The dialog is done the moment the comparison is on screen.
+        close_compare_window();
         return { accepted: true, checks };
     });
     ipcMain.on(CHANNEL_COMPARE_CANCEL, () => close_compare_window());
@@ -1693,15 +1712,15 @@ const state_recovery_dialogs: StateRecoveryDialogs = {
      *  that no other process holds the database, so it is fail-closed and
      *  explicit, following `run_physical_edit_protocol_setup`. */
     async confirm_preserve(detail: StateRecoveryDetail): Promise<boolean> {
-        const attestation = 'I Attest All Frames Windows and Apps Are Closed';
+        const attestation = 'I Attest All Table Viewer Windows and Apps Are Closed';
         const { response } = await dialog.showMessageBox({
             type: 'warning',
             message: 'Set the existing saved view settings aside and start a fresh set?',
-            detail: 'Do this only after quitting every other Frames window and every'
-                + ' other Frames app on this computer. Moving them while another process'
+            detail: 'Do this only after quitting every other Table Viewer window and every'
+                + ' other Table Viewer app on this computer. Moving them while another process'
                 + ' still has them open can leave both copies unusable. Nothing is deleted:'
                 + ' the existing set is moved to a recovery folder next to it and kept for'
-                + ' troubleshooting, and Frames starts a new empty one.'
+                + ' troubleshooting, and Table Viewer starts a new empty one.'
                 // Only for a move that really was started. `leftover-setup` is
                 // deliberately not included: no move was ever attempted there,
                 // and claiming to resume one would be a false statement about
@@ -1739,10 +1758,10 @@ const state_recovery_dialogs: StateRecoveryDialogs = {
     async show_error(): Promise<void> {
         await dialog.showMessageBox({
             type: 'error',
-            message: 'Frames could not finish setting the existing saved view settings'
+            message: 'Table Viewer could not finish setting the existing saved view settings'
                 + ' aside.',
             detail: 'The move did not complete. Some of the settings may already have been'
-                + ' moved into a recovery folder, and nothing was deleted. Frames will'
+                + ' moved into a recovery folder, and nothing was deleted. Table Viewer will'
                 + ' resume this same unfinished move the next time you try, so it will not'
                 + ' start a second one. This usually means the location ran out of space, is'
                 + ' not writable, or another process still has the settings open.',
@@ -1773,8 +1792,8 @@ const state_recovery_dialogs: StateRecoveryDialogs = {
 // collapse to one value and the lock does its job. That closes the aliasing hole
 // but not the deliberate one: two genuinely different userData directories whose
 // `state/` subdirectories are the same physical directory still both win, and no
-// single-process check can see that. Do not set this to a location another
-// Frames instance is already using.
+// single-process check can see that. Do not set this to a location another Table
+// Viewer instance is already using.
 const custom_user_data = process.env.TABLE_VIEWER_USER_DATA_DIR;
 if (custom_user_data) {
     // `canonical_existing_path` resolves relative to cwd itself, so the old
@@ -1787,6 +1806,16 @@ if (!got_lock) {
     app.quit();
 } else {
     app.on('before-quit', coordinate_app_quit);
+
+    // The process exits by way of libuv, which waits for its threads, and one
+    // held by a drive that does not answer would keep a windowless app alive
+    // until it does. By now everything is saved and the state database closed,
+    // so end the process outright. Windows does not wait for them.
+    process.on('exit', () => {
+        if (process.platform !== 'win32' && exits_with_calls_out) {
+            process.kill(process.pid, 'SIGKILL');
+        }
+    });
 
     // Buffered like every other window-making request: a second launch can arrive
     // while this instance is still opening SQLite, and it must neither be dropped
@@ -1835,7 +1864,7 @@ if (!got_lock) {
             const registered = await register_portable_file_associations(portable_executable);
             if (!registered) {
                 console.warn(
-                    'Frames could not register one or more portable file associations;'
+                    'Table Viewer could not register one or more portable file associations;'
                     + ' Windows recent documents may not appear in the Jump List.',
                 );
             }
@@ -1870,7 +1899,7 @@ if (!got_lock) {
             );
             if (result.type === 'failed') {
                 console.error(
-                    'Frames could not open its saved view settings'
+                    'Table Viewer could not open its saved view settings'
                     + ` (${desktop_state_failure_log_line(result.failure)})`,
                 );
             }
@@ -1929,21 +1958,30 @@ if (!got_lock) {
         // `viewer_windows`.
         lifecycle.become_ready();
 
-        // This launch's own files, or — when it has none and nothing else has
-        // produced a window, a buffered open-file from a Finder double-click
-        // included — a launcher. Both are the `startup` arm of the router, and
-        // both go through the gate like every other window-creating path, so a
-        // drain that began during the flush above cannot be followed by a new
-        // window.
-        submit_window_request({
-            kind: 'startup',
-            files: [
-                ...take_open_window_paths(user_data_dir, can_restore_file),
-                ...file_args(without_portable_update_arguments(
-                    process.argv.slice(app.isPackaged ? 1 : 2),
-                )),
-            ],
-        });
+        // The files this launch was asked for come first, whatever the previous
+        // session's are waiting on. Afterwards they, or those asked for while it
+        // waited, come forward over the windows that opened after them, and
+        // head the Recent list.
+        const requested = file_args(without_portable_update_arguments(
+            process.argv.slice(app.isPackaged ? 1 : 2),
+        ));
+        const previous = take_open_window_paths(user_data_dir, is_supported_file);
+        let startup_files: readonly string[] = requested;
+        if (previous.length > 0) {
+            const reopened = previous_windows.reopen(previous);
+            // Opened from Finder, or by a second launch, before the app was ready.
+            previous_windows.leave_out(viewer_windows.open_file_paths());
+            if (requested.length > 0) open_files(requested);
+            await reopened;
+            const open = new Set(viewer_windows.open_file_paths().map((file) => canonical_file_key(file)));
+            startup_files = files_asked_for.filter((file) => open.has(canonical_file_key(file)));
+        }
+        // Or, when there are none and nothing else has produced a window, a
+        // buffered open-file from a Finder double-click included, a launcher.
+        // Every one of these goes through the gate like every other
+        // window-creating path, so a drain that began during the flush above
+        // cannot be followed by a new window.
+        submit_window_request({ kind: 'startup', files: startup_files });
         await acknowledge_windows_portable_update(
             user_data_dir,
             portable_update_acknowledgement(process.argv),
@@ -2011,12 +2049,12 @@ if (!got_lock) {
         // and surface as an unhandled rejection. Telling the user is best
         // effort; releasing the connection and exiting are not.
         report_startup_failure(() => {
-            console.error(`Frames failed to start (${desktop_state_error_log_line(error)})`);
+            console.error(`Table Viewer failed to start (${desktop_state_error_log_line(error)})`);
         });
         report_startup_failure(() => {
             dialog.showErrorBox(
-                'Frames could not start',
-                'An unexpected error prevented Frames from starting. Please try again.',
+                'Table Viewer could not start',
+                'An unexpected error prevented Table Viewer from starting. Please try again.',
             );
         });
         // The throw may have happened *after* the store was published, and
@@ -2029,14 +2067,14 @@ if (!got_lock) {
         // because a close that failed cannot be re-attempted (the underlying
         // promise is memoized). Either way the process exits — a close that also
         // fails must not turn a reported startup failure into a silent hang.
-        if ((await state_backend.drain()).type === 'close-failed') {
+        if ((await quit_shutdown.drain()).type === 'close-failed') {
             // Wrapped for the same reason, and it matters most here: this is the
             // last statement before `app.exit(1)`, so an EPIPE from it would
             // leave the process running with nothing on screen — the silent hang
             // this whole catch exists to prevent.
             report_startup_failure(() => {
                 console.error(
-                    'Frames could not release its state backend while failing to start.',
+                    'Table Viewer could not release its state backend while failing to start.',
                 );
             });
         }

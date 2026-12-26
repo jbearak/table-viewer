@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import { page_cells } from './helpers/row-page';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -6,7 +7,7 @@ import { writeParquet } from 'dta-parser-1.1';
 import { ParquetReader, openParquet, type ReadRange } from 'pqparser';
 import { FileParquetDataSource } from '../data-source/file-parquet-source';
 import { DEFERRED_COMPARISON_IDENTITY, type RawCell, type RenderedCell } from '../data-source/interface';
-import { ParquetDataSource } from '../data-source/parquet-source';
+import { PARQUET_ALONE_READ_BUDGET, ParquetDataSource } from '../data-source/parquet-source';
 import { SourceFileChangedError } from '../data-source/source-file';
 import { ViewerPanelCore } from '../panel-core';
 import { transform_schema_for_sheet } from '../types';
@@ -195,12 +196,12 @@ describe('Parquet block cache and bounded reads', () => {
                 .toEqual(rows.map((row) => [note(row), String(row * 0.5)]));
             expect(calls.length).toBeGreaterThan(1);
             for (const call of calls) {
-                const span = call.rows[call.rows.length - 1] - call.rows[0] + 1;
                 expect(call.rows.length).toBeLessThanOrEqual(source.block_rows);
                 const touches_run = call.rows.some((row) => row >= RUN_START && row < RUN_END);
                 if (call.columns.includes(1) && touches_run) {
                     expect(call.columns).toEqual([1]);
-                    expect(span).toBeLessThanOrEqual(256);
+                    // 200 KB a row: as many rows as a window of them decodes.
+                    expect(call.rows.length).toBeLessThanOrEqual(128);
                 }
             }
             expect(calls.some((call) => call.columns.length === 2)).toBe(true);
@@ -259,6 +260,32 @@ describe('Parquet block cache and bounded reads', () => {
         }
     });
 
+    it('reads the text of a table too wide to keep whole windows of for the rows asked for', async () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-parquet-wide-'));
+        const file = path.join(directory, 'wide.parquet');
+        fs.writeFileSync(file, writeParquet({
+            variables: [
+                { name: 'zone', type: 'string', values: Array.from({ length: 600 }, (_, row) => `zone ${row % 4}`) },
+                ...Array.from({ length: 299 }, (_, k) => ({
+                    name: `n${k}`, type: 'double', values: Array.from({ length: 600 }, (_, row) => row + k),
+                })),
+            ],
+        }));
+        const source = await FileParquetDataSource.open(file);
+        try {
+            expect(source.bound(0, 0, 256)).toBe(Number.POSITIVE_INFINITY);
+            const calls = spy_read_columns();
+            const rows = source.read_rows(0, 230, 40).rows;
+            expect(calls.filter((call) => call.columns.includes(0)))
+                .toEqual([{ columns: [0], start: 230, count: 26 }, { columns: [0], start: 256, count: 14 }]);
+            expect(rows.map((row) => [row[0]!.raw, row[299]!.raw]))
+                .toEqual(Array.from({ length: 40 }, (_, i) => [`zone ${(230 + i) % 4}`, String(230 + i + 298)]));
+        } finally {
+            source.close();
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
     it('reads a DELTA_BYTE_ARRAY text column alone for each window', async () => {
         const file = path.join(FIXTURES, 'pyarrow_delta.parquet');
         const source = await FileParquetDataSource.open(file);
@@ -275,6 +302,118 @@ describe('Parquet block cache and bounded reads', () => {
             expect(calls).toContainEqual({ columns: [word], start: 256, count: 256 });
             expect(calls.filter((call) => call.columns.includes(word))).toHaveLength(1);
             expect(rows[0][word]!.raw).toMatch(/^word \d+ ü$/u);
+        } finally {
+            source.close();
+        }
+    });
+});
+
+describe('Parquet columns with no size in the footer', () => {
+    const TEXT_ROWS = 40_000;
+
+    /** One text column, which the writer stores as a dictionary. */
+    async function dictionary_source(
+        value: (row: number) => string,
+        rows = TEXT_ROWS,
+    ): Promise<ParquetDataSource> {
+        const bytes = writeParquet({
+            variables: [{
+                name: 'label', type: 'string', values: Array.from({ length: rows }, (_, row) => value(row)),
+            }],
+        });
+        const reader = openParquet(bytes);
+        expect(reader.variables[0].chunks[0]!.dictionaryPageBytes).not.toBeNull();
+        reader.close();
+        return ParquetDataSource.create(bytes);
+    }
+
+    async function scan(source: ParquetDataSource, rows = TEXT_ROWS): Promise<(string | null)[]> {
+        const values: (string | null)[] = [];
+        for (let start = 0; start < rows; start += 4096) {
+            const window = await source.read_raw_columns_async(
+                0, start, Math.min(4096, rows - start), [0], () => false,
+            );
+            for (const [cell] of window.rows) values.push(cell!.raw);
+        }
+        return values;
+    }
+
+    it('reads more rows at a time while the text stays short', async () => {
+        const label = (row: number) => `label ${row % 7}`;
+        const source = await dictionary_source(label);
+        try {
+            const calls = spy_read_columns();
+            expect(await scan(source)).toEqual(Array.from({ length: TEXT_ROWS }, (_, row) => label(row)));
+            expect(calls[0].count).toBe(256);
+            // One read for each 4,096 rows asked for, and a few to get there.
+            expect(calls.length).toBeLessThan(16);
+        } finally {
+            source.close();
+        }
+    });
+
+    it('reads fewer rows of long repeated text, from the first of it on', async () => {
+        const long = 'x'.repeat(5000);
+        const first_long = 5000;
+        const source = await dictionary_source((row) => row < first_long ? 'short' : long, 6000);
+        try {
+            const calls = spy_read_columns();
+            const values = await scan(source, 6000);
+            expect(values.indexOf(long)).toBe(first_long);
+            expect(values.slice(first_long).every((value) => value === long)).toBe(true);
+            // It begins within a stretch of rows that would be one read, were
+            // the text there as short as all of it before.
+            expect(calls.some((call) => call.start < 4096 && call.count > 2000)).toBe(true);
+            const met = calls.filter((call) => call.start + call.count > first_long);
+            expect(met.length).toBeGreaterThan(1);
+            for (const call of met) {
+                expect(call.count * long.length * 2).toBeLessThanOrEqual(PARQUET_ALONE_READ_BUDGET);
+            }
+        } finally {
+            source.close();
+        }
+    });
+
+    it('looks at a few rows before a larger read, and not again once they were read', async () => {
+        const source = await dictionary_source((row) => `label ${row % 7}`);
+        try {
+            const looks = spy_read_rows_at();
+            await scan(source);
+            expect(looks.length).toBeGreaterThan(0);
+            for (const { rows } of looks) {
+                expect(rows).toHaveLength(256);
+                expect(rows).toEqual([...rows].sort((a, b) => a - b));
+            }
+            looks.length = 0;
+            await scan(source);
+            expect(looks).toEqual([]);
+        } finally {
+            source.close();
+        }
+    });
+
+    it('reads a repeated binary value by the size of its copies', async () => {
+        const rows = 20_000;
+        const first_long = 9000;
+        const [short, long] = [new Uint8Array(4), new Uint8Array(100_000)];
+        const source = await ParquetDataSource.create(writeParquet({
+            variables: [{
+                name: 'blob', type: 'binary',
+                values: Array.from({ length: rows }, (_, row) => row >= first_long && row < first_long + 300 ? long : short),
+            }],
+        }));
+        try {
+            const calls = spy_read_columns();
+            for (let start = 0; start < rows; start += 4096) {
+                await source.read_raw_columns_async(0, start, Math.min(4096, rows - start), [0], () => false);
+            }
+            expect(calls.some((call) => call.count > 256)).toBe(true);
+            for (const call of calls) {
+                if (call.start < first_long + 300 && call.start + call.count > first_long) {
+                    // Too long for more than a window of them.
+                    expect(call.count).toBeLessThanOrEqual(256);
+                }
+            }
         } finally {
             source.close();
         }
@@ -377,6 +516,23 @@ describe('Parquet reads the reader runs out of memory for', () => {
         },
     );
 
+    it('makes windows smaller only in the row groups a scattered read was too large in', async () => {
+        const source = await ParquetDataSource.create(writeParquet({
+            variables: [{ name: 'zone', type: 'string', values: Array.from({ length: 3072 }, (_, row) => `zone ${row % 5}`) }],
+        }, { rowGroupSize: 1024 }));
+        try {
+            stop_reads(64);
+            const rows = Array.from({ length: 100 }, (_, i) => (i % 2 === 0 ? i * 10 : 2048 + i * 10));
+            expect(source.read_rows_indexed(0, rows).rows.map((row) => row[0]?.raw))
+                .toEqual(rows.map((row) => `zone ${row % 5}`));
+            const window_rows_at = (row: number) =>
+                (source as unknown as { window_rows_at(row: number): number }).window_rows_at(row);
+            expect([0, 1024, 2048].map(window_rows_at)).toEqual([64, 256, 64]);
+        } finally {
+            source.close();
+        }
+    });
+
     it('keeps windows small where ranges were too large, beside a row too large alone', async () => {
         const source = await text_source();
         try {
@@ -391,6 +547,23 @@ describe('Parquet reads the reader runs out of memory for', () => {
             expect(source.read_rows(0, 400, 100).rows.map((row) => row[1]?.raw))
                 .toEqual(Array.from({ length: 100 }, (_, i) => `text ${400 + i}`));
             expect(reopen).not.toHaveBeenCalled();
+        } finally {
+            source.close();
+        }
+    });
+
+    it('goes back to windows of a text column once a larger read is too large', async () => {
+        const source = await ParquetDataSource.create(writeParquet({
+            variables: [{ name: 'label', type: 'string', values: Array.from({ length: 8192 }, (_, row) => `label ${row % 7}`) }],
+        }));
+        try {
+            stop_reads(2000);
+            const reopen = vi.spyOn(source as unknown as { reopen_reader(): unknown }, 'reopen_reader');
+            const scan = await source.read_raw_columns_async(0, 0, 8192, [0], () => false);
+            expect(scan.rows.map((row) => row[0]?.raw))
+                .toEqual(Array.from({ length: 8192 }, (_, row) => `label ${row % 7}`));
+            // On the one read of more than 2,000 rows, and none after it.
+            expect(reopen).toHaveBeenCalledTimes(1);
         } finally {
             source.close();
         }
@@ -490,7 +663,7 @@ describe('Parquet files changed under an open source', () => {
 
     it('answers rows read after a rewrite with none, uncached, and asks for the file to be reloaded', async () => {
         const { file, source } = await open_revision(4096);
-        const posted: { type: string; rows?: { raw?: unknown }[][] }[] = [];
+        const posted: { type: string; rows?: unknown }[] = [];
         const changed = vi.fn();
         const core = new ViewerPanelCore({
             webview: { postMessage: async (message: unknown) => { posted.push(message as never); return true; } },
@@ -505,7 +678,7 @@ describe('Parquet files changed under an open source', () => {
             const data = posted.splice(0).filter((message) => message.type === 'rowData');
             expect(data).toHaveLength(1);
             unavailable.push((data[0] as { unavailable?: true }).unavailable === true);
-            return data[0].rows!.map((row) => row.map((cell) => cell?.raw));
+            return page_cells(data[0].rows).map((row) => row.map((cell) => cell?.raw));
         };
         const unavailable: boolean[] = [];
         try {
@@ -730,6 +903,70 @@ describe('Parquet sparse reads', () => {
         }
     });
 
+    /** Text a dictionary stores, and beside it numbers in the reverse of the rows' order. */
+    async function dictionary_source(rows: number, text = (row: number) => `zone ${row % 5}`, rowGroupSize = 1000) {
+        const source = await ParquetDataSource.create(writeParquet({
+            variables: [
+                { name: 'n', type: 'long', values: Array.from({ length: rows }, (_, row) => rows - row) },
+                { name: 'zone', type: 'string', values: Array.from({ length: rows }, (_, row) => text(row)) },
+            ],
+        }, { rowGroupSize }));
+        expect(source.bound(1, 0, rows)).toBe(Number.POSITIVE_INFINITY);
+        return source;
+    }
+
+    it('reads scattered dictionary text a window of rows a call, not a row a call', async () => {
+        const source = await dictionary_source(6000);
+        try {
+            const calls = spy_read_rows_at();
+            const rows = Array.from({ length: 600 }, (_, i) => (i * 7919) % 6000);
+            const read = source.read_rows_indexed(0, rows).rows;
+            expect(read.map((row) => row.map((cell) => cell!.raw)))
+                .toEqual(rows.map((row) => [String(6000 - row), `zone ${row % 5}`]));
+            expect(calls.filter((call) => call.columns.includes(1)).map((call) => call.rows.length))
+                .toEqual([256, 256, 88]);
+        } finally {
+            source.close();
+        }
+    });
+
+    it('reads large repeated text a row group a call, for the reader would copy it for every row', async () => {
+        const large = (row: number) => `${row % 2}`.repeat(500_000);
+        const source = await dictionary_source(800, large, 200);
+        try {
+            const calls = spy_read_rows_at();
+            const rows = Array.from({ length: 100 }, (_, i) => i * 8);
+            const read = source.read_rows_indexed(0, rows).rows;
+            expect(read.every((row, i) => row[1]!.raw === large(rows[i]))).toBe(true);
+            expect(calls.filter((call) => call.columns.includes(1)).map((call) => call.rows))
+                .toEqual([0, 200, 400, 600].map((from) => rows.filter((row) => row >= from && row < from + 200)));
+        } finally {
+            source.close();
+        }
+    });
+
+    it('takes fewer rows a call where a row group holds large rows, and only there', async () => {
+        const source = await dictionary_source(3000);
+        const window_rows_at = (row: number) =>
+            (source as unknown as { window_rows_at(row: number): number }).window_rows_at(row);
+        // As a read the reader ran out of memory for leaves it.
+        (source as unknown as { group_windows: number[] }).group_windows[1] = 64;
+        try {
+            expect([0, 1500, 2900].map(window_rows_at)).toEqual([256, 64, 256]);
+            const calls = spy_read_rows_at();
+            const rows = Array.from({ length: 300 }, (_, i) => i * 10);
+            source.read_rows_indexed(0, rows);
+            const text = calls.filter((call) => call.columns.includes(1)).map((call) => call.rows);
+            expect(text.flat()).toEqual(rows);
+            for (const call of text) {
+                const heavy = call.some((row) => row >= 768 && row < 2048);
+                expect(call.length).toBeLessThanOrEqual(heavy ? 64 : 256);
+            }
+        } finally {
+            source.close();
+        }
+    });
+
     it('stops between chunks when cancelled', async () => {
         const source = await mixed_source();
         try {
@@ -793,6 +1030,282 @@ describe('FileParquetDataSource', () => {
         } finally {
             disk.close();
             buffered.close();
+        }
+    });
+});
+
+describe('Parquet sorted and filtered views read in order', () => {
+    const ROWS_READ = 6000;
+    type RowsMessage = { type: string; rows: (RenderedCell | null)[][]; sourceRows: number[]; unavailable?: true };
+    type Row = [n: number, text: string];
+
+    /** A core over `rows`, asked for pages as the grid asks: 100 rows at a time. */
+    function paged(source: ParquetDataSource | FileParquetDataSource) {
+        const posted: RowsMessage[] = [];
+        const core = new ViewerPanelCore({
+            webview: { postMessage: async (message: unknown) => { posted.push(message as RowsMessage); return true; } },
+        } as never, source);
+        let seq = 0;
+        const page = async (index: number, count = 100) => {
+            await core.handle_message({
+                type: 'requestRows', sheetIndex: 0, startRow: index * count, count,
+                requestId: `r${++seq}`, generation: core.generation,
+            });
+            const messages = posted.splice(0);
+            expect(messages).toHaveLength(1);
+            return messages[0].type === 'rowData' ? { ...messages[0], rows: page_cells(messages[0].rows) } : messages[0];
+        };
+        const sort = async (direction: 'asc' | 'desc') => {
+            await core.handle_message({
+                type: 'setTransform', sheetIndex: 0, requestId: `s${++seq}`,
+                generation: core.generation, sourceGeneration: core.source_generation, intent: 'user',
+                state: {
+                    sort: [{ colIndex: 0, direction }], filters: [],
+                    schema: transform_schema_for_sheet(source.meta().sheets[0]),
+                },
+            });
+            expect(posted.splice(0).map((message) => message.type)).toEqual(['transformInstalled']);
+        };
+        return { core, page, sort };
+    }
+
+    /** Rows whose numbers sort them far from the file's order. */
+    function scattered(text = (n: number) => `zone ${n % 5}`, count = ROWS_READ): Row[] {
+        return Array.from({ length: count }, (_, row) => {
+            const n = (row * 2503) % count;
+            return [n, text(n)];
+        });
+    }
+
+    function bytes_of(rows: Row[], rowGroupSize = 1000): Uint8Array {
+        return writeParquet({
+            variables: [
+                { name: 'n', type: 'long', values: rows.map(([n]) => n) },
+                { name: 'zone', type: 'string', values: rows.map(([, text]) => text) },
+            ],
+        }, { rowGroupSize });
+    }
+
+    const raws = (message: RowsMessage) => message.rows.map((row) => row.map((cell) => cell?.raw));
+    const expected = (from: number, step: 1 | -1 = 1, text = (n: number) => `zone ${n % 5}`) =>
+        Array.from({ length: 100 }, (_, i) => [String(from + step * i), text(from + step * i)]);
+
+    it.each([['down', 1], ['up', -1]] as const)('reads pages past the one asked for when scrolling %s', async (_name, way) => {
+        const rows = scattered();
+        const row_of = new Map(rows.map(([n], row) => [n, row]));
+        const source = await ParquetDataSource.create(bytes_of(rows));
+        const { core, page, sort } = paged(source);
+        try {
+            await sort('asc');
+            const calls = spy_read_rows_at();
+            for (let i = 0; i < 20; i++) {
+                const index = way > 0 ? i : 40 - i;
+                const shown = await page(index);
+                expect(raws(shown)).toEqual(expected(index * 100));
+                expect(shown.sourceRows).toEqual(expected(index * 100).map(([n]) => row_of.get(Number(n))));
+            }
+            const text = calls.filter((call) => call.columns.includes(1));
+            // 1 page, then 4, 10 and 5 more or 10: far fewer reads than pages.
+            expect(text.length).toBeLessThanOrEqual(11);
+            expect(text.every((call) => call.rows.length <= 256)).toBe(true);
+            // Nothing is read twice.
+            const read = text.flatMap((call) => call.rows);
+            expect(new Set(read).size).toBe(read.length);
+        } finally {
+            core.dispose();
+            source.close();
+        }
+    });
+
+    it('reads its own page only after a jump, and in the file\'s own order', async () => {
+        const source = await ParquetDataSource.create(bytes_of(scattered()));
+        const { core, page, sort } = paged(source);
+        try {
+            const ahead = vi.spyOn(source, 'read_rows_ahead');
+            for (const index of [0, 1, 2, 3]) await page(index);
+            await sort('asc');
+            const calls = spy_read_rows_at();
+            for (const index of [30, 7, 45, 0]) expect(raws(await page(index))).toEqual(expected(index * 100));
+            expect(calls.filter((call) => call.columns.includes(1)).map((call) => call.rows.length))
+                .toEqual([100, 100, 100, 100]);
+            expect(ahead).not.toHaveBeenCalled();
+        } finally {
+            core.dispose();
+            source.close();
+        }
+    });
+
+    it('answers a new order with its own rows, not with pages read ahead in the old one', async () => {
+        const source = await ParquetDataSource.create(bytes_of(scattered()));
+        const { core, page, sort } = paged(source);
+        try {
+            await sort('asc');
+            for (const index of [0, 1]) await page(index);
+            const calls = spy_read_rows_at();
+            expect(raws(await page(2))).toEqual(expected(200));
+            expect(calls).toEqual([]);
+            await sort('desc');
+            for (const index of [2, 3, 4]) {
+                expect(raws(await page(index))).toEqual(expected(ROWS_READ - 1 - index * 100, -1));
+            }
+        } finally {
+            core.dispose();
+            source.close();
+        }
+    });
+
+    it('serves no page read ahead once the file changed', async () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-parquet-ahead-'));
+        const file = path.join(directory, 'rows.parquet');
+        fs.writeFileSync(file, bytes_of(scattered()));
+        const source = await FileParquetDataSource.open(file);
+        const { core, page, sort } = paged(source);
+        try {
+            await sort('asc');
+            for (const index of [0, 1]) await page(index);
+            fs.writeFileSync(file, bytes_of(scattered((n) => `none ${n % 5}`)));
+            const later = new Date(Date.now() + 5_000);
+            fs.utimesSync(file, later, later);
+            expect(await page(2)).toMatchObject({ rows: [], unavailable: true });
+        } finally {
+            core.dispose();
+            source.close();
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
+    it('gives up reading ahead at rows that hold too much text, and shows the page asked for', async () => {
+        // The first 150 rows in order are short. The rest repeat one 200 KB text,
+        // which each row group's dictionary stores once: a small file.
+        const huge = 'q'.repeat(200_000);
+        const text = (n: number) => n < 150 ? `short ${n}` : huge;
+        const bytes = bytes_of(scattered(text, 900), 100);
+        expect(bytes.length).toBeLessThan(1024 * 1024);
+        const source = await ParquetDataSource.create(bytes);
+        const { core, page, sort } = paged(source);
+        try {
+            await sort('asc');
+            const read = vi.spyOn(source, 'read_rows_ahead');
+            expect(raws(await page(0, 50))[49]).toEqual(['49', 'short 49']);
+            const calls = spy_read_rows_at();
+            expect(raws(await page(1, 50))[49]).toEqual(['99', 'short 99']);
+            expect(read.mock.results.map((result) => result.value)).toEqual([undefined]);
+            // One read of a window's rows ahead, whose text passed the limit, then the page alone.
+            const rows = calls.filter((call) => call.columns.includes(1)).map((call) => call.rows.length);
+            expect(rows[rows.length - 1]).toBe(50);
+            expect(rows.slice(0, -1).reduce((sum, count) => sum + count, 0)).toBeLessThanOrEqual(2 * 256);
+            // Not tried again in this view.
+            expect(raws(await page(2, 50))[49]).toEqual(['149', 'short 149']);
+            expect(read).toHaveBeenCalledTimes(1);
+            // The heavy rows are paged down as ever.
+            expect(await page(3, 50)).toMatchObject({ type: 'rowPageSize' });
+        } finally {
+            core.dispose();
+            source.close();
+        }
+    });
+
+    it('reads few short pages ahead, not more than are kept until they are asked for', async () => {
+        const source = await ParquetDataSource.create(bytes_of(scattered()));
+        const { core, page, sort } = paged(source);
+        try {
+            await sort('asc');
+            const ahead = vi.spyOn(source, 'read_rows_ahead');
+            for (let index = 0; index < 100; index++) {
+                expect(raws(await page(index, 10))[0]).toEqual([String(index * 10), 'zone 0']);
+            }
+            expect(ahead.mock.calls.map(([, rows]) => rows.length)).toEqual([40, 160, 160, 160, 160, 160, 160]);
+        } finally {
+            core.dispose();
+            source.close();
+        }
+    });
+
+    it('counts a value read ahead that is too large to show', async () => {
+        const huge = 'q'.repeat(17_000_000);
+        const source = await ParquetDataSource.create(bytes_of(scattered((n) => n === 245 ? huge : 'short', 600)));
+        try {
+            const rows = Array.from({ length: 600 }, (_, row) => row);
+            const sorted = rows.sort((a, b) => (a * 2503) % 600 - (b * 2503) % 600);
+            expect(source.read_rows_ahead(0, sorted.slice(0, 200), 8 * 1024 * 1024)?.rows).toHaveLength(200);
+            expect(source.read_rows_ahead(0, sorted.slice(100, 400), 8 * 1024 * 1024)).toBeUndefined();
+        } finally {
+            source.close();
+        }
+    });
+
+    it('does not read ahead in a file whose binary values repeat, which are copied for every row too', async () => {
+        const blob = new Uint8Array(1_000).fill(4);
+        const source = await ParquetDataSource.create(writeParquet({
+            variables: [{ name: 'blob', type: 'binary', values: Array.from({ length: 600 }, () => blob) }],
+        }));
+        try {
+            const calls = spy_read_rows_at();
+            expect(source.read_rows_ahead(0, [0, 5, 9], 8 * 1024 * 1024)).toBeUndefined();
+            expect(calls).toEqual([]);
+        } finally {
+            source.close();
+        }
+    });
+
+    it('reads a row group at a time where a long category would be copied for every row', async () => {
+        const rows = scattered(undefined, 600);
+        const file = (long: string) => writeParquet({ variables: [
+            { name: 'n', type: 'long', values: rows.map(([n]) => n) },
+            { name: 'kind', type: 'categorical', values: {
+                kind: 'dictionary', codes: Uint32Array.from(rows, ([n]) => n % 2), values: ['c', long],
+            } },
+        ] }, { rowGroupSize: 100 });
+        const wanted = Array.from({ length: 300 }, (_, i) => 2 * i);
+        for (const [long, calls_made] of [['l', [300]], ['q'.repeat(200_000), Array(6).fill(50)]] as const) {
+            const source = await ParquetDataSource.create(file(long));
+            try {
+                const calls = spy_read_rows_at();
+                const shown = source.read_rows_ahead(0, wanted, 1e9)!.rows;
+                expect(shown.map((row) => row[1]?.raw)).toEqual(wanted.map((row) => rows[row][0] % 2 ? long : 'c'));
+                expect(calls.filter(({ columns }) => columns.includes(1)).map((call) => call.rows.length))
+                    .toEqual(calls_made);
+            } finally {
+                source.close();
+                vi.restoreAllMocks();
+            }
+        }
+    });
+
+    it('does not read ahead in a file with a DELTA_BYTE_ARRAY column, which copies a value for every row', async () => {
+        const source = await FileParquetDataSource.open(path.join(FIXTURES, 'pyarrow_delta.parquet'));
+        try {
+            const calls = spy_read_rows_at();
+            expect(source.read_rows_ahead(0, [0, 5, 9], 8 * 1024 * 1024)).toBeUndefined();
+            expect(calls).toEqual([]);
+            expect(source.read_rows_indexed(0, [0, 5, 9]).rows).toHaveLength(3);
+        } finally {
+            source.close();
+        }
+    });
+
+    it('shows the page asked for when a row read ahead stops the reader', async () => {
+        const rows = scattered();
+        const source = await ParquetDataSource.create(bytes_of(rows));
+        const { core, page, sort } = paged(source);
+        try {
+            await sort('asc');
+            await page(0);
+            const bad = rows.findIndex(([n]) => n === 350);
+            const stopped = new WeakSet<ParquetReader>();
+            const original = ParquetReader.prototype.readRowsAt;
+            vi.spyOn(ParquetReader.prototype, 'readRowsAt').mockImplementation(function (this: ParquetReader, wanted, which) {
+                // As pqparser does on a damaged page: this reader reads nothing more.
+                if (wanted.includes(bad)) stopped.add(this);
+                if (stopped.has(this)) throw Object.assign(new Error('the reader stopped'), { code: 'DTA_CORRUPT' });
+                return original.call(this, wanted, which);
+            });
+            expect(raws(await page(1))).toEqual(expected(100));
+            expect(raws(await page(2))).toEqual(expected(200));
+            expect((await page(3)).rows).toEqual([]);
+        } finally {
+            core.dispose();
+            source.close();
         }
     });
 });

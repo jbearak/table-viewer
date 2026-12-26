@@ -10,6 +10,7 @@
 // the grid, no `<f>` in the workbook, the exact field in the CSV.
 
 import { content_digest } from '../content-digest';
+import { row_of_cells } from '../webview/loaded-row';
 import type { GridCell } from '../webview/glide-data-grid';
 import { readFileSync } from 'node:fs';
 import React, { act } from 'react';
@@ -121,7 +122,8 @@ vi.mock('../webview/use-row-loader', () => {
             get_row_bytes: () => 0,
             get_row: (display_row: number) => {
                 const row = source_row(display_row);
-                return row === undefined ? undefined : grid_mock.rows[row];
+                const cells = row === undefined ? undefined : grid_mock.rows[row];
+                return cells && row_of_cells(cells as never);
             },
             get_source_row: source_row,
             get_cell_raw_for_source: (row: number, col: number) => {
@@ -143,7 +145,7 @@ vi.mock('../webview/use-row-loader', () => {
             get_page_size: () => 100,
             resident_row_ranges: () => [{ start: 0, end: grid_mock.rows.length }],
             sample_loaded_rows: (max: number) => grid_mock.rows.slice(0, max)
-                .map((cells, row) => ({ cells, source_row: row })),
+                .map((cells, row) => ({ cells: row_of_cells(cells as never), source_row: row })),
             present_saved_cells: vi.fn(),
             restore_saved_cells: () => false,
             saved_cells_active: () => false,

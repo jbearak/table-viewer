@@ -94,6 +94,7 @@ import {
     type PendingColumnCellEdit,
     type PendingColumnHighlightEdit,
 } from './column-structure-model';
+import { FIRST_ROWS_WAIT_MESSAGE } from './history-command-model';
 import {
     column_projections_equal,
     create_layout_column_projection,
@@ -436,6 +437,8 @@ const APPEND_DOCK_OVERSCROLL_PX = 96;
  * allocates nothing.
  */
 const ARMED_CELL_OVERLAY: CellEditOverlay = Object.freeze({ editable: true });
+/** And of one among a workbook's first rows, which says it takes no edit. */
+const REFUSED_CELL_OVERLAY: CellEditOverlay = Object.freeze({ editable: false, refused: true });
 
 /** Module-level so the DataEditor prop is referentially stable. */
 const custom_renderers = [rich_text_cell_renderer];
@@ -715,6 +718,8 @@ function dirty_value_overlay_fields(
     };
 }
 
+import type { LoadedRow } from '../row-page-codec';
+import { row_of_cells, row_with_cells } from './loaded-row';
 import { use_row_loader } from './use-row-loader';
 import type { SavedCellPatch } from './row-loader';
 import {
@@ -1961,6 +1966,11 @@ export interface GridShellProps {
     ) => void;
     merges: MergeRange[];
     preview_mode?: boolean;
+    /**
+     * Only a workbook's first rows are here: sizes, highlights and which
+     * columns show cannot be changed yet. (Edits are what `edits_paused` is for.)
+     */
+    first_rows_only?: boolean;
     // Whether this panel holds the workbook's editing session. There is no mode
     // for the user to enter: App acquires the session behind the first editing
     // gesture (see `on_request_edit_session`) and releases it once nothing is
@@ -2301,6 +2311,7 @@ export function GridShell({
     on_row_fit,
     merges,
     preview_mode = false,
+    first_rows_only = false,
     editing_session_held = false,
     on_request_edit_session,
     on_edit_session_idle,
@@ -4717,17 +4728,20 @@ export function GridShell({
     const [live_uncommitted, set_live_uncommitted] = useState(false);
 
     // Surface editing state to App (toolbar dot, pending-edit persistence,
-    // conflict banner). Object.fromEntries snapshots the live Map per change.
+    // conflict banner). The snapshot of the live Map is taken per change of the Map:
+    // opening an editor reports the same one again, so App's memos over it hold.
+    const dirty_edits = useMemo(() => Object.fromEntries(dirty_cells), [dirty_cells]);
     useEffect(() => {
         on_editing_change?.({
             is_dirty: dirty_cells.size > 0 || has_pending_structural_changes(pending_rows),
             has_live_uncommitted: live_uncommitted,
             save_in_flight,
-            edits: Object.fromEntries(dirty_cells),
+            edits: dirty_edits,
             conflicted: [...conflicted_keys],
         });
     }, [
         dirty_cells,
+        dirty_edits,
         conflicted_keys,
         live_uncommitted,
         on_editing_change,
@@ -4789,10 +4803,11 @@ export function GridShell({
     useEffect(() => {
         if (!editing_session_held || !edit_session_id || save_in_flight_ref.current) return;
         post_pending_edits(
-            dirty_cells.size > 0 ? Object.fromEntries(dirty_cells) : null,
+            dirty_cells.size > 0 ? dirty_edits : null,
         );
     }, [
         dirty_cells,
+        dirty_edits,
         editing_session_held,
         edit_session_id,
         pending_rows,
@@ -5555,7 +5570,7 @@ export function GridShell({
         const source_row = projected_row?.kind === 'source'
             ? projected_row.identity?.sourceRow ?? get_source_row(source_display_row)
             : get_source_row(source_display_row);
-        const loaded_cell = get_row(source_display_row)?.[source_column];
+        const loaded_cell = get_row(source_display_row)?.cell(source_column);
         if (source_row === undefined) return displayed_text(loaded_cell, show_formatting, undefined);
         const key = cell_key(source_row, source_column);
         const overlay = value_overlay_for_cell(
@@ -9335,8 +9350,7 @@ export function GridShell({
             // Merged blocks need no special case: the grid's hover hit-test
             // reports the anchor's coordinates for any covered cell, so this is
             // already the cell that holds the content.
-            const cells = get_row(source_display_row);
-            const cell = cells?.[source_column];
+            const cell = get_row(source_display_row)?.cell(source_column);
             const overlay = source_row === undefined || key === undefined
                 ? undefined
                 : value_overlay_for_cell(source_row, source_column, key, cell, dirty);
@@ -9408,10 +9422,10 @@ export function GridShell({
                 // `link: null` is a pending *clear* — a real answer, not a miss.
                 const key = cell_key(source_row, source_column);
                 return visible_link(
-                    store.get(key)?.link, moved_links.get(key), get_row(source_display_row)?.[source_column]?.hyperlink,
+                    store.get(key)?.link, moved_links.get(key), get_row(source_display_row)?.cell(source_column)?.hyperlink,
                 );
             }
-            return get_row(source_display_row)?.[source_column]?.hyperlink;
+            return get_row(source_display_row)?.cell(source_column)?.hyperlink;
         },
         [get_row, get_source_row, moved_links, pending_projection, source_column_for_display, store],
     );
@@ -9440,7 +9454,7 @@ export function GridShell({
             const source_display_row = projected?.kind === 'source'
                 ? projected.sourceDisplayRow
                 : row;
-            const cell = get_row(source_display_row)?.[source_column];
+            const cell = get_row(source_display_row)?.cell(source_column);
             return {
                 bold: !!cell?.bold,
                 italic: !!cell?.italic,
@@ -9498,7 +9512,7 @@ export function GridShell({
             const dirty = source_key === undefined ? undefined : store.get(source_key);
             const loaded = source_column === undefined
                 ? null
-                : get_row(source_display_row)?.[source_column] ?? null;
+                : get_row(source_display_row)?.cell(source_column) ?? null;
             // Hover bounds are client-space geometry. A fractional canvas scale
             // can make a default 24px row arrive as 24.5px, which must not turn
             // every single-line cell into a soft-wrapped cell. Read the same
@@ -9730,7 +9744,7 @@ export function GridShell({
         const cells = sample.map(({ cells: row, source_row }) => {
             const visible_cells: Partial<Record<number, MeasurableCell | null>> = {};
             for (const source_column of fit_columns) {
-                const loaded = row[source_column] ?? null;
+                const loaded = row.cell(source_column) ?? null;
                 const measurable = measurable_from_rendered(loaded, show_formatting);
                 visible_cells[source_column] = measurable;
                 if (source_row === undefined) continue;
@@ -9957,8 +9971,7 @@ export function GridShell({
                 ? undefined
                 : value_cell === undefined ? true : copied_literal(undefined, value_cell);
             const grid_cell = build_grid_cell(
-                0,
-                [{
+                {
                     raw: shown === '' ? null : shown,
                     formatted,
                     bold: false,
@@ -9967,7 +9980,7 @@ export function GridShell({
                     // result paints alone, not as an edit of the formula text.
                     ...(is_formula ? { formula: shown, formulaResultPending: true as const } : {}),
                     ...(runs === undefined ? {} : { richText: runs }),
-                }],
+                },
                 show_formatting,
                 overlay,
                 font_size_px,
@@ -10086,8 +10099,7 @@ export function GridShell({
                         : {}),
                 };
                 const grid_cell = build_grid_cell(
-                    source_column,
-                    rendered_row,
+                    rendered_cell,
                     show_formatting,
                     overlay,
                     font_size_px,
@@ -10184,7 +10196,7 @@ export function GridShell({
             const layout_moved = !layout_removal && (column_state === 'moved' || (
                 projected_row?.kind === 'source'
                 && pending_projection.row_state(row) === 'moved'));
-            const loaded_cell = anchor ? anchor.cell : loaded_row?.[source_column];
+            const loaded_cell = anchor ? anchor.cell : loaded_row?.cell(source_column);
             // A formula that cannot render for the current layouts cannot be
             // edited; it shows `??` with the reason instead.
             const formula_unrenderable = source_row !== undefined
@@ -10228,14 +10240,13 @@ export function GridShell({
                         );
                     }
                 } else {
-                    const loaded = loaded_row?.[source_column];
-                    if (loaded) {
+                    if (loaded_cell) {
                         edit_value = cached_markdown_edit_text(
-                            loaded,
-                            () => cell_edit_text(loaded, edit_syntax),
+                            loaded_cell,
+                            () => cell_edit_text(loaded_cell, edit_syntax),
                         );
-                        if (loaded.formula !== undefined) {
-                            edit_value = formula_text_for(loaded.formula, undefined);
+                        if (loaded_cell.formula !== undefined) {
+                            edit_value = formula_text_for(loaded_cell.formula, undefined);
                         }
                     }
                 }
@@ -10266,11 +10277,11 @@ export function GridShell({
                 ? compare_row_bgs[compare_status]
                 : undefined;
             let overlay: CellEditOverlay | undefined;
-            if (edit_armed && editable && !dirty && !highlight_bg && !flash_bg && !compare_bg
+            if ((first_rows_only || (edit_armed && editable)) && !dirty && !highlight_bg && !flash_bg && !compare_bg
                 && compare_base === undefined && !dependent_formula_affected && !layout_moved) {
                 // Nothing to tint and nothing unsaved: the cell only has to
                 // answer an editing gesture, which one shared object says.
-                overlay = ARMED_CELL_OVERLAY;
+                overlay = first_rows_only ? REFUSED_CELL_OVERLAY : ARMED_CELL_OVERLAY;
             } else if (cells_accept_edits || dirty || dependent_formula_affected || highlight_bg || flash_bg
                 || compare_bg || compare_base !== undefined || layout_removal || layout_moved) {
                 overlay = {
@@ -10282,9 +10293,9 @@ export function GridShell({
                     // read-only sheet is not refusing anything — it never offered —
                     // and it does reach this branch, via highlight_bg, which is
                     // plain view state independent of the editing session.
-                    refused: cells_accept_edits
+                    refused: first_rows_only || (cells_accept_edits
                         && (source_row === undefined || pending_removal || layout_removal
-                            || formula_unrenderable),
+                            || formula_unrenderable)),
                     ...value_overlay,
                     ...(key === undefined || (dirty?.link === undefined && !moved_links.has(key))
                         ? {}
@@ -10323,12 +10334,8 @@ export function GridShell({
             const presented_cell = edit_syntax === 'markdown' && key !== undefined
                 ? moved_presentation_cell(loaded_cell, dirty, moved_away_ref.current.get(key))
                 : loaded_cell;
-            const presented_row = presented_cell === loaded_cell || presented_cell == null || loaded_row === undefined
-                ? loaded_row
-                : Object.assign([...loaded_row], { [source_column]: presented_cell });
             const grid_cell = build_grid_cell(
-                source_column,
-                presented_row,
+                loaded_row === undefined ? undefined : presented_cell,
                 show_formatting,
                 overlay,
                 font_size_px,
@@ -10416,6 +10423,7 @@ export function GridShell({
             editable_cells,
             edit_armed,
             cells_accept_edits,
+            first_rows_only,
             edit_syntax,
             font_size_px,
             source_column_for_display,
@@ -11602,12 +11610,12 @@ export function GridShell({
             if (source_row === undefined) return;
             const source_display_row = projected_row?.sourceDisplayRow ?? row;
             unrenderable = unrenderable_formula_for_cell(
-                get_row(source_display_row)?.[source_column],
+                get_row(source_display_row)?.cell(source_column),
                 store.get(cell_key(source_row, source_column)),
             );
         }
         if (unrenderable?.kind !== 'unrenderable') return;
-        refuse_formula(`Frames ${unrenderable.reason} while rows or columns are being inserted, `
+        refuse_formula(`Table Viewer ${unrenderable.reason} while rows or columns are being inserted, `
             + 'deleted, or moved, so this formula can\'t be edited.');
     }, [
         commit_source_row,
@@ -12685,11 +12693,11 @@ export function GridShell({
             return pending === undefined ? [] : [{ column, pending }];
         });
         const with_pending_columns = (
-            cells: (RenderedCell | null)[] | undefined,
+            loaded: LoadedRow | undefined,
             row_key: string | undefined,
-        ): (RenderedCell | null)[] | undefined => {
-            if (cells === undefined || virtual_columns.length === 0 || row_key === undefined) return cells;
-            const displayed = [...cells];
+        ): LoadedRow | undefined => {
+            if (loaded === undefined || virtual_columns.length === 0 || row_key === undefined) return loaded;
+            const displayed = new Map<number, RenderedCell | null>();
             for (const { column, pending } of virtual_columns) {
                 const cell = pending.cells[row_key];
                 // An open editor's uncommitted text, as the source and Pending
@@ -12699,19 +12707,19 @@ export function GridShell({
                     && live.rowKey === row_key
                     ? live.value
                     : cell === undefined ? undefined : pending_column_cell_text(cell);
-                displayed[column] = value === undefined ? null : {
+                displayed.set(column, value === undefined ? null : {
                     raw: value,
                     formatted: value,
                     bold: false,
                     italic: false,
                     rawType: value === '' ? 'empty' : 'string',
-                };
+                });
             }
-            return displayed;
+            return row_with_cells(loaded, displayed);
         };
         const get_displayed_row = (
             row_index: number,
-        ): (RenderedCell | null)[] | undefined => {
+        ): LoadedRow | undefined => {
             const projected = pending_projection.row_at(row_index);
             // The key the cell was edited under: `f:` above a promoted Header Row.
             const row_key = pending_column_row_target(row_index)?.key;
@@ -12720,29 +12728,27 @@ export function GridShell({
         const get_displayed_source_row = (
             row_index: number,
             projected: ReturnType<typeof pending_projection.row_at>,
-        ): (RenderedCell | null)[] | undefined => {
+        ): LoadedRow | undefined => {
             if (projected !== undefined && projected.kind !== 'source') {
                 const pending_id = projected.kind === 'pending'
                     || projected.kind === 'replacement'
                     ? projected.row.id
                     : undefined;
-                const structural_row = projected.kind === 'removal'
+                const structural_row = row_of_cells((projected.kind === 'removal'
                     ? removal_rendered_rows.get(projected.removal.sourceRow)
-                    : pending_rendered_rows.get(projected.row.id);
+                    : pending_rendered_rows.get(projected.row.id)) ?? []);
                 if (
                     pending_id === undefined
                     || live?.kind !== 'pending'
                     || live.pendingRowId !== pending_id
-                ) return structural_row ?? [];
-                const displayed = [...(structural_row ?? [])];
-                displayed[live.sourceColumn] = {
+                ) return structural_row;
+                return row_with_cells(structural_row, new Map([[live.sourceColumn, {
                     raw: live.value,
                     formatted: live.value,
                     bold: false,
                     italic: false,
                     rawType: live.value === '' ? 'empty' : 'string',
-                };
-                return displayed;
+                }]]));
             }
             // `source_cells` is the row's *cells* (formerly misnamed source_row),
             // renamed so the real source row below can carry that name.
@@ -12759,7 +12765,7 @@ export function GridShell({
                     ?? get_source_row(projected.sourceDisplayRow)
                 : get_source_row(row_index);
             if (source_row === undefined) return undefined;
-            let displayed_row: (RenderedCell | null)[] | undefined;
+            let displayed: Map<number, RenderedCell | null> | undefined;
             for (const source_column of selection.source_columns) {
                 if (source_column >= sheet_meta.columnCount) continue;
                 const key = cell_key(source_row, source_column);
@@ -12776,17 +12782,17 @@ export function GridShell({
                         ? formula_text_for(entry.value, entry.formulaAnchors, entry.valueEditOrder ?? 0)
                         : entry?.value;
                 if (displayed_value === undefined) continue;
-                displayed_row ??= [...source_cells];
-                const source_cell = source_cells[source_column];
-                displayed_row[source_column] = {
+                const source_cell = source_cells.cell(source_column);
+                displayed ??= new Map();
+                displayed.set(source_column, {
                     raw: displayed_value,
                     formatted: displayed_value,
                     bold: source_cell?.bold ?? false,
                     italic: source_cell?.italic ?? false,
                     rawType: entry && !editing && copied_number_intent(entry) ? 'number' : 'string',
-                };
+                });
             }
-            return displayed_row ?? source_cells;
+            return displayed === undefined ? source_cells : row_with_cells(source_cells, displayed);
         };
         // This copy is kept in memory, cell by cell: exact values, which are
         // literal text, and where each came from. The clipboard carries the
@@ -12796,7 +12802,7 @@ export function GridShell({
             display_row: number,
             projected: ReturnType<typeof pending_projection.row_at>,
             source_row: number | undefined,
-            row_cells: (RenderedCell | null)[] | undefined,
+            row_cells: LoadedRow | undefined,
             column: number,
         ): 0 | 1 | 2 => {
             const kind = (literal: true | 'string' | undefined) => (
@@ -12822,7 +12828,7 @@ export function GridShell({
             if (source_row === undefined || column >= sheet_meta.columnCount) return 0;
             const key = cell_key(source_row, column);
             if (live?.kind === 'source' && live.key === key) return 0;
-            return kind(copied_literal(row_cells?.[column], value_entry(dirty.get(key))));
+            return kind(copied_literal(row_cells?.cell(column), value_entry(dirty.get(key))));
         };
         // A shortened name is not the column's name: copy the cells alone.
         const header_left_out = include_header && sheet_meta.columnNamesShortened === true;
@@ -12836,7 +12842,7 @@ export function GridShell({
             // A column name is plain text.
             for (const _ of header_cells) literal.push(edit_syntax === 'markdown' ? 1 : 0);
         }
-        let row_cells_read: (RenderedCell | null)[] | undefined;
+        let row_cells_read: LoadedRow | undefined;
         const result = format_selection_tsv(
             selection,
             (row_index) => {
@@ -12872,7 +12878,7 @@ export function GridShell({
                 );
                 for (const [index, column] of selection.source_columns.entries()) {
                     const number = texts[index] !== ''
-                        && copied_number_text(row_cells_read?.[column], sheet_meta.copyRawNumbers) !== undefined;
+                        && copied_number_text(row_cells_read?.cell(column), sheet_meta.copyRawNumbers) !== undefined;
                     literal.push(number ? COPIED_NUMBER : literal_cell(display_row, projected, source_row, row_cells_read, column));
                 }
             },
@@ -13167,7 +13173,7 @@ export function GridShell({
         const projected = pending_projection.row_at(display_row);
         const cells = get_row(projected?.kind === 'source' ? projected.sourceDisplayRow : display_row);
         return tsv_line_bytes(copy_columns.map((column) => {
-            const cell = cells?.[column];
+            const cell = cells?.cell(column);
             return cell == null ? '' : copied_cell_text(cell, copy_formatting);
         }), has_previous);
     }, [copy_columns, copy_formatting, get_row, pending_projection]);
@@ -14526,12 +14532,11 @@ export function GridShell({
                 });
                 overflow.sort((a, b) => page_areas.get(page_of(b.row))! - page_areas.get(page_of(a.row))!);
             }
-            // The view's own rows first: the loader requests in this order.
-            if (visible.length > 0 || kept.length > 0) {
-                const intervals = [...visible, ...kept.map(({ start, end }) => ({ start, end }))];
-                if (overflow.length) ensure_row_intervals(intervals, overflow);
-                else ensure_row_intervals(intervals);
-            }
+            // The view's own rows first: the loader requests in this order. With
+            // only Pending Rows on screen there are none, and those it had can go.
+            const intervals = [...visible, ...kept.map(({ start, end }) => ({ start, end }))];
+            if (overflow.length) ensure_row_intervals(intervals, overflow);
+            else ensure_row_intervals(intervals);
         },
         [ensure_row_intervals, get_page_size, heavy_rows, pending_projection, vertical_merged_ranges],
     );
@@ -15253,7 +15258,7 @@ export function GridShell({
                     merge_index.is_anchor(row, display_col),
                 ),
             preview_mode,
-            can_highlight: highlight_selection !== null,
+            can_highlight: highlight_selection !== null && !first_rows_only,
             // Hiding rows is offered while a session is held: it is a transform like any
             // other, and the host admits it from the panel holding the session.
             // Preview keeps its refusal — natural source order is a trust
@@ -15271,8 +15276,8 @@ export function GridShell({
             ...(hide_rows_disabled_reason === undefined ? {} : { hide_rows_disabled_reason }),
             selected_row_count,
             selected_column_count: hide_column_targets.length,
-            ...(hide_spans_pending_column
-                ? { hide_columns_disabled_reason: PENDING_COLUMN_HIDE_MESSAGE }
+            ...(hide_spans_pending_column || first_rows_only
+                ? { hide_columns_disabled_reason: first_rows_only ? FIRST_ROWS_WAIT_MESSAGE : PENDING_COLUMN_HIDE_MESSAGE }
                 : {}),
             can_clear_highlight: pending_selection_has_highlight
                 || highlight_selection_may_have_renderable_highlight(
@@ -15424,9 +15429,13 @@ export function GridShell({
                 onHeaderClicked={focus_header_column}
                 onHeaderContextMenu={on_header_context_menu}
                 onVisibleRegionChanged={on_visible_region_changed}
-                onColumnResizeStart={handle_column_resize_start}
-                onColumnResize={handle_column_resize}
-                onColumnResizeEnd={handle_column_resize_end}
+                {...(first_rows_only
+                    ? {}
+                    : {
+                        onColumnResizeStart: handle_column_resize_start,
+                        onColumnResize: handle_column_resize,
+                        onColumnResizeEnd: handle_column_resize_end,
+                    })}
                 onItemHovered={on_item_hovered}
                 onMouseMove={on_mouse_move}
                 onCellsEdited={on_cells_edited_for_glide}
@@ -15455,7 +15464,7 @@ export function GridShell({
                 }}
                 // Do not expose Glide's drag-to-fill affordance. It is easy to
                 // trigger accidentally and duplicates values rather than helping
-                // with Frames' viewing and lightweight editing workflow.
+                // with Table Viewer's viewing and lightweight editing workflow.
                 fillHandle={false}
                 onCellClicked={on_cell_clicked}
                 customRenderers={custom_renderers}
@@ -15524,13 +15533,15 @@ export function GridShell({
               * permutation the user was looking at, which makes a permuted view an
               * ordinary case.
               */}
-            <RowResizeOverlay
-                ref={row_resize_ref}
-                on_resize_start={handle_row_resize_start}
-                on_resize={handle_row_resize_drag}
-                on_resize_end={handle_row_resize_end}
-                on_fit={on_row_fit === undefined ? undefined : handle_row_border_double_click}
-            />
+            {!first_rows_only && (
+                <RowResizeOverlay
+                    ref={row_resize_ref}
+                    on_resize_start={handle_row_resize_start}
+                    on_resize={handle_row_resize_drag}
+                    on_resize_end={handle_row_resize_end}
+                    on_fit={on_row_fit === undefined ? undefined : handle_row_border_double_click}
+                />
+            )}
             {cell_tooltip && (
                 <div
                     ref={cell_tooltip_el_ref}
@@ -15665,7 +15676,7 @@ export function GridShell({
                             // custom height, and counts the rows that do: the
                             // rows the reset changes, as its step in undo
                             // history counts them. Pending Rows keep theirs.
-                            ...(reset_row_count > 0
+                            ...(reset_row_count > 0 && !first_rows_only
                                 ? {
                                     reset_row_count,
                                     // The menu's rows are the host's display
@@ -15741,7 +15752,9 @@ export function GridShell({
                         : has_pending
                             ? { transform_disabled_reason: PENDING_COLUMN_TRANSFORM_MESSAGE }
                             : {})}
-                    {...(has_pending ? { hide_disabled_reason: PENDING_COLUMN_HIDE_MESSAGE } : {})}
+                    {...(has_pending || first_rows_only
+                        ? { hide_disabled_reason: first_rows_only ? FIRST_ROWS_WAIT_MESSAGE : PENDING_COLUMN_HIDE_MESSAGE }
+                        : {})}
                     {...(structure === undefined ? {} : { structure })}
                     on_copy={() => copy_source_selection({
                         y: 0,
@@ -15850,6 +15863,7 @@ export function GridShell({
                             height: row_count,
                         }, true)}
                         on_hide={() => hide_source_column(source_column)}
+                        {...(first_rows_only ? { hide_disabled_reason: FIRST_ROWS_WAIT_MESSAGE } : {})}
                         {...(!source_rename_offered && menu_edits_shown && column_structure_offered
                             ? {
                                 // CSV and TSV rename only new columns.

@@ -1,6 +1,6 @@
 // Generates dist/desktop/THIRD_PARTY_NOTICES.txt for the packaged desktop app.
 //
-// Frames is GPL-3.0; the shipped app must carry the license notices of
+// Table Viewer is GPL-3.0; the shipped app must carry the license notices of
 // the third-party packages bundled into dist/webview + dist/desktop. We take
 // the conservative superset: every production dependency in package-lock.json
 // (the esbuild bundles can only contain code from that closure).
@@ -92,7 +92,7 @@ missing.sort();
 const preamble = [
     'THIRD-PARTY SOFTWARE NOTICES',
     '',
-    'Frames (GPL-3.0) bundles the following third-party npm packages.',
+    'Table Viewer (GPL-3.0) bundles the following third-party npm packages.',
     // Not "the full text of each": a few packages publish a license identifier
     // without shipping the text, and those are listed separately below rather
     // than silently counted as reproduced.

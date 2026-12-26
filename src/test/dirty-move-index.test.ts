@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
     dirty_keys_with_move_closure,
     dirty_move_component_sizes,
@@ -64,5 +64,31 @@ describe('dirty move index', () => {
         expect(dirty_keys_with_move_closure(entries, new Set(['0:1'])))
             .toEqual(new Set(['0:1']));
         expect(dirty_move_component_sizes(entries).get('0:1')).toBe(1);
+    });
+
+    it('walks the pending cells once however many components they form', () => {
+        const count = 2_000;
+        const entries = Array.from({ length: count }, (_, row) => (
+            [`${row}:0`, { value: 'new', base: 'old' }] as const
+        ));
+        // A walk restarted per component steps over everything already counted.
+        let walks = 0;
+        const walk = Set.prototype.values;
+        const counted = function (this: Set<unknown>) {
+            if (this.size > 1) walks += 1;
+            return walk.call(this);
+        };
+        const values = vi.spyOn(Set.prototype, 'values').mockImplementation(counted);
+        const iterate = vi.spyOn(Set.prototype, Symbol.iterator).mockImplementation(counted);
+        let sizes: ReadonlyMap<string, number>;
+        try {
+            sizes = dirty_move_component_sizes(entries);
+        } finally {
+            values.mockRestore();
+            iterate.mockRestore();
+        }
+        expect(sizes.size).toBe(count);
+        expect(new Set(sizes.values())).toEqual(new Set([1]));
+        expect(walks).toBeLessThanOrEqual(1);
     });
 });

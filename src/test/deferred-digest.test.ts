@@ -23,6 +23,7 @@ import {
     type WebviewMessage,
 } from '../types';
 import { attach_viewer, profile_for, type ViewerControllerOptions } from '../viewer-controller';
+import { page_cells } from './helpers/row-page';
 import { fake_viewer_host } from './mocks/host-ports';
 import * as vscode_mock from './mocks/vscode';
 
@@ -223,7 +224,7 @@ async function open(file: string, store: AuthorityFileStateStore, options: Viewe
             await panel.__receive({
                 type: 'requestRows', sheetIndex: 0, startRow: row, count: 1, requestId, generation: latest().generation,
             });
-            return (await answer('rowData', requestId)).rows[0]?.[0]?.raw;
+            return page_cells((await answer('rowData', requestId)).rows)[0]?.[0]?.raw;
         },
         /** Sort by `id`, as the grid asks; resolves with the host's answer. */
         sort(direction: 'asc' | 'desc') {

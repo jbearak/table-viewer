@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { pack_row_page } from '../row-page-codec';
+import { row_cells } from './helpers/row-page';
 import type { RenderedCell } from '../data-source/interface';
 import { MAX_SOURCE_BYTES_PER_PAGE } from '../data-source/row-text-weight';
 import type { HostMessage, WebviewMessage } from '../types';
@@ -20,7 +22,7 @@ function harness(row_count = 1000, row_bytes = 1) {
         type: 'rowData',
         sheetIndex: 0,
         startRow: request.startRow,
-        rows: Array.from({ length: rows }, (_, i) => [cell(`r${request.startRow + i}`), cell('x')]),
+        rows: pack_row_page(Array.from({ length: rows }, (_, i) => [cell(`r${request.startRow + i}`), cell('x')])),
         sourceRows: Array.from({ length: rows }, (_, i) => request.startRow + i),
         requestId: request.requestId,
         generation: 1,
@@ -52,7 +54,7 @@ describe('RowLoader pages shrunk by the host', () => {
         expect(loader.on_row_data(reply(first))).toBe(false);
         expect(requests.map((request) => [request.startRow, request.count])).toEqual([[0, 20], [20, 20]]);
         serve();
-        expect(loader.get_row(30)?.[0]?.raw).toBe('r30');
+        expect(loader.get_row(30)?.cell(0)?.raw).toBe('r30');
     });
 
     it('keeps the raise when the grid re-renders with the sheet\'s own estimate', () => {
@@ -106,10 +108,27 @@ describe('RowLoader pages shrunk by the host', () => {
         expect(loader.page_count).toBe(0);
         serve();
         await expect(kept).resolves.toBe(true);
-        expect(loader.get_row(700)?.[0]?.raw).toBe('r700');
+        expect(loader.get_row(700)?.cell(0)?.raw).toBe('r700');
         // The saved cell is shown on the page that replaced the dropped one.
-        expect(loader.get_row(5)?.[1]?.raw).toBe('saved');
+        expect(loader.get_row(5)?.cell(1)?.raw).toBe('saved');
         loader.unpin_rows(pin);
+    });
+
+    it('starts over, as after a raise, when the sheet itself comes to need smaller pages', async () => {
+        const { loader, requests, serve } = harness(300);
+        loader.ensure_rows(0, 30);
+        serve();
+        const copy = loader.ensure_rows_loaded(0, 299, 'abandon');
+        expect(requests.map(({ startRow }) => startRow)).toEqual([100, 200]);
+        requests.length = 0;
+        loader.configure(0, 300, 1, true, 2, weight_for(20));
+        expect(await copy).toBe(false);
+        // What a copy goes by, to load the rows again in the new pages.
+        expect(loader.repage_count).toBe(1);
+        expect(requests[0]).toMatchObject({ startRow: 0, count: 20 });
+        // Another sheet or a reload is no such start over.
+        loader.configure(0, 300, 2, true, 2, weight_for(10));
+        expect(loader.repage_count).toBe(1);
     });
 
     it('keeps its pages for a raise that leaves the page size as it is, and re-renders', () => {
@@ -142,13 +161,13 @@ describe('RowLoader pages shrunk by the host', () => {
             type: 'rowData',
             sheetIndex: 0,
             startRow: 7,
-            rows: [[null, null]],
+            rows: pack_row_page([[null, null]]),
             sourceRows: [7],
             requestId: request.requestId,
             generation: 1,
         })).toBe(true);
         // Go to, Find and Auto-fit Rows read it as loaded and empty.
-        expect(loader.get_row(7)).toEqual([null, null]);
+        expect(row_cells(loader.get_row(7)!)).toEqual([null, null]);
         expect(loader.get_source_row(7)).toBe(7);
         expect(loader.has_source_row(7)).toBe(true);
         // Not known to be withheld: the reply did not say so.
@@ -163,7 +182,7 @@ describe('RowLoader pages shrunk by the host', () => {
                 type: 'rowData',
                 sheetIndex: 0,
                 startRow: request.startRow,
-                rows: [[null, null]],
+                rows: pack_row_page([[null, null]]),
                 sourceRows: [request.startRow],
                 ...(request.startRow === 7 ? { withheld: true as const } : {}),
                 requestId: request.requestId,
@@ -211,7 +230,7 @@ describe('RowLoader rows already resident when the file changed', () => {
         // The kept rows are outdated: Find, Copy Sheet and the rest stop on them.
         await expect(loader.ensure_rows_loaded(0, 10)).resolves.toBe(false);
         // Painting them until the reload lands is fine.
-        expect(loader.get_row(0)?.[0]?.raw).toBe('r0');
+        expect(loader.get_row(0)?.cell(0)?.raw).toBe('r0');
 
         // The reload's generation loads and serves again.
         loader.configure(0, 1000, 2, true, 2, 1);

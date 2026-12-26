@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
     dialog_state,
-    path_error,
+    path_message,
     path_state,
 } from '../shared/compare-dialog-model';
 import type { ComparePathCheck } from '../shared/ipc';
@@ -23,6 +23,14 @@ describe('path_state', () => {
 
     it('reports an unchecked path as empty, so a field cannot error before its check lands', () => {
         expect(path_state('/tmp/a.xlsx', undefined)).toEqual({ kind: 'empty' });
+    });
+
+    it('says that a check is still out, and offers no Compare on it', () => {
+        const checking = path_state('/tmp/a.xlsx', 'checking');
+        expect(checking).toEqual({ kind: 'checking', path: '/tmp/a.xlsx' });
+        expect(path_message(checking)).toMatch(/still checking/iu);
+        expect(dialog_state(checking, ok('/tmp/b.xlsx')).canCompare).toBe(false);
+        expect(path_state(' ', 'checking')).toEqual({ kind: 'empty' });
     });
 
     it('distinguishes missing from unsupported', () => {
@@ -64,18 +72,18 @@ describe('path_state, unfinished paths', () => {
     });
 });
 
-describe('path_error', () => {
+describe('path_message', () => {
     it('says nothing about a path that is merely unfinished', () => {
-        expect(path_error({ kind: 'incomplete', path: '/x' })).toBeUndefined();
-        expect(path_error({ kind: 'incomplete', path: '/x', completion: '/xy.csv' }))
+        expect(path_message({ kind: 'incomplete', path: '/x' })).toBeUndefined();
+        expect(path_message({ kind: 'incomplete', path: '/x', completion: '/xy.csv' }))
             .toBeUndefined();
     });
 
     it('explains only the states the user must fix', () => {
-        expect(path_error({ kind: 'empty' })).toBeUndefined();
-        expect(path_error(ok('/tmp/a.xlsx'))).toBeUndefined();
-        expect(path_error({ kind: 'missing', path: '/x' })).toMatch(/does not exist/u);
-        expect(path_error({ kind: 'unsupported', path: '/x' })).toMatch(/cannot open/u);
+        expect(path_message({ kind: 'empty' })).toBeUndefined();
+        expect(path_message(ok('/tmp/a.xlsx'))).toBeUndefined();
+        expect(path_message({ kind: 'missing', path: '/x' })).toMatch(/does not exist/u);
+        expect(path_message({ kind: 'unsupported', path: '/x' })).toMatch(/cannot open/u);
     });
 });
 

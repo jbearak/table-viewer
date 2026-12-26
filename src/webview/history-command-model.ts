@@ -149,6 +149,9 @@ export const REOPEN_REQUIRED_SAVE_MESSAGE = 'This view no longer matches the fil
 /** A view gesture that cannot start while another one of this window is in flight. */
 export const VIEW_GESTURE_WAIT_MESSAGE = 'Wait for the table view to finish updating.';
 
+/** Why a column cannot be hidden or fitted while only a workbook's first rows are here. */
+export const FIRST_ROWS_WAIT_MESSAGE = 'Wait for all rows to load.';
+
 /** A view gesture or replay whose open cell editor would not commit. */
 export const FOLD_REFUSED_MESSAGE = 'Finish or cancel the cell edit first.';
 

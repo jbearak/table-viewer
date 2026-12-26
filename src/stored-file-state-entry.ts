@@ -54,7 +54,8 @@ export interface StoredFileStateEntry {
  * of staleness" rather than as infinitely old.
  */
 export function entry_activity_timestamp(entry: StoredFileStateEntry): number | undefined {
-    const stamps = [entry.touchedAtMs, entry.updatedAtMs]
-        .filter((value): value is number => value !== undefined);
-    return stamps.length === 0 ? undefined : Math.max(...stamps);
+    const { touchedAtMs, updatedAtMs } = entry;
+    if (touchedAtMs === undefined) return updatedAtMs;
+    if (updatedAtMs === undefined) return touchedAtMs;
+    return Math.max(touchedAtMs, updatedAtMs);
 }

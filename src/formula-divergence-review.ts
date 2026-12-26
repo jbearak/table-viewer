@@ -347,7 +347,11 @@ function* dependent_steps(
         yield;
         targets = [...used.values(), ...pending];
         from_graph = used.size;
-        calculated = new Map((yield* calculate_workbook_formula_steps(source, { edits: calculation_edits, targets, layouts }, undefined, output_budget))
+        // By plain recursion: which error a loop shows depends on where it is
+        // entered, and that must not depend on formulas too deep to count here.
+        calculated = new Map((yield* calculate_workbook_formula_steps(
+            source, { edits: calculation_edits, targets, layouts }, undefined, output_budget, 'recurse',
+        ))
             .map((result) => [address_key(result), result]));
         // A pending formula that breaks passes it on to the source formulas that use its cell.
         let grew = false;
