@@ -138,6 +138,32 @@ function large_draft() {
 }
 
 describe('SQLite file-state persistence', () => {
+    it('offers to reset a view stored as the wrong type while another draft has pages', async () => {
+        const database = freshDatabase();
+        const first = await open_sqlite_file_state_store(database.databasePath, database.options);
+        await first.store.compare_and_set('/paged.xlsx', 0, large_draft());
+        await first.store.compare_and_set('/view.csv', 0, { activeSheetIndex: 7 });
+        await first.close();
+        // One flipped bit in the row's header turns the 22 characters into a BLOB.
+        const bytes = fs.readFileSync(database.databasePath);
+        const json = bytes.indexOf('{"activeSheetIndex":7}');
+        const type = bytes.lastIndexOf(13 + 2 * 22, bytes.lastIndexOf('/view.csv', json));
+        expect(json - type).toBeLessThan(40);
+        bytes[type]! ^= 1;
+        fs.writeFileSync(database.databasePath, bytes);
+        const opened = await open_sqlite_file_state_store(database.databasePath, database.options);
+        try {
+            const failure = await opened.store.read('/view.csv').catch(error => error);
+            const reset = await opened.store.prepare_saved_view_reset!(failure);
+            expect(reset).toBeTypeOf('function');
+            await (reset as (is_current: () => boolean) => Promise<void>)(() => true);
+            expect((await opened.store.read('/view.csv')).state).toEqual({});
+            expect((await opened.store.read('/paged.xlsx')).state).toEqual(large_draft());
+        } finally {
+            await opened.close();
+        }
+    });
+
     it('keeps a large draft in reusable pages and reconstructs a conflicting or reopened snapshot', async () => {
         const database = freshDatabase();
         const opened = await open_sqlite_file_state_store(database.databasePath, database.options);
@@ -517,6 +543,7 @@ describe('SQLite file-state persistence', () => {
             'finalize_authority_transaction',
             'inspect_authority_transaction',
             'lease_entry',
+            'prepare_saved_view_reset',
             'read',
             'read_authority',
             'stage_authority_transaction',

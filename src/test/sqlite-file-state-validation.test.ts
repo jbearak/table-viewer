@@ -186,9 +186,12 @@ describe('SQLite file-state structural validation', () => {
         expectValidationCategory(database, 'schema');
     });
 
-    it('rejects malformed known leaves without substituting defaults', () => {
+    it('defers malformed ordinary views only on live opens', () => {
         const database = createDatabase();
         insertEntry(database, { activeSheetIndex: 'not-an-integer' });
+
+        expect(validate_sqlite_file_state_database(database, { identity: desktopIdentity, deferSavedViews: true }))
+            .toMatchObject({ entryCount: 1 });
 
         expectValidationCategory(database, 'malformed-state');
     });

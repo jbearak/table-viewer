@@ -5,6 +5,7 @@ import {
     drain_keyed_state_runtime,
     type AuthorityFileStateStore,
     type KeyedFileStatePersistence,
+    type KeyedStateReadTransaction,
 } from './state';
 import {
     initialize_sqlite_database_no_clobber,
@@ -25,6 +26,7 @@ import {
 } from './sqlite-runtime';
 import {
     capture_sqlite_state,
+    damaged_saved_view_path,
     create_sqlite_file_state_read_repository,
     create_sqlite_file_state_write_repository,
 } from './sqlite-file-state-repository';
@@ -236,6 +238,33 @@ export async function open_sqlite_file_state_store(
 ): Promise<OpenedSqliteFileStateStore> {
     const { runtime, persistence } = await open_sqlite_file_state_runtime(databasePath, options);
     const store = create_keyed_authority_store(persistence, getMaxStoredFiles);
+    store.prepare_saved_view_reset = async (error) => {
+        const path = damaged_saved_view_path(error);
+        if (path === undefined) return undefined;
+        const still_damaged = (tx: KeyedStateReadTransaction): boolean => {
+            try {
+                tx.read_entry(path);
+                return false;
+            } catch (failure) {
+                if (damaged_saved_view_path(failure) === path) return true;
+                throw failure;
+            }
+        };
+        // Another view of this file in this process holds the entry's authority,
+        // and may be editing it. The entry must stay until that view closes.
+        const in_use = (tx: KeyedStateReadTransaction): boolean => tx.paths_leased_here().includes(path);
+        const found = await persistence.read_transaction((tx) => (
+            still_damaged(tx) ? in_use(tx) ? 'in-use' : 'damaged' : 'repaired'
+        ));
+        if (found === 'repaired') return 'retry';
+        if (found === 'in-use') return undefined;
+        return (is_current) => persistence.write_transaction('resetSavedView', (tx) => {
+            if (!is_current() || !still_damaged(tx) || in_use(tx)) return;
+            tx.delete_entry(path);
+            tx.set_absence_revision(tx.allocate_revision());
+            tx.set_updated_at((options.now ?? Date.now)());
+        });
+    };
     return {
         store,
         persistence,

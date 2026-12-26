@@ -1882,9 +1882,10 @@ function validate_exact_v1_database(
     database: DatabaseSync,
     identity: SqliteFileStateIdentity,
     supportedProtocol: number,
+    deferSavedViews = false,
 ): void {
     apply_connection_policy(database);
-    validate_sqlite_file_state_database(database, { identity, supportedProtocol });
+    validate_sqlite_file_state_database(database, { identity, supportedProtocol, deferSavedViews });
 }
 
 export function recognize_sqlite_initialization_candidate(
@@ -2293,7 +2294,7 @@ export async function initialize_sqlite_database_no_clobber(
                 ...options,
                 expectedApplicationId,
                 validate(db) {
-                    validate_exact_v1_database(db, identity, supportedProtocol);
+                    validate_exact_v1_database(db, identity, supportedProtocol, true);
                 },
             }, suppliedGate === undefined);
             await emit(options, 'winner-validated');
@@ -2341,7 +2342,7 @@ export async function initialize_sqlite_database_no_clobber(
             ...options,
             expectedApplicationId,
             validate(db) {
-                validate_exact_v1_database(db, identity, supportedProtocol);
+                validate_exact_v1_database(db, identity, supportedProtocol, !wonInstallation);
             },
         }, suppliedGate === undefined);
         await emit(options, 'winner-validated');
@@ -2462,7 +2463,7 @@ export async function install_recognized_sqlite_candidate_no_clobber(
             ...options,
             expectedApplicationId,
             validate(db) {
-                validate_exact_v1_database(db, identity, supportedProtocol);
+                validate_exact_v1_database(db, identity, supportedProtocol, !wonInstallation);
             },
         }, false);
         await emit(options, 'winner-validated');

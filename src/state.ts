@@ -111,6 +111,10 @@ export interface FileStateStore {
 }
 
 export interface AuthorityFileStateStore extends FileStateStore {
+    /** A fresh read can find the view already repaired by a different window. */
+    prepare_saved_view_reset?(error: unknown): Promise<
+        'retry' | undefined | ((is_current: () => boolean) => Promise<void>)
+    >;
     read_authority(file_path: string): Promise<DurableFileAuthority>;
     stage_authority_transaction(
         file_path: string,
@@ -182,6 +186,7 @@ export interface KeyedStateStoreMetadata {
 
 export interface KeyedStateReadTransaction {
     metadata(): KeyedStateStoreMetadata;
+    entry_has_pending_edits(path: string): boolean | undefined;
     read_entry_metadata(path: string): PersistedKeyedStateEntryMetadata | undefined;
     read_entry(path: string): PersistedCompleteKeyedStateEntry | undefined;
     read_authority_stages(path: string): readonly PersistedAuthorityStageRecord[];
@@ -229,7 +234,8 @@ export interface KeyedStateWriteTransaction extends KeyedStateReadTransaction {
         path: string,
         stages: readonly PersistedAuthorityStageRecord[],
     ): void;
-    delete_authority_stages_before(boundary: number): readonly string[];
+    /** Also invalidate copy provenance on the affected entries. */
+    delete_authority_stages_before(boundary: number): boolean;
     delete_entry(path: string): void;
     insert_lease(lease_id: string, path: string): void;
     move_leases(source_paths: readonly string[], destination_path: string): void;
@@ -247,6 +253,7 @@ export type KeyedStateMutationKind =
     | 'touch'
     | 'lease'
     | 'releaseLease'
+    | 'resetSavedView'
     | 'retention';
 
 export interface KeyedFileStatePersistence {
@@ -605,6 +612,10 @@ export function create_keyed_file_state_persistence(
                 nextRecencyOrder,
                 ...(all.updatedAt === undefined ? {} : { updatedAtMs: all.updatedAt }),
             }),
+            entry_has_pending_edits(path) {
+                const entry = all.entries[path];
+                return entry && state_has_pending_edits(entry.state);
+            },
             read_entry_metadata(path) {
                 const entry = all.entries[path];
                 return entry ? metadata_from_entry(path, entry, order.get(path) ?? 0n) : undefined;
@@ -731,17 +742,18 @@ export function create_keyed_file_state_persistence(
                 mark_changed();
             },
             delete_authority_stages_before(boundary) {
-                const affected: string[] = [];
-                for (const [path, entry] of Object.entries(all.entries)) {
+                let changed = false;
+                for (const entry of Object.values(all.entries)) {
                     const stages = Object.values(entry.stages ?? {});
                     const retained = stages.filter((stage) => stage.createdAt >= boundary);
                     if (retained.length === stages.length) continue;
                     if (retained.length === 0) delete entry.stages;
                     else entry.stages = Object.fromEntries(retained.map((stage) => [stage.id, stage]));
-                    affected.push(path);
+                    delete entry.copyProvenance;
+                    changed = true;
                     mark_changed();
                 }
-                return affected;
+                return changed;
             },
             delete_entry(path) {
                 if (!all.entries[path]) return;
@@ -834,14 +846,7 @@ function cleanup_stale_stages(
     tx: KeyedStateWriteTransaction,
     now: number,
 ): boolean {
-    const affectedPaths = tx.delete_authority_stages_before(now - STALE_STAGE_MS);
-    for (const path of affectedPaths) {
-        const metadata = tx.read_entry_metadata(path);
-        if (metadata?.copyProvenance) {
-            tx.write_entry_metadata({ ...metadata, copyProvenance: undefined });
-        }
-    }
-    return affectedPaths.length > 0;
+    return tx.delete_authority_stages_before(now - STALE_STAGE_MS);
 }
 
 /**
@@ -868,7 +873,7 @@ function evict_entries(
     ]);
     for (const path of [...tx.paths_leased_here(), ...protectedPaths]) {
         // Only a stored entry may be subtracted from the number stored.
-        if (!exempt.has(path) && tx.read_entry_metadata(path)) exempt.add(path);
+        if (!exempt.has(path) && tx.entry_has_pending_edits(path) !== undefined) exempt.add(path);
     }
     const excess = stored - exempt.size - limit;
     if (excess <= 0) return false;
@@ -1410,6 +1415,11 @@ export function create_keyed_authority_store(
                     canonicalKey,
                     persistence.canonicalization_revision_policy,
                 );
+                // Check a deferred view before the coordinator adopts its authority.
+                // After a reset the file starts again with empty authority.
+                if (!movedPaths && !copyFromIfAbsent && tx.entry_has_pending_edits(canonicalPath) === false) {
+                    tx.read_entry(canonicalPath);
+                }
                 if (copyFromIfAbsent) {
                     const result = copy_in_transaction(
                         tx,

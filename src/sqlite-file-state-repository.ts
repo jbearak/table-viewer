@@ -3,10 +3,12 @@ import {
     SQLITE_FILE_STATE_MAX_COUNTER,
 } from './sqlite-file-state-schema';
 import {
+    SqliteFileStateError,
     sqlite_file_state_counter_error,
     sqlite_file_state_protocol_error,
     sqlite_file_state_malformed_error,
 } from './sqlite-file-state-errors';
+import { POSSIBLE_UNSAVED_WORK } from './sqlite-file-state-validation';
 import { validate_version_directory } from './cell-version-pages';
 import {
     DRAFT_PAGES_SQL, KEEP_PAGED_AT_BYTES, PAGE_DRAFT_AT_BYTES,
@@ -48,6 +50,13 @@ export interface SqliteFileStateRepositoryOptions {
     readonly now?: () => number;
     /** Only hashes of recently validated page collections. No state is shared. */
     readonly verified?: Set<string>;
+}
+
+// Keep the key (including a possible pre-canonicalization alias) out of diagnostics.
+const damaged_views = new WeakMap<SqliteFileStateError, string>();
+
+export function damaged_saved_view_path(error: unknown): string | undefined {
+    return error instanceof SqliteFileStateError ? damaged_views.get(error) : undefined;
 }
 
 function malformed(): never {
@@ -211,10 +220,11 @@ function metadata_from_row(
         : integer(tx, row.copy_source_revision, 'copy source revision');
     if ((copyId === undefined) !== (copyPath === undefined)
         || (copyId === undefined) !== (copyRevision === undefined)) malformed();
+    if (row.copy_revision_out_of_range === 1n) malformed();
     const stageCount = row.authority_stage_count === undefined
         ? undefined
         : integer(tx, row.authority_stage_count, 'authority stage count', 0, Number.MAX_SAFE_INTEGER);
-    return {
+    const metadata: PersistedKeyedStateEntryMetadata = {
         path: text(row.path),
         stateRevision: integer(tx, row.state_revision, 'state revision'),
         hasPendingEdits: integer(tx, row.has_pending_edits, 'pending flag', 0, 1) === 1,
@@ -256,6 +266,8 @@ function metadata_from_row(
                 ),
             }),
     };
+    validate_metadata(metadata);
+    return metadata;
 }
 
 const ENTRY_METADATA_COLUMNS = `e.path, e.state_revision, e.has_pending_edits,
@@ -263,6 +275,8 @@ const ENTRY_METADATA_COLUMNS = `e.path, e.state_revision, e.has_pending_edits,
     e.projection_revision, e.physical_digest, e.recency_order, e.updated_at_ms,
     e.touched_at_ms, e.recovery_entry_id, e.recovery_record_id,
     e.copy_id, e.copy_source_path, e.copy_source_revision,
+    e.copy_source_revision >= (SELECT next_revision FROM state_meta WHERE singleton = 1)
+        AS copy_revision_out_of_range,
     (SELECT count(*) FROM authority_stages s WHERE s.entry_path = e.path)
         AS authority_stage_count,
     (SELECT min(s.created_at_ms) FROM authority_stages s WHERE s.entry_path = e.path)
@@ -359,6 +373,11 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
         };
     }
 
+    entry_has_pending_edits(path: string): boolean | undefined {
+        const row = this.#tx.prepare('SELECT has_pending_edits FROM entries WHERE path = ?').get(path);
+        return row && row.has_pending_edits === 1n;
+    }
+
     read_entry_metadata(path: string): PersistedKeyedStateEntryMetadata | undefined {
         const row = this.#tx.prepare(`SELECT ${ENTRY_METADATA_COLUMNS}
             FROM entries e WHERE e.path = ?`).get(path);
@@ -377,15 +396,28 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
         const row = this.#tx.prepare(`SELECT ${COMPLETE_ENTRY_COLUMNS}
             FROM entries e WHERE e.path = ?`).get(path);
         if (!row) return undefined;
-        const metadata = metadata_from_row(this.#tx, row);
-        const paged = pages_active(this.#tx)
-            ? read_draft_pages(this.#tx, path, text(row.state_json))
+        // Text that is no longer text is left for the decoder to refuse below, as
+        // it is when no draft in the database has pages.
+        const paged = typeof row.state_json === 'string' && pages_active(this.#tx)
+            ? read_draft_pages(this.#tx, path, row.state_json)
             : undefined;
-        // A live reader needs the same recoverable versions as a fresh
-        // opener. Reuse a prior check only for the same verified bytes.
-        const decoded = decode_state_json(paged?.json ?? row.state_json,
-            paged !== undefined && !this.#verified.has(paged.digest));
-        if (paged && stored_pending_edits_version(decoded.state) !== 3) malformed();
+        let metadata: PersistedKeyedStateEntryMetadata;
+        let decoded: DecodedStateJson;
+        try {
+            metadata = metadata_from_row(this.#tx, row);
+            // Inline drafts were validated at launch. Check deferred views here too.
+            decoded = decode_state_json(paged?.json ?? row.state_json,
+                paged ? !this.#verified.has(paged.digest) : !metadata.hasPendingEdits);
+            if (paged && stored_pending_edits_version(decoded.state) !== 3) malformed();
+        } catch (error) {
+            if (!paged && row.authority_stage_count === 0n
+                && error instanceof SqliteFileStateError
+                && (error.category === 'malformed-state' || error.category === 'counter')
+                && !this.#tx.prepare(`SELECT 1 FROM entries WHERE path = ? AND ${POSSIBLE_UNSAVED_WORK}`).get(path)) {
+                damaged_views.set(error, path);
+            }
+            throw error;
+        }
         if (state_has_pending_edits(decoded.state) !== metadata.hasPendingEdits) malformed();
         if (paged) this.#remember_verified(paged.digest);
         return {
@@ -536,7 +568,7 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
             const pending = integer(tx, prior.has_pending_edits, 'pending edits', 0, 1) === 1;
             if (paged && !pending) malformed();
             if (!paged || paged.json !== undefined) {
-                const current = decode_state_json(paged?.json ?? json, paged !== undefined).state;
+                const current = decode_state_json(paged?.json ?? json, paged !== undefined || !pending).state;
                 if (state_has_pending_edits(current) !== pending
                     || (paged && stored_pending_edits_version(current) !== 3)) malformed();
             }
@@ -810,24 +842,22 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
         if (!keeps_v3) this.#check_retirement = true;
     }
 
-    delete_authority_stages_before(boundary: number): readonly string[] {
+    delete_authority_stages_before(boundary: number): boolean {
         const tx = this.#write_tx();
         const safeBoundary = safe_input_integer(
             boundary,
             Number.MIN_SAFE_INTEGER,
             Number.MAX_SAFE_INTEGER,
         );
-        const paths = tx.prepare(`SELECT DISTINCT s.entry_path
-            FROM authority_stages s INDEXED BY authority_stages_by_age
-            WHERE s.created_at_ms < ?
-            ORDER BY s.entry_path`).all(safeBoundary)
-            .map((row) => text(row.entry_path));
-        if (paths.length > 0) {
-            tx.prepare(`DELETE FROM authority_stages INDEXED BY authority_stages_by_age
-                WHERE created_at_ms < ?`).run(safeBoundary);
-            this.#check_retirement = true;
-        }
-        return paths;
+        // Cleanup runs on unrelated writes. Never decode another entry's metadata here.
+        tx.prepare(`UPDATE entries SET copy_id = NULL, copy_source_path = NULL, copy_source_revision = NULL
+            WHERE path IN (SELECT entry_path FROM authority_stages INDEXED BY authority_stages_by_age
+                WHERE created_at_ms < ?) AND copy_id IS NOT NULL`).run(safeBoundary);
+        const result = tx.prepare(`DELETE FROM authority_stages INDEXED BY authority_stages_by_age
+            WHERE created_at_ms < ?`).run(safeBoundary);
+        if (!result.changes) return false;
+        this.#check_retirement = true;
+        return true;
     }
 
     delete_entry(path: string): void {
@@ -883,6 +913,7 @@ export function create_sqlite_file_state_read_repository(
     const repository = new SqliteFileStateRepository(tx, options);
     return {
         metadata: () => repository.metadata(),
+        entry_has_pending_edits: (path) => repository.entry_has_pending_edits(path),
         read_entry_metadata: (path) => repository.read_entry_metadata(path),
         read_entry: (path) => repository.read_entry(path),
         read_authority_stages: (path) => repository.read_authority_stages(path),
@@ -903,6 +934,7 @@ export function create_sqlite_file_state_write_repository(
         finish: () => repository.finish(),
         replace_state: (entry, proposal) => repository.replace_state(entry, proposal),
         metadata: () => repository.metadata(),
+        entry_has_pending_edits: (path) => repository.entry_has_pending_edits(path),
         read_entry_metadata: (path) => repository.read_entry_metadata(path),
         read_entry: (path) => repository.read_entry(path),
         read_authority_stages: (path) => repository.read_authority_stages(path),
@@ -969,7 +1001,9 @@ export function scan_sqlite_file_state_inspection(
     // PID and heartbeat checks elsewhere for the same reason).
     const extra = pages_active(tx) ? ` + (SELECT COALESCE(SUM(length(CAST(p.payload AS BLOB))), 0)
         FROM draft_pages p WHERE p.entry_path = e.path)` : '';
-    return tx.prepare(`SELECT e.path, e.has_pending_edits, e.updated_at_ms, e.touched_at_ms,
+    return tx.prepare(`SELECT e.path, e.has_pending_edits,
+        CASE WHEN e.updated_at_ms BETWEEN 0 AND 9007199254740991 THEN e.updated_at_ms END AS updated_at_ms,
+        CASE WHEN e.touched_at_ms BETWEEN 0 AND 9007199254740991 THEN e.touched_at_ms END AS touched_at_ms,
         length(CAST(e.state_json AS BLOB))${extra} AS size_bytes,
         EXISTS(SELECT 1 FROM entry_leases l WHERE l.current_entry_path = e.path
             AND l.writer_session_id = ?) AS is_leased_here,

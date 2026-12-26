@@ -113,6 +113,7 @@ export const node_file_system_port: FileSystemPort = {
 export interface DesktopUiDialogs {
     show_warning(message: string): void;
     show_error(message: string): void | Promise<void>;
+    show_saved_view_reset_dialog(): Promise<'reset' | 'cancel'>;
     show_file_size_limit_dialog(
         details: FileSizeLimitDialogDetails,
     ): Promise<FileSizeLimitDialogChoice>;
@@ -124,6 +125,7 @@ export function create_desktop_ui_port(dialogs: DesktopUiDialogs): HostUiPort {
     return {
         show_warning: (message) => dialogs.show_warning(message),
         show_error: (message) => dialogs.show_error(message),
+        show_saved_view_reset_dialog: () => dialogs.show_saved_view_reset_dialog(),
         show_file_size_limit_dialog: (details) =>
             dialogs.show_file_size_limit_dialog(details),
         open_setting: (target) => dialogs.open_setting(target),

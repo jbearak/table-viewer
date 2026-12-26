@@ -1719,22 +1719,31 @@ describe('public SQLite open failure distinctions and preservation', () => {
         expect(fs.readFileSync(databasePath())).toEqual(before);
     });
 
-    it('preserves a malformed branded database instead of replacing it', async () => {
+    it.each([false, true])('defers malformed views only without pending edits (pending %s)', async pending => {
         await initialize();
         const direct = new DatabaseSync(databasePath());
-        direct.exec('PRAGMA ignore_check_constraints = ON');
         direct.prepare(`INSERT INTO entries (
             path, state_revision, state_json, has_pending_edits,
             authority_commit_sequence, authority_revision, physical_revision,
             projection_revision, physical_digest, recency_order, updated_at_ms,
             touched_at_ms, recovery_entry_id, recovery_record_id,
             copy_id, copy_source_path, copy_source_revision
-        ) VALUES ('file:///malformed.csv', 1, '{"activeSheetIndex":"bad"}', 0,
-            0, 0, 0, 0, NULL, 1, NULL, NULL, 'entry', NULL, NULL, NULL, NULL)`).run();
+        ) VALUES ('file:///malformed.csv', 1, ?, ?,
+            0, 0, 0, 0, NULL, 1, NULL, NULL, 'entry', NULL, NULL, NULL, NULL)`).run(
+            pending ? '{"activeSheetIndex":"bad","pendingEdits":{}}' : '{"activeSheetIndex":"bad"}',
+            Number(pending),
+        );
         direct.exec('UPDATE state_meta SET next_revision = 2, next_recency_order = 2');
         direct.close();
         const before = fs.readFileSync(databasePath());
 
+        if (!pending) {
+            const opened = await publicOpen();
+            try {
+                await expectCategory(opened.store.read('file:///malformed.csv'), 'malformed-state');
+            } finally { await opened.close(); }
+            return;
+        }
         await expectCategory(publicOpen(), 'malformed-state');
         expect(fs.readFileSync(databasePath())).toEqual(before);
     });

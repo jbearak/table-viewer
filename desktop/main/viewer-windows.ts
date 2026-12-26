@@ -28,6 +28,7 @@ import type { AuthorityFileStateStore } from '../../src/state';
 import {
     file_size_limit_dialog_detail,
     file_size_limit_dialog_message,
+    saved_view_reset_dialog,
     type ViewerHost,
 } from '../../src/host-ports';
 import { canonical_file_key } from '../../src/resource-identity';
@@ -1608,6 +1609,19 @@ export class ViewerWindowManager {
                 },
                 show_error: (message) => {
                     return message_box({ type: 'error', message }).then(() => {});
+                },
+                show_saved_view_reset_dialog: async () => {
+                    const { message, detail, action } = saved_view_reset_dialog;
+                    const { response } = await message_box({
+                        type: 'warning',
+                        message,
+                        detail,
+                        buttons: [action, 'Cancel'],
+                        defaultId: 1,
+                        cancelId: 1,
+                        noLink: true,
+                    });
+                    return response === 0 ? 'reset' : 'cancel';
                 },
                 show_file_size_limit_dialog: async (details) => {
                     const { response } = await message_box({
