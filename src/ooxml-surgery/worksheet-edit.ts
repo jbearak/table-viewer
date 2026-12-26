@@ -7,6 +7,7 @@ import {
     formula_tag_summary,
     is_xlsx_formula_edit,
     set_dimension_row_extent,
+    spreadsheetml_dimension,
     update_formula_cached_values,
     writable_worksheet_sheet_data,
     widen_dimension,
@@ -20,7 +21,7 @@ import {
 import type { WorksheetEditRequest, WorksheetEditResult } from './types';
 import { compile_workbook_formula_graph } from '../formula-dependencies';
 import { is_xlsx_formula_text } from '../xlsx-formula';
-import { utf8_text } from '../ooxml-worksheet-scan';
+import { moved_row_elements, utf8_text, type RowElementIndex } from '../ooxml-worksheet-scan';
 
 function appended_row_xml(
     row: NonNullable<WorksheetEditRequest['row_changes']>['appendRows'][number],
@@ -207,8 +208,11 @@ export function apply_worksheet_edits(request: WorksheetEditRequest): WorksheetE
             formula_result_updates: [],
         };
     }
+    let row_elements: RowElementIndex | undefined;
     let worksheet_xml = cell_edits.length > 0
-        ? apply_cell_edits(structural_xml, cell_edits, options, source_formulas)
+        ? apply_cell_edits(structural_xml, cell_edits, options, source_formulas, request.locate_rows
+            ? (index) => { row_elements = index; }
+            : undefined)
         : structural_xml;
     const invalidations = options.formula_result_invalidations ?? [];
     const structural_cache_targets = invalidations.length > 0
@@ -236,6 +240,7 @@ export function apply_worksheet_edits(request: WorksheetEditRequest): WorksheetE
             if (edit.row > max_row) max_row = edit.row;
             if (edit.col > max_col) max_col = edit.col;
         }
+        const before_widening = worksheet_xml;
         worksheet_xml = widen_dimension(
             worksheet_xml,
             min_row,
@@ -243,6 +248,12 @@ export function apply_worksheet_edits(request: WorksheetEditRequest): WorksheetE
             max_row,
             max_col,
         );
+        const widened_by = worksheet_xml.length - before_widening.length;
+        if (row_elements !== undefined && widened_by !== 0) {
+            row_elements = moved_row_elements(
+                row_elements, spreadsheetml_dimension(before_widening)!.start, widened_by,
+            );
+        }
     }
 
     let relationships_xml: string | null = null;
@@ -264,6 +275,7 @@ export function apply_worksheet_edits(request: WorksheetEditRequest): WorksheetE
         worksheet_xml,
         relationships_xml,
         formula_removed,
+        ...(row_elements === undefined ? {} : { row_elements }),
         calculation_chain_stale: content_changed && (
             formula_removed
             || structurally_changed

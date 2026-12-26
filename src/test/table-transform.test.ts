@@ -423,7 +423,7 @@ describe('table transforms', () => {
         expect(instrumentation.indexBufferCount).toBe(0);
     });
 
-    it('cancels key preparation across thousands of surviving missing values', async () => {
+    it('cancels while ranking a column whose surviving cells are all missing', async () => {
         const size = 5001;
         const instrumentation: TransformSortInstrumentation = {
             numericSortKeyBuilds: 0,
@@ -444,12 +444,13 @@ describe('table transforms', () => {
                 sort: [{ colIndex: 0, direction: 'asc' }],
                 filters: [filter('equals', 'keep', 1)],
             },
-            () => (instrumentation.peakNumericSortKeySlots ?? 0) > 0,
+            () => (instrumentation.indexBufferAllocations ?? 0) > 1,
             instrumentation,
         )).rejects.toMatchObject({ name: 'AbortError' });
 
+        // No surviving row holds a value, so nothing was ranked on the way.
         expect(instrumentation.numericSortKeyBuilds).toBe(0);
-        expect(instrumentation.numericSortKeySlots).toBe(0);
+        expect(instrumentation.numericSortKeySlots ?? 0).toBe(0);
         expect(instrumentation.transformColumnValueSlots).toBe(0);
         expect(instrumentation.indexBufferCount).toBe(0);
         expect(instrumentation.indexBufferBytes).toBe(0);
@@ -493,7 +494,7 @@ describe('table transforms', () => {
         expect(instrumentation.transformColumnValueSlots ?? 0).toBe(0);
     });
 
-    it('keeps cooperative sort index storage to two typed buffers', async () => {
+    it('holds at most three index buffers to rank a column and order its rows', async () => {
         const size = 5000;
         const instrumentation: TransformSortInstrumentation = {
             numericSortKeyBuilds: 0,
@@ -513,10 +514,11 @@ describe('table transforms', () => {
         );
 
         expect(result.indices).toBeInstanceOf(Uint32Array);
-        expect(instrumentation.indexBufferAllocations).toBe(2);
-        expect(instrumentation.indexBufferReleases).toBe(1);
-        expect(instrumentation.peakIndexBufferCount).toBe(2);
-        expect(instrumentation.peakIndexBufferBytes).toBe(size * 4 * 2);
+        // The rows, and beside them two to sort the values and then one to order the rows.
+        expect(instrumentation.indexBufferAllocations).toBe(4);
+        expect(instrumentation.indexBufferReleases).toBe(3);
+        expect(instrumentation.peakIndexBufferCount).toBe(3);
+        expect(instrumentation.peakIndexBufferBytes).toBe(size * 4 * 3);
         expect(instrumentation.indexBufferCount).toBe(1);
         expect(instrumentation.indexBufferBytes).toBe(size * 4);
     });
@@ -576,8 +578,9 @@ describe('table transforms', () => {
         expect(instrumentation.transformColumnValueSlots).toBe(0);
         expect(instrumentation.peakNumericSortKeySlots).toBe(5);
         expect(instrumentation.numericSortKeySlots).toBe(0);
+        expect(instrumentation.rankedValues).toBe(5);
         expect(instrumentation.peakIndexBufferCount).toBe(2);
-        expect(instrumentation.peakIndexBufferBytes).toBe(size * 4 + 5 * 4);
+        expect(instrumentation.peakIndexBufferBytes).toBe(5 * 4 * 2);
         expect(instrumentation.indexBufferCount).toBe(1);
         expect(instrumentation.indexBufferBytes).toBe(5 * 4);
     });
@@ -615,7 +618,7 @@ describe('table transforms', () => {
         expect(instrumentation.numericSortKeySlots).toBe(0);
         expect(instrumentation.peakIndexBufferCount).toBe(3);
         expect(instrumentation.peakIndexBufferBytes).toBe(
-            size * 4 + survivor_count * 4 * 2,
+            survivor_count * 4 * 3,
         );
         expect(instrumentation.indexBufferCount).toBe(1);
         expect(instrumentation.indexBufferBytes).toBe(survivor_count * 4);
@@ -657,7 +660,8 @@ describe('table transforms', () => {
         expect(result.rowCount).toBe(row_count);
         expect(instrumentation.peakTransformColumnValueSlots).toBe(row_count);
         expect(instrumentation.transformColumnValueSlots).toBe(0);
-        expect(instrumentation.peakNumericSortKeySlots).toBe(row_count);
+        // The rows repeat 17 numbers, so no sort reads more.
+        expect(instrumentation.peakNumericSortKeySlots).toBe(17);
         expect(instrumentation.numericSortKeySlots).toBe(0);
     });
 
@@ -1163,8 +1167,9 @@ describe('table transforms', () => {
         expect(result.rowCount).toBe(129);
         expect(instrumentation.filterOperandCaseFolds).toBe(2);
         expect(instrumentation.numericFilterOperandKeyBuilds ?? 0).toBe(0);
-        // The second predicate is reached only by rows passing the first.
-        expect(instrumentation.filterRowCaseFolds).toBe(257 + 129);
+        // Once for each of the two values, and again for the one that passes
+        // the first predicate, however many rows hold them.
+        expect(instrumentation.filterRowCaseFolds).toBe(2 + 1);
         expect(instrumentation.numericFilterRowKeyBuilds ?? 0).toBe(0);
     });
 
@@ -1514,12 +1519,12 @@ describe('table transforms', () => {
 
         await run(
             (instrumentation) => instrumentation.numericSortComparisons > 0
-                && instrumentation.indexBufferAllocations === 1,
-            1,
+                && instrumentation.indexBufferAllocations === 2,
+            2,
         );
         await run(
-            (instrumentation) => (instrumentation.indexBufferAllocations ?? 0) >= 2,
-            2,
+            (instrumentation) => (instrumentation.indexBufferAllocations ?? 0) >= 3,
+            3,
         );
     });
 

@@ -509,7 +509,7 @@ function parquet_warnings(reader: ParquetReader): string[] {
         const described = left_out.slice(0, MAX_WARNING_NAMES).map((variable) =>
             variable.role === 'nested'
                 ? `"${variable.name}" (a list, map, or struct)`
-                : `"${variable.name}" (${variable.notRead ?? 'a type Frames does not read'})`);
+                : `"${variable.name}" (${variable.notRead ?? 'a type Table Viewer does not read'})`);
         const more = left_out.length > MAX_WARNING_NAMES
             ? ` and ${left_out.length - MAX_WARNING_NAMES} more`
             : '';

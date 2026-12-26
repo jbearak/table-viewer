@@ -223,12 +223,12 @@ function refusal_message(
     const lead = "Can't save these row and column changes: ";
     switch (code) {
         case 'unrenderable-formula':
-            return `${lead}Frames can't adjust ${location_text(location)}`
+            return `${lead}Table Viewer can't adjust ${location_text(location)}`
                 + `${issue === undefined ? '' : ` (${unrenderable_formula_reason(issue)})`}.`;
         case 'grouped-formula':
             return `${lead}${location_text(location)} is an array formula or a data table that refers to rows or columns being changed.`;
         case 'ambiguous-defined-name':
-            return `${lead}${location_text(location)} refers to cells without naming their sheet, so Frames can't tell which sheet it means.`;
+            return `${lead}${location_text(location)} refers to cells without naming their sheet, so Table Viewer can't tell which sheet it means.`;
         case 'unshare-limit':
             return `${lead}rewriting the shared formulas on ${location_text(location)} would write more than `
                 + `${MAX_UNSHARED_FOLLOWER_FORMULAS.toLocaleString('en-US')} formulas or 64 MiB of formula text.`;
@@ -238,11 +238,11 @@ function refusal_message(
         case 'rule-split-limit':
             return `${lead}they would split ${location_text(location)} into more than ${MAX_RULE_SPLIT} rules.`;
         case 'rule-anchor':
-            return `${lead}${location_text(location)} covers separate areas, and Frames can't tell which cell its formula is relative to.`;
+            return `${lead}${location_text(location)} covers separate areas, and Table Viewer can't tell which cell its formula is relative to.`;
         case 'conditional-formatting-threshold':
-            return `${lead}${location_text(location)} has a threshold formula Frames can't adjust.`;
+            return `${lead}${location_text(location)} has a threshold formula Table Viewer can't adjust.`;
         case 'conditional-formatting-priority':
-            return `${lead}${location_text(location)} would have to be split, and its sheet has rule priorities Frames can't renumber.`;
+            return `${lead}${location_text(location)} would have to be split, and its sheet has rule priorities Table Viewer can't renumber.`;
     }
 }
 

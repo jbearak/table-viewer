@@ -10,12 +10,9 @@ import { parse_cell_highlight_key } from './cell-highlights';
 import { CompareDataSource } from './diff-compare/compare-session';
 import { clamp_row_height } from './webview/row-heights';
 import { deep_clone_and_freeze } from './immutable';
+import { with_packed_formula_lists } from './packed-formula-lists';
 import { compute_column_histogram, type ColumnHistogram } from './histograms';
-import type {
-    ColumnAnalysis,
-    ColumnAnalysisCache,
-    ColumnIdentityRequirement,
-} from './column-analysis';
+import { ColumnAnalysisLruCache } from './column-analysis-cache';
 import {
     compute_transform,
     InvalidNumericFilterOperandError,
@@ -311,93 +308,10 @@ const READ_AHEAD_ROWS = 1_000;
 /** Far fewer than the cache holds, so short pages do not push each other out before they are asked for. */
 const READ_AHEAD_PAGES = 16;
 const READ_AHEAD_BYTES = 8 * 1024 * 1024;
-const DEFAULT_MAX_CACHED_TRANSFORM_CELLS = 1_000_000;
-const DEFAULT_MAX_CACHED_TRANSFORM_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_CACHED_HISTOGRAM_BYTES = 16 * 1024 * 1024;
 const CACHE_ARRAY_OVERHEAD_BYTES = 64;
 const CACHE_OBJECT_OVERHEAD_BYTES = 64;
 const CACHE_REFERENCE_BYTES = 8;
-
-class ColumnAnalysisLruCache implements ColumnAnalysisCache {
-    private readonly entries = new Map<string, ColumnAnalysis>();
-    private retained_cells = 0;
-    private retained_bytes = 0;
-
-    constructor(
-        private readonly max_cells: number,
-        private readonly max_bytes: number,
-    ) {}
-
-    get(
-        sheet_index: number,
-        column_index: number,
-        identity_requirement: ColumnIdentityRequirement,
-    ): ColumnAnalysis | undefined {
-        const key = `${sheet_index}:${column_index}`;
-        const entry = this.entries.get(key);
-        if (!entry) return undefined;
-        if (
-            identity_requirement === 'complete'
-            && !entry.filterIdentityComplete
-        ) return entry;
-        this.entries.delete(key);
-        this.entries.set(key, entry);
-        return entry;
-    }
-
-    set(
-        sheet_index: number,
-        column_index: number,
-        analysis: ColumnAnalysis,
-    ): void {
-        const key = `${sheet_index}:${column_index}`;
-        const previous = this.entries.get(key);
-        if (previous !== undefined) {
-            if (
-                previous.filterIdentityComplete
-                || !analysis.filterIdentityComplete
-            ) {
-                this.entries.delete(key);
-                this.entries.set(key, previous);
-                return;
-            }
-        }
-        if (
-            analysis.retainedSlots > this.max_cells
-            || analysis.estimatedBytes > this.max_bytes
-            || this.max_cells <= 0
-            || this.max_bytes <= 0
-        ) return;
-
-        if (previous !== undefined) {
-            this.retained_cells -= previous.retainedSlots;
-            this.retained_bytes -= previous.estimatedBytes;
-            this.entries.delete(key);
-        }
-        while (
-            (
-                this.retained_cells + analysis.retainedSlots > this.max_cells
-                || this.retained_bytes + analysis.estimatedBytes > this.max_bytes
-            )
-            && this.entries.size > 0
-        ) {
-            const oldest_key = this.entries.keys().next().value as string;
-            const oldest = this.entries.get(oldest_key)!;
-            this.entries.delete(oldest_key);
-            this.retained_cells -= oldest.retainedSlots;
-            this.retained_bytes -= oldest.estimatedBytes;
-        }
-        this.entries.set(key, analysis);
-        this.retained_cells += analysis.retainedSlots;
-        this.retained_bytes += analysis.estimatedBytes;
-    }
-
-    clear(): void {
-        this.entries.clear();
-        this.retained_cells = 0;
-        this.retained_bytes = 0;
-    }
-}
 
 function retained_string_bytes(value: string | undefined): number {
     return value === undefined
@@ -611,7 +525,6 @@ export class ViewerPanelCore {
         private source: DataSource,
         opts?: {
             maxCachedPages?: number;
-            maxCachedTransformCells?: number;
             maxCachedTransformBytes?: number;
             maxCachedHistogramBytes?: number;
             onTransformCommit?: TransformCommit;
@@ -666,10 +579,7 @@ export class ViewerPanelCore {
         },
     ) {
         this.max_cached_pages = opts?.maxCachedPages ?? DEFAULT_MAX_CACHED_PAGES;
-        this.column_analysis_cache = new ColumnAnalysisLruCache(
-            opts?.maxCachedTransformCells ?? DEFAULT_MAX_CACHED_TRANSFORM_CELLS,
-            opts?.maxCachedTransformBytes ?? DEFAULT_MAX_CACHED_TRANSFORM_BYTES,
-        );
+        this.column_analysis_cache = new ColumnAnalysisLruCache(opts?.maxCachedTransformBytes);
         this.histogram_cache = new HistogramLruCache(
             opts?.maxCachedHistogramBytes ?? DEFAULT_MAX_CACHED_HISTOGRAM_BYTES,
         );
@@ -987,7 +897,7 @@ export class ViewerPanelCore {
             core: {
                 generation: this._generation,
                 sourceGeneration: this._source_generation,
-                meta: this.source.meta(),
+                meta: with_packed_formula_lists(this.source.meta()),
                 // Sampled here, beside the generation, and that adjacency is the
                 // whole point: PanelSession builds every delivery from one
                 // `snapshot_material()` call, so the keys and the generation the
@@ -1498,6 +1408,9 @@ export class ViewerPanelCore {
             return false;
         }
         for (const change of prepared.changes) {
+            if (!transform_is_active(change.state)) {
+                this.column_analysis_cache.clear_sheet(change.sheetIndex);
+            }
             const mapping_moved = mapping_change_moves_rows(
                 this.transform_indices.get(change.sheetIndex),
                 change.indices,
@@ -2166,6 +2079,10 @@ export class ViewerPanelCore {
             }
             this.inverse_transform_indices.delete(msg.sheetIndex);
             this.transform_states.set(msg.sheetIndex, clone_transform(msg.state));
+            // A cleared view reads no column, so its sheet's go with it.
+            if (!transform_is_active(msg.state)) {
+                this.column_analysis_cache.clear_sheet(msg.sheetIndex);
+            }
             this._generation += 1;
             // This sheet's mapping moved and no other sheet's did; see
             // `mapping_generation`. Recorded after the bump so it names the generation the

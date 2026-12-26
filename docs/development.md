@@ -62,7 +62,7 @@ Nothing in that directory is modified, deleted, or set aside automatically.
 
 Both products expose the contents of that database to the user: the desktop app
 under **Stored File State…** (in the app menu on macOS, the File menu elsewhere),
-and the extension as the **Frames: Manage Stored File State** command. Both
+and the extension as the **Table Viewer: Manage Stored File State** command. Both
 open the same interface — one entry per remembered file, with its size, when it
 was last used, and whether it has unsaved edits or is open right now — and both
 run the same code, `src/state-inspector/ui.ts`, bundled once per host.
@@ -104,7 +104,7 @@ Three rules apply to every route, and all of them live in
   edits stay protected by their own gate, which is about the payload rather than
   about who was holding the row.
 
-  **Automatic eviction follows the same rule.** `entry_is_leased_here` in
+  **Automatic eviction follows the same rule.** `paths_leased_here` in
   `src/state.ts` is deliberately named for what it asks, and `evict_entries` is
   its only caller. Before, a lease left by a killed process pinned an entry
   against the `maxStoredFiles` cap forever *and* made it unclearable by hand —
@@ -166,8 +166,8 @@ What it does, in order:
    - Installs that VSIX with `--install-extension … --force` into every editor found on `PATH`, trying `code`, `code-insiders`, `codium`, `kiro`, `antigravity`, `cursor`, and `windsurf`. Editors that aren't installed are reported as `not found` and skipped; an install that fails is reported as `failed` and does not stop the run. Finding no editors at all is a warning, not an error.
 4. **Desktop app** (skipped with `--no-desktop`):
    - Skipped with a warning — not an error — on non-macOS hosts. `desktop/electron-builder.yml` does configure Windows targets, but the script's install step is macOS-specific (it copies into `/Applications` and clears the quarantine attribute), so it stays macOS-only. On Windows, run `npm run desktop:package:win` and install by hand: it writes four files to `dist/desktop-packages/`, so run the `table-viewer-<version>-<arch>-setup.exe` matching your machine's architecture (`x64` or `arm64`). The `-portable.exe` of the same architecture is the alternative — it runs as-is with no Start Menu entry and registers per-user **Open with** handlers on first launch.
-   - `npm run desktop:package:dir` builds the unpacked bundle at `dist/desktop-packages/mac-<arch>/Frames.app`.
-   - Deletes any existing `/Applications/Frames.app` and copies the fresh build in its place. Note this **replaces** an app installed there by other means. It also deletes `/Applications/Table Viewer.app`, the app's name before 1.0.
+   - `npm run desktop:package:dir` builds the unpacked bundle at `dist/desktop-packages/mac-<arch>/Table Viewer.app`.
+   - Deletes any existing `/Applications/Table Viewer.app` and copies the fresh build in its place. Note this **replaces** an app installed there by other means. It also deletes `/Applications/Frames.app` if that is this app under the name it had in 1.0.0.
    - Clears the quarantine attribute (`xattr -dr com.apple.quarantine`) on the installed copy, so the unsigned build launches without the Gatekeeper prompt described in [desktop/README.md](../desktop/README.md).
 5. **Summary** — prints the VSIX filename and the installed app path, listing only the halves that actually ran.
 
@@ -212,7 +212,7 @@ git tag -d v<version> && git reset --hard HEAD~1
 
 ## pqparser
 
-Frames reads Parquet files with [pqparser](https://github.com/jbearak/pqparser), which is not on npm. `package.json` installs it from the tarball attached to its GitHub release, and `package-lock.json` records that tarball's sha512, so npm refuses a tarball whose bytes differ from it. The tarball embeds pqparser's wasm module, so installing it needs no Rust. The extension and desktop bundles inline the package.
+Table Viewer reads Parquet files with [pqparser](https://github.com/jbearak/pqparser), which is not on npm. `package.json` installs it from the tarball attached to its GitHub release, and `package-lock.json` records that tarball's sha512, so npm refuses a tarball whose bytes differ from it. The tarball embeds pqparser's wasm module, so installing it needs no Rust. The extension and desktop bundles inline the package.
 
 To move to a new version, release it from pqparser (its README's Release section: pushing a tag `vX.Y.Z` makes the release), then:
 
