@@ -49,11 +49,16 @@ import {
 } from './worksheet-layout';
 import { output_walk_budget } from './formula-output-readers';
 import { formula_graph_of, type WorkbookFormulaImpact } from './formula-dependencies';
+import { FormulaRangeMemo, type RangeTotal } from './formula-range-memo';
 import { reads_grouped_output, spill_formula, spill_origin, table_owner } from './xlsx-formula-cache';
 import { is_plain_record } from './plain-record';
 
 const MAX_RANGE_CELLS_PER_READ = 8_192;
 const MAX_RANGE_COLUMNS_PER_READ = 256;
+/** A range at least this tall shares what it reads with later ranges, unless it is wider than one read. */
+const MIN_SHARED_RANGE_ROWS = 32;
+/** Rows a shared range reads first, before it knows how far it will get. */
+const FIRST_SHARED_READ_ROWS = 64;
 const PARSER_WORK_PER_CHECKPOINT = 1_024;
 const EDITS_PER_CHECKPOINT = 8_192;
 // Excel's documented formula-text limit, plus the editor's leading '='.
@@ -63,6 +68,16 @@ const MAX_CALCULATED_FORMULA_LENGTH = 8_193;
 // removed and Excel recalculates them when the saved workbook opens.
 const MAX_SYNCHRONOUS_CALCULATION_WORK = 262_144;
 const CALCULATION_WORK_EXHAUSTED = Symbol('calculation-work-exhausted');
+const NESTED_TOO_DEEP = Symbol('nested-too-deep');
+// Formulas, parentheses, calls and signs evaluated inside one another each take
+// native stack. Past this many, the next formula starts on a stack of its own
+// and the outer ones wait.
+const MAX_NESTING_PER_STACK = 128;
+// Stacks waiting at once, about 15 MB, and cells their formulas have read and
+// not yet added, about 25 MB. Past either, the outermost stack is dropped and
+// its formulas run again.
+const MAX_WAITING_STACKS = 64;
+const MAX_WAITING_CELLS = 131_072;
 
 export interface FormulaCalculationAddress {
     readonly sheetIndex: number;
@@ -245,7 +260,11 @@ export interface FormulaCalculationSchedule {
     readonly workSliceMs?: number;
 }
 
-type CalculationSteps<T> = Generator<void, T, void>;
+/**
+ * Yields nothing to let other work run, or a formula nested too deeply to be
+ * evaluated here, and goes on once that formula's value is in the memo.
+ */
+type CalculationSteps<T> = Generator<FormulaCalculationAddress | void, T, void>;
 
 type Scalar =
     | { readonly kind: 'number'; readonly value: number }
@@ -467,18 +486,24 @@ export function output_visit_budget() {
  * The interface names only edits and targets. Formula parsing, recursion,
  * cross-sheet lookup, range streaming, memoization, and error containment stay
  * behind this seam. Range reads stream in 8K-cell chunks with an index of
- * populated rows on sparse sheets. Partial requests involving groups or
- * tables can also need the source dependency graph and one impact walk.
+ * populated rows on sparse sheets, and formulas share the cells their ranges
+ * have in common. Partial requests involving groups or tables can also need
+ * the source dependency graph and one impact walk.
  *
  * Yields between bounded pieces of work, so a caller that is itself a
  * generator (the Save warnings' review) can run it in the same slices.
+ *
+ * `nested_deep` says what happens to formulas nested past
+ * `MAX_NESTING_PER_STACK`: they go on a stack of their own, they recurse until
+ * the native stack is full, or their target is skipped.
  */
 export function* calculate_workbook_formula_steps(
     source: DataSource,
     request: FormulaCalculationRequest,
     max_work?: number,
     output_budget = output_visit_budget(),
-): CalculationSteps<readonly FormulaCalculationResult[]> {
+    nested_deep: 'stack' | 'recurse' | 'skip' = 'stack',
+): Generator<void, readonly FormulaCalculationResult[], void> {
     const sheets = source.meta().sheets;
     const layouts = request.layouts !== undefined && request.layouts.length === sheets.length
         ? request.layouts
@@ -609,7 +634,7 @@ export function* calculate_workbook_formula_steps(
         c && (c.unknownOutput || c.outputs.length || c.dynamic || c.tables || c.tableOwners || c.tablesUnknown));
     const moved = workbook?.worksheets.some(s => s.rows.hasLiveChange || s.columns.hasLiveChange);
     let impact: WorkbookFormulaImpact | null | undefined;
-    function* affected(): CalculationSteps<WorkbookFormulaImpact | null> {
+    function* affected(): Generator<void, WorkbookFormulaImpact | null, void> {
         if (impact !== undefined) return impact;
         const graph = !moved && formula_graph_of(sheets);
         impact = graph ? yield* graph.invalidatedBySteps(edits.values(), {
@@ -632,7 +657,10 @@ export function* calculate_workbook_formula_steps(
         }
         if (active.length) growth.set(sheet, active);
     }
+    let output_charges = 0;
     const charge_output = (units: number) => {
+        output_charges += 1;
+        if (resume_at !== undefined) return;
         if ((output_budget.remaining -= units) < 0) throw CALCULATION_WORK_EXHAUSTED;
         consume_work(units);
     };
@@ -698,12 +726,33 @@ export function* calculate_workbook_formula_steps(
         return visited;
     };
     const memo = new Map<string, Scalar>();
+    let range_memo = new FormulaRangeMemo<FormulaCalculationError>();
+    /** Cells read for a shared range that must be evaluated again each time. */
+    let unkept_cells = 0;
     const visiting = new Set<string>();
+    /** The cells of `visiting`, outermost first. */
+    const unfinished: FormulaCalculationAddress[] = [];
+    /** Formulas that waited, directly or not, for one that overflowed the native stack on a stack of its own: that one. */
+    const waited_for = new Map<string, FormulaCalculationAddress>();
+    /** What is being evaluated inside one another on the current stack, and the cells read for it. */
+    let nesting = 0;
+    let held_cells = 0;
+    /** Whether any formula has needed a stack of its own. */
+    let outgrew_stack = false;
+    /** What formulas came to before the calculation started over. */
+    const earlier = new Map<string, Scalar>();
+    /** The formulas on the way to where a skipped target was too deep. */
+    const leads_deep = new Set<string>();
+    /**
+     * Set while a formula starts on a new stack, or a dropped one runs again:
+     * the cell where new work begins. Everything before it is already charged.
+     */
+    let resume_at: string | undefined;
     let parser_work = 0;
     let work_remaining = max_work;
 
     const consume_work = (units: number): void => {
-        if (work_remaining === undefined) return;
+        if (work_remaining === undefined || resume_at !== undefined) return;
         if (units > work_remaining) throw CALCULATION_WORK_EXHAUSTED;
         work_remaining -= units;
     };
@@ -733,7 +782,6 @@ export function* calculate_workbook_formula_steps(
         count: number,
         columns: readonly number[],
     ): (RenderedCell | null)[][] => {
-        consume_work(count * columns.length);
         const rows = Array.from(
             { length: count },
             () => columns.map(() => null as RenderedCell | null),
@@ -805,9 +853,10 @@ export function* calculate_workbook_formula_steps(
         }
     };
 
-    const read_cell = (address: FormulaCalculationAddress): RenderedCell | null | undefined => (
-        read_cells(address.sheetIndex, address.row, 1, [address.column])[0]?.[0]
-    );
+    const read_cell = (address: FormulaCalculationAddress): RenderedCell | null | undefined => {
+        consume_work(1);
+        return read_cells(address.sheetIndex, address.row, 1, [address.column])[0]?.[0];
+    };
 
     /**
      * The text a formula evaluates as: rendered from its anchors for the
@@ -938,7 +987,9 @@ export function* calculate_workbook_formula_steps(
             const operator = this.formula[this.offset];
             if (operator === '+' || operator === '-') {
                 this.offset += 1;
+                nesting += 1;
                 const value = arithmetic_number(yield* this.unary());
+                nesting -= 1;
                 return arithmetic_error(value)
                     ?? finite_number(operator === '-' ? -(value as number) : value as number);
             }
@@ -959,7 +1010,9 @@ export function* calculate_workbook_formula_steps(
             yield* this.whitespace();
             if (this.formula[this.offset] === '(') {
                 this.offset += 1;
+                nesting += 1;
                 const value = yield* this.additive();
+                nesting -= 1;
                 yield* this.whitespace();
                 if (this.formula[this.offset] !== ')') return PARSE_ERROR;
                 this.offset += 1;
@@ -1057,7 +1110,10 @@ export function* calculate_workbook_formula_steps(
             yield* this.whitespace();
             if (this.formula[this.offset] !== '(') return PARSE_ERROR;
             this.offset += 1;
-            return yield* this.call(identifier[1].toUpperCase());
+            nesting += 1;
+            const value = yield* this.call(identifier[1].toUpperCase());
+            nesting -= 1;
+            return value;
         }
 
         private *call(name: string): CalculationSteps<FormulaValue> {
@@ -1067,8 +1123,7 @@ export function* calculate_workbook_formula_steps(
                 // inside an unsupported function as a partial calculation.
                 return UNSUPPORTED_FUNCTION;
             }
-            let total = 0;
-            let count = 0;
+            const sum: RangeTotal = { total: 0, count: 0 };
             let calculation_error: Scalar | undefined;
             yield* this.whitespace();
             if (this.formula[this.offset] === ')') {
@@ -1078,15 +1133,12 @@ export function* calculate_workbook_formula_steps(
             while (true) {
                 const argument = yield* this.additive();
                 const error = argument.kind === 'range'
-                    ? yield* this.aggregate_range(argument, (number) => {
-                        total += number;
-                        count += 1;
-                    })
+                    ? yield* this.aggregate_range(argument, sum)
                     : argument.kind === 'number'
-                    ? (total += argument.value, count += 1, undefined)
+                    ? (sum.total += argument.value, sum.count += 1, undefined)
                     : argument.kind === 'unknown' ? argument : undefined;
                 calculation_error ??= error;
-                if (!Number.isFinite(total)) return NUMERIC_ERROR;
+                if (!Number.isFinite(sum.total)) return NUMERIC_ERROR;
                 yield* this.whitespace();
                 if (this.formula[this.offset] === ')') {
                     this.offset += 1;
@@ -1097,15 +1149,12 @@ export function* calculate_workbook_formula_steps(
             }
             if (calculation_error) return calculation_error;
             return name === 'AVERAGE'
-                ? count === 0 ? NUMERIC_ERROR : finite_number(total / count)
-                : finite_number(total);
+                ? sum.count === 0 ? NUMERIC_ERROR : finite_number(sum.total / sum.count)
+                : finite_number(sum.total);
         }
 
-        private *aggregate_range(
-            range: RangeValue,
-            accept: (number: number) => void,
-        ): CalculationSteps<Scalar | undefined> {
-            if (reads_output(range.sheetIndex, range)) return UNSUPPORTED_FUNCTION;
+        /** The rows of a range that can hold a value, or null to visit them all. */
+        private *rows_with_values(range: RangeValue): CalculationSteps<Int32Array | null> {
             // A range past one read, with fewer populated rows in it than it
             // spans, visits only rows that can hold a value. Without a layout a
             // range the sheet fills never builds the index. Under one, source
@@ -1115,70 +1164,107 @@ export function* calculate_workbook_formula_steps(
             const populated = span * (range.lastColumn - range.firstColumn + 1) > MAX_RANGE_CELLS_PER_READ
                 ? source.populated_canonical_rows?.(range.sheetIndex)
                 : undefined;
+            if (populated === undefined) return null;
             const in_range = (rows: ArrayLike<number>): number =>
                 first_at_or_after(rows, range.lastRow + 1) - first_at_or_after(rows, range.firstRow);
-            let sparse: Int32Array | null = null;
-            if (populated !== undefined) {
-                const moved = workbook?.worksheets[range.sheetIndex] !== undefined;
-                if (moved || populated.length < span || in_range(populated) < span) {
-                    const visit = yield* rows_to_visit(range.sheetIndex, populated);
-                    if (!moved || in_range(visit) < span) sparse = visit;
-                }
-            }
+            const moved = workbook?.worksheets[range.sheetIndex] !== undefined;
+            if (!moved && populated.length >= span && in_range(populated) >= span) return null;
+            const visit = yield* rows_to_visit(range.sheetIndex, populated);
+            return !moved || in_range(visit) < span ? visit : null;
+        }
+
+        /** Add the numbers in a range to `sum`; the first Unknown stops it. */
+        private *aggregate_range(range: RangeValue, sum: RangeTotal): CalculationSteps<Scalar | undefined> {
+            const sheet_index = range.sheetIndex;
+            if (reads_output(sheet_index, range)) return UNSUPPORTED_FUNCTION;
+            const sparse = yield* this.rows_with_values(range);
             for (
-                let column_start = range.firstColumn;
-                column_start <= range.lastColumn;
-                column_start += MAX_RANGE_COLUMNS_PER_READ
+                let first_column = range.firstColumn;
+                first_column <= range.lastColumn;
+                first_column += MAX_RANGE_COLUMNS_PER_READ
             ) {
-                const column_count = Math.min(
-                    MAX_RANGE_COLUMNS_PER_READ,
-                    range.lastColumn - column_start + 1,
-                );
-                const columns = Array.from({ length: column_count }, (_, i) => column_start + i);
-                const rows_per_read = Math.max(1, Math.floor(MAX_RANGE_CELLS_PER_READ / column_count));
-                if (sparse !== null) {
-                    let index = first_at_or_after(sparse, range.firstRow);
-                    while (index < sparse.length && sparse[index] <= range.lastRow) {
-                        // One read covers a run of consecutive visited rows
-                        // up to a read's height; a blank row is never read, so
-                        // never charged against the work budget.
-                        const row_start = sparse[index];
-                        let row_end = row_start;
-                        index += 1;
-                        while (
-                            index < sparse.length
-                            && sparse[index] === row_end + 1
-                            && sparse[index] < row_start + rows_per_read
-                            && sparse[index] <= range.lastRow
-                        ) row_end = sparse[index++];
-                        const row_count = row_end - row_start + 1;
-                        const error = yield* this.aggregate_rows(range.sheetIndex, row_start, row_count, columns, accept);
-                        if (error) return error;
+                const last_column = Math.min(range.lastColumn, first_column + MAX_RANGE_COLUMNS_PER_READ - 1);
+                const width = last_column - first_column + 1;
+                const columns = Array.from({ length: width }, (_, index) => first_column + index);
+                const rows_per_read = Math.max(1, Math.floor(MAX_RANGE_CELLS_PER_READ / width));
+                // A position is a row, or an entry of `sparse` when only those rows are visited.
+                const first = sparse === null ? range.firstRow : first_at_or_after(sparse, range.firstRow);
+                const end = sparse === null ? range.lastRow + 1 : first_at_or_after(sparse, range.lastRow + 1);
+                const shared = end - first >= MIN_SHARED_RANGE_ROWS
+                    && range.lastColumn - range.firstColumn < MAX_RANGE_COLUMNS_PER_READ;
+                const box = { sheetIndex: sheet_index, firstColumn: first_column, lastColumn: last_column };
+                // Adding is left to right, so a total can go on from a shorter
+                // range's only if both began with it.
+                const start = shared && sum.count === 0
+                    ? `${sheet_index}:${range.firstRow}:${first_column}:${last_column}:${sparse === null}`
+                    : undefined;
+                const known = start === undefined ? undefined : range_memo.longest_finished(start, range.lastRow);
+                let position = first;
+                let row = range.firstRow;
+                if (known !== undefined) {
+                    sum.total = known.total;
+                    sum.count = known.count;
+                    position = known.lastRead;
+                    row = known.lastRow + 1;
+                    consume_work((position - first) * width);
+                }
+                let last_read = position;
+                let batch_rows = shared ? FIRST_SHARED_READ_ROWS : rows_per_read;
+                const unkept_before = unkept_cells;
+                while (position < end) {
+                    // One read covers consecutive rows up to its height. A row
+                    // `sparse` leaves out is blank, so it is never read, and never
+                    // charged against the work budget. A cell already kept is
+                    // charged like one read again: the budget refuses the same
+                    // formulas either way.
+                    last_read = position;
+                    const read_start = sparse === null ? position : sparse[position];
+                    let read_rows = Math.min(rows_per_read, end - position);
+                    if (sparse !== null) {
+                        let consecutive = 1;
+                        while (consecutive < read_rows
+                            && sparse[position + consecutive] === read_start + consecutive) consecutive += 1;
+                        read_rows = consecutive;
+                    }
+                    position += read_rows;
+                    consume_work(read_rows * width);
+                    const read_end = read_start + read_rows;
+                    row = Math.max(row, read_start);
+                    while (row < read_end) {
+                        if (shared) {
+                            const reached = range_memo.add(box, row, read_end, sum);
+                            if (typeof reached === 'string') return { kind: 'unknown', error: reached };
+                            row = reached;
+                        }
+                        if (row < read_end) {
+                            let batch_end = Math.min(row + batch_rows, read_end);
+                            if (shared) batch_end = range_memo.next_kept_row(box, row + 1, batch_end);
+                            const cells = (batch_end - row) * width;
+                            held_cells += cells;
+                            const error = yield* this.aggregate_rows(sheet_index, row, batch_end - row, columns, shared, sum);
+                            held_cells -= cells;
+                            if (error) return error;
+                            row = batch_end;
+                            batch_rows = Math.min(batch_rows * 2, rows_per_read);
+                        }
                         yield;
                     }
-                    continue;
                 }
-                for (
-                    let row_start = range.firstRow;
-                    row_start <= range.lastRow;
-                    row_start += rows_per_read
-                ) {
-                    const row_count = Math.min(rows_per_read, range.lastRow - row_start + 1);
-                    const error = yield* this.aggregate_rows(range.sheetIndex, row_start, row_count, columns, accept);
-                    if (error) return error;
-                    yield;
+                if (start !== undefined && known?.lastRow !== range.lastRow && unkept_cells === unkept_before) {
+                    range_memo.finish(start, known, { ...sum, lastRow: range.lastRow, lastRead: last_read });
                 }
             }
             return undefined;
         }
 
-        /** Accept the numbers in one read of consecutive rows; the first Unknown stops it. */
+        /** Add the numbers in one read of consecutive rows; the first Unknown stops it. */
         private *aggregate_rows(
             sheet_index: number,
             row_start: number,
             row_count: number,
             columns: readonly number[],
-            accept: (number: number) => void,
+            shared: boolean,
+            sum: RangeTotal,
         ): CalculationSteps<Scalar | undefined> {
             const rows = read_cells(sheet_index, row_start, row_count, columns);
             for (let row_offset = 0; row_offset < row_count; row_offset += 1) {
@@ -1188,12 +1274,27 @@ export function* calculate_workbook_formula_steps(
                         row: row_start + row_offset,
                         column: columns[column_offset],
                     };
+                    const charges = output_charges;
                     const scalar = yield* evaluate_cell(
                         address,
                         rows[row_offset]?.[column_offset] ?? null,
                     );
-                    if (scalar.kind === 'unknown') return scalar;
-                    if (scalar.kind === 'number') accept(scalar.value);
+                    const unknown = scalar.kind === 'unknown';
+                    const number = scalar.kind === 'number' ? scalar.value : undefined;
+                    if (shared) {
+                        // Keep only what evaluating the cell again would repeat
+                        // for free: not a cell whose check for grouped outputs
+                        // is charged every time, nor a cycle still being followed.
+                        if ((output_charges === charges || memo.has(address_key(address)))
+                            && !(unknown && visiting.has(address_key(address)))) {
+                            range_memo.keep(sheet_index, address.row, address.column, unknown ? scalar.error : number);
+                        } else unkept_cells += 1;
+                    }
+                    if (unknown) return scalar;
+                    if (number !== undefined) {
+                        sum.total += number;
+                        sum.count += 1;
+                    }
                 }
             }
             return undefined;
@@ -1204,8 +1305,23 @@ export function* calculate_workbook_formula_steps(
         if (!valid_address(address)) return PARSE_ERROR;
         const key = address_key(address);
         const cached = memo.get(key);
-        if (cached) return cached;
+        if (cached) {
+            if (key === resume_at) resume_at = undefined;
+            return cached;
+        }
         if (visiting.has(key)) return CYCLE;
+        if (leads_deep.has(key)) throw NESTED_TOO_DEEP;
+        const overflowed = waited_for.get(key);
+        const tried_as = overflowed && address_key(overflowed);
+        // Tried again before the formulas between: they can be many, and it can
+        // fit now, because compiled code takes less stack.
+        if (overflowed && tried_as && !memo.has(tried_as) && !visiting.has(tried_as)) {
+            visiting.add(key);
+            unfinished.push(address);
+            yield overflowed;
+            unfinished.pop();
+            visiting.delete(key);
+        }
 
         const edit = edits.get(key);
         if (!edit && check_intermediates && reads_output(address.sheetIndex, {
@@ -1251,8 +1367,22 @@ export function* calculate_workbook_formula_steps(
                 || (check_intermediates && (yield* affected())?.forSheet(address.sheetIndex)
                     .has(address.row, address.column) !== false));
         if (evaluates_formula) {
+            if (key === resume_at) resume_at = undefined;
+            if (nesting >= MAX_NESTING_PER_STACK && nested_deep !== 'recurse') {
+                if (nested_deep === 'skip') throw NESTED_TOO_DEEP;
+                outgrew_stack = true;
+                yield address;
+                return memo.get(key)!;
+            }
             visiting.add(key);
-            const value = yield* new Parser(formula, address.sheetIndex, address.row).parse();
+            unfinished.push(address);
+            nesting += 1;
+            const parsed = yield* new Parser(formula, address.sheetIndex, address.row).parse();
+            // Which error a loop shows depends on where it was entered, so one
+            // evaluated again keeps the first: all that read it show the same.
+            const value = earlier.get(key) ?? parsed;
+            nesting -= 1;
+            unfinished.pop();
             visiting.delete(key);
             memo.set(key, value);
             return value;
@@ -1267,31 +1397,125 @@ export function* calculate_workbook_formula_steps(
         return value;
     };
 
-    const results: FormulaCalculationResult[] = [];
-    for (const target of request.targets) {
-        let calculated: Scalar;
-        try {
-            calculated = yield* evaluate_cell(target);
-        } catch (error) {
-            if (error === CALCULATION_WORK_EXHAUSTED) return results;
-            if (!is_stack_overflow(error)) throw error;
-            // Nested too deeply for the native stack (a long chain of cells
-            // each naming the next, or deep parentheses): this target gets no
-            // result, so Save leaves its cache for Excel to recalculate, and the
-            // rest still calculate. Only finished cells were memoized; the ones
-            // the overflow abandoned are still marked as being visited.
-            visiting.clear();
-            yield;
-            continue;
+    /**
+     * Evaluate a target the way plain recursion would, however deep its
+     * formulas nest: the same cells, once each, in the same order, so a cycle
+     * is found at the same cell. Each stack waits for the formula on the next.
+     * The formulas of a dropped stack stay in `visiting`; each runs again, the
+     * innermost first, once the one it was waiting for has a value. A stack is
+     * dropped only when many more have piled up on it, so a long chain costs
+     * about twice its work, and wide rows cost theirs once.
+     *
+     * A formula that overflows the native stack runs again on one of its own:
+     * those before it on the stack may have left it too little. If it overflows
+     * that too, the target gets no result, and what waited for it is noted.
+     */
+    const evaluate_target = function* (target: FormulaCalculationAddress): Generator<void, Scalar, void> {
+        const stacks = [{ root: target, steps: evaluate_cell(target), nesting: 0, cells: 0 }];
+        while (true) {
+            const stack = stacks[stacks.length - 1];
+            ({ nesting, cells: held_cells } = stack);
+            let next: FormulaCalculationAddress;
+            let step: ReturnType<typeof stack.steps.next>;
+            try {
+                step = stack.steps.next();
+            } catch (error) {
+                const deepest = unfinished.pop();
+                if (nested_deep !== 'stack' || deepest === undefined || !is_stack_overflow(error)) throw error;
+                if (address_key(deepest) === address_key(stack.root)) {
+                    for (const waiting of unfinished) waited_for.set(address_key(waiting), deepest);
+                    throw error;
+                }
+                outgrew_stack = true;
+                // Rebuilt, because the overflow can have come between the two.
+                visiting.clear();
+                for (const waiting of unfinished) visiting.add(address_key(waiting));
+                resume_at = address_key(deepest);
+                stacks.splice(0, stacks.length, { root: deepest, steps: evaluate_cell(deepest), nesting: 0, cells: 0 });
+                continue;
+            }
+            stack.nesting = nesting;
+            stack.cells = held_cells;
+            if (!step.done) {
+                if (!step.value) {
+                    yield;
+                    continue;
+                }
+                next = step.value;
+                resume_at = address_key(next);
+            } else {
+                stacks.pop();
+                if (stacks.length > 0) continue;
+                const reader = unfinished.pop();
+                if (reader === undefined) return step.value;
+                visiting.delete(address_key(reader));
+                next = reader;
+                resume_at = address_key(stack.root);
+            }
+            stacks.push({ root: next, steps: evaluate_cell(next), nesting: 0, cells: 0 });
+            let waiting_cells = stacks.reduce((sum, { cells }) => sum + cells, 0);
+            while (stacks.length > MAX_WAITING_STACKS || waiting_cells > MAX_WAITING_CELLS) {
+                waiting_cells -= stacks.shift()!.cells;
+            }
         }
-        results.push(calculated.kind === 'number'
+    };
+
+    const results: (FormulaCalculationResult | undefined)[] = request.targets.map(() => undefined);
+    /** Gives a target its result, unless it has one. */
+    const settle = (index: number, calculated: Scalar): void => {
+        const target = request.targets[index];
+        results[index] ??= calculated.kind === 'number'
             ? { ...target, value: result_text(calculated.value) }
             : { ...target, error: calculated.kind === 'unknown'
                 ? calculated.error
-                : 'numeric error' });
-        yield;
+                : 'numeric error' };
+    };
+    /** Returns whether the budgets lasted. */
+    const calculate_targets = function* (): Generator<void, boolean, void> {
+        for (let index = 0; index < request.targets.length; index += 1) {
+            resume_at = undefined;
+            try {
+                settle(index, yield* evaluate_target(request.targets[index]));
+            } catch (error) {
+                if (error === NESTED_TOO_DEEP) for (const key of visiting) leads_deep.add(key);
+                visiting.clear();
+                unfinished.length = 0;
+                if (error === CALCULATION_WORK_EXHAUSTED) return false;
+                if (error !== NESTED_TOO_DEEP && !is_stack_overflow(error)) throw error;
+                // Overflowed the native stack, in one formula's parentheses or
+                // in a chain on a single stack: this target gets no result, so
+                // Save leaves its cache for Excel to recalculate, and the rest
+                // still calculate. Only finished cells were memoized.
+            }
+            yield;
+        }
+        return true;
+    };
+
+    const outputs_remaining = output_budget.remaining;
+    if (!(yield* calculate_targets()) && outgrew_stack) {
+        // What is finished is kept, also of targets that come later.
+        for (const [index, target] of request.targets.entries()) {
+            const calculated = memo.get(address_key(target));
+            if (calculated) settle(index, calculated);
+        }
+        // Formulas this deep can use up a budget that would have lasted for the
+        // other targets had they overflowed the native stack and been skipped.
+        // So all is calculated again the way plain recursion would. How deep
+        // the native stack goes varies, so if that runs out as well, then once
+        // more without the deep ones. Each time has the whole budget: a save
+        // takes at most three times its own.
+        for (nested_deep of ['recurse', 'skip'] as const) {
+            output_budget.remaining = outputs_remaining;
+            work_remaining = max_work;
+            for (const [key, value] of memo) earlier.set(key, value);
+            memo.clear();
+            waited_for.clear();
+            range_memo = new FormulaRangeMemo();
+            if (yield* calculate_targets()) break;
+        }
     }
-    return results;
+    return results.filter((result) => result !== undefined);
 }
 
 /**
