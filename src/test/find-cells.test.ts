@@ -574,6 +574,26 @@ describe('find_cells', () => {
             }
         });
 
+        it('reads more rows apart together while that is quick', async () => {
+            const order = shuffled();
+            for (const [ms, most] of [[1, 1_024], [20, 256]]) {
+                const none = sheet(new Set());
+                const read = none.read_rows_indexed.getMockImplementation()!;
+                let now = 0;
+                none.read_rows_indexed.mockImplementation((sheet_index, wanted) => {
+                    now += ms;
+                    return read(sheet_index, wanted);
+                });
+                const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+                try {
+                    await search(none.source, { rowRuns: [0, 0, order.length], to: { row: order.length - 1, column: 2 } }, order);
+                } finally {
+                    clock.mockRestore();
+                }
+                expect(Math.max(...none.read_rows_indexed.mock.calls.map(([, wanted]) => wanted.length))).toBe(most);
+            }
+        });
+
         it('reads heavy rows a page at a time, and only those shown', async () => {
             const { source, read_rows, read_rows_indexed } = sheet(new Set());
             const kept = Uint32Array.of(6, 7, 300, 20_001, 20_002, 20_003, 30_000);

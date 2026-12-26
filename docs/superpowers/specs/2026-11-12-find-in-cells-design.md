@@ -133,7 +133,8 @@ shows that row empty after all, as in a damaged Parquet file, the walk goes on.
   about a quarter of the reads the whole file would, all that is left is searched
   the same way at once. So a near match takes a few reads, and a far one little
   more than reading the file. Where a view shows one row in eight or fewer, only
-  the rows shown are read, up to 256 together; so are rows heavy enough for the
+  the rows shown are read, 256 together, or up to 1,024 while that is quick, as
+  the grid reads ahead; so are rows heavy enough for the
   grid to page them by fewer, as many together as the grid reads.
 - **Others**: rows are read as the grid's pages are, in larger blocks.
 
