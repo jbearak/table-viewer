@@ -306,7 +306,7 @@ describe('compare mode controller', () => {
 
         expect(warning).toHaveBeenCalledTimes(1);
         expect(warning).toHaveBeenCalledWith(
-            'Frames could not compare some visible cells. '
+            'Table Viewer could not compare some visible cells. '
             + 'Unhighlighted cells may still differ.',
         );
         expect(log).toHaveBeenCalledTimes(1);

@@ -10,6 +10,7 @@ import { parse_cell_highlight_key } from './cell-highlights';
 import { CompareDataSource } from './diff-compare/compare-session';
 import { clamp_row_height } from './webview/row-heights';
 import { deep_clone_and_freeze } from './immutable';
+import { with_packed_formula_lists } from './packed-formula-lists';
 import { compute_column_histogram, type ColumnHistogram } from './histograms';
 import type {
     ColumnAnalysis,
@@ -979,7 +980,7 @@ export class ViewerPanelCore {
             core: {
                 generation: this._generation,
                 sourceGeneration: this._source_generation,
-                meta: this.source.meta(),
+                meta: with_packed_formula_lists(this.source.meta()),
                 // Sampled here, beside the generation, and that adjacency is the
                 // whole point: PanelSession builds every delivery from one
                 // `snapshot_material()` call, so the keys and the generation the

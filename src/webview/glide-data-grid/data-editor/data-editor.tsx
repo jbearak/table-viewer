@@ -694,7 +694,7 @@ export interface DataEditorProps extends Props, Pick<DataGridSearchProps, "image
     /** Fork addition: a row selection's cut was refused by `maxCopyRows`. A clipped copy is in `onCopyRows`. */
     /**
      * Called as a cut begins, before the selection is read for the clipboard.
-     * Frames: puts back cells a Save put on screen, so a cut takes what
+     * Table Viewer: puts back cells a Save put on screen, so a cut takes what
      * the grid holds.
      */
     readonly onBeforeCut?: () => void;
@@ -720,7 +720,7 @@ export interface DataEditorProps extends Props, Pick<DataGridSearchProps, "image
      * default is prevented (the clipboard keeps what it had), and a cut runs
      * no `onBeforeCut` and does not replace the last clipboard operation.
      * Synchronous, so it runs while the event's clipboard is writable.
-     * Frames refuses both once the file changed on disk, refuses a cut
+     * Table Viewer refuses both once the file changed on disk, refuses a cut
      * with rows not loaded, and warns of a copy with rows not loaded.
      */
     readonly captureCopyVersions?: (event: {

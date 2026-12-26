@@ -403,14 +403,36 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
             .map((row) => stage_from_row(this.#tx, row));
     }
 
-    scan_entry_metadata(): readonly PersistedKeyedStateEntryMetadata[] {
-        return this.#tx.prepare(`SELECT ${ENTRY_METADATA_COLUMNS}
-            FROM entries e ORDER BY e.recency_order, e.path`).all()
-            .map((row) => metadata_from_row(this.#tx, row));
+    // Retention asks the following in every write. Each is answered from an
+    // index, without reading the entries it is about.
+
+    count_entries(): number {
+        return integer(
+            this.#tx,
+            this.#tx.prepare('SELECT count(*) AS count FROM entries').get()?.count,
+            'entry count',
+        );
+    }
+
+    entry_paths(limit?: number): readonly string[] {
+        // SQLite reads a negative limit as none.
+        return this.#tx.prepare('SELECT path FROM entries ORDER BY recency_order LIMIT ?')
+            .all(limit ?? -1)
+            .map((row) => text(row.path));
+    }
+
+    paths_with_pending_edits(): readonly string[] {
+        return this.#tx.prepare('SELECT path FROM entries WHERE has_pending_edits = 1').all()
+            .map((row) => text(row.path));
+    }
+
+    paths_with_authority_stages(): readonly string[] {
+        return this.#tx.prepare('SELECT DISTINCT entry_path FROM authority_stages').all()
+            .map((row) => text(row.entry_path));
     }
 
     /**
-     * Whether this session holds a lease on the entry.
+     * The paths this session holds a lease on.
      *
      * Deliberately not "whether any session does". `entry_leases` has no foreign
      * key to `writer_sessions` so a lease can protect an entry across a session's
@@ -419,10 +441,10 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
      * those made an entry immortal: never evicted, never clearable. Real
      * databases accumulate them by the dozen.
      */
-    entry_is_leased_here(path: string): boolean {
-        return this.#tx.prepare(`SELECT 1 AS present FROM entry_leases
-            WHERE current_entry_path = ? AND writer_session_id = ?
-            LIMIT 1`).get(path, this.#writerSessionId) !== undefined;
+    paths_leased_here(): readonly string[] {
+        return this.#tx.prepare('SELECT current_entry_path FROM entry_leases WHERE writer_session_id = ?')
+            .all(this.#writerSessionId)
+            .map((row) => text(row.current_entry_path));
     }
 
     allocate_revision(): number {
@@ -864,8 +886,11 @@ export function create_sqlite_file_state_read_repository(
         read_entry_metadata: (path) => repository.read_entry_metadata(path),
         read_entry: (path) => repository.read_entry(path),
         read_authority_stages: (path) => repository.read_authority_stages(path),
-        scan_entry_metadata: () => repository.scan_entry_metadata(),
-        entry_is_leased_here: (path) => repository.entry_is_leased_here(path),
+        count_entries: () => repository.count_entries(),
+        entry_paths: (limit) => repository.entry_paths(limit),
+        paths_with_pending_edits: () => repository.paths_with_pending_edits(),
+        paths_with_authority_stages: () => repository.paths_with_authority_stages(),
+        paths_leased_here: () => repository.paths_leased_here(),
     };
 }
 
@@ -881,8 +906,11 @@ export function create_sqlite_file_state_write_repository(
         read_entry_metadata: (path) => repository.read_entry_metadata(path),
         read_entry: (path) => repository.read_entry(path),
         read_authority_stages: (path) => repository.read_authority_stages(path),
-        scan_entry_metadata: () => repository.scan_entry_metadata(),
-        entry_is_leased_here: (path) => repository.entry_is_leased_here(path),
+        count_entries: () => repository.count_entries(),
+        entry_paths: (limit) => repository.entry_paths(limit),
+        paths_with_pending_edits: () => repository.paths_with_pending_edits(),
+        paths_with_authority_stages: () => repository.paths_with_authority_stages(),
+        paths_leased_here: () => repository.paths_leased_here(),
         allocate_revision: () => repository.allocate_revision(),
         allocate_recency_order: () => repository.allocate_recency_order(),
         set_absence_revision: (revision) => repository.set_absence_revision(revision),
@@ -915,7 +943,7 @@ export interface SqliteFileStateInspectionRow {
 /**
  * Scan every entry for the maintenance inspector.
  *
- * This deliberately does not go through `scan_entry_metadata`, and deliberately
+ * This deliberately does not go through the repository, and deliberately
  * does not decode `state_json`. The repository's usual discipline is to parse
  * and re-validate every row it hands out, because those rows flow back into the
  * write path where a malformed payload would corrupt real state. Nothing here

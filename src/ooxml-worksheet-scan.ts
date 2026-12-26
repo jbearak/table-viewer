@@ -252,7 +252,7 @@ function invalid_reference(xml: Uint8Array, value: AttributeValueSpan, start: nu
  *
  * SpreadsheetML coordinates are canonical uppercase letters followed by a
  * one-based row with no leading zeroes. The format itself ends at XFD1048576;
- * these are format limits, distinct from Frames' smaller product caps.
+ * these are format limits, distinct from Table Viewer's smaller product caps.
  */
 function resolve_cell_reference_bytes(
     xml: Uint8Array,
@@ -734,7 +734,7 @@ export const WORKSHEET_CHILD_LIMITS: ReadonlyMap<string, number> = new Map([
 /** The message for a section holding more than its limit of `name` children. */
 export function too_many_children_message(name: string, limit: number): string {
     return `This worksheet has more than ${limit.toLocaleString('en-US')} <${name}> elements, `
-        + 'more than Frames can handle safely.';
+        + 'more than Table Viewer can handle safely.';
 }
 
 /**
@@ -1029,6 +1029,46 @@ export function scan_rows(
         pos = after_close;
     }
     return out;
+}
+
+/**
+ * Where each row of a worksheet is described, as {@link scan_rows} found it:
+ * `[row, start, end]` triples in no particular order, so that one row can be
+ * read again without scanning the others. A row described by several elements
+ * has `start === end`.
+ */
+export type RowElementIndex = Uint32Array;
+
+export function index_row_elements(rows: ReadonlyMap<number, readonly Span[]>): RowElementIndex {
+    const index = new Uint32Array(rows.size * 3);
+    let length = 0;
+    for (const [row, owners] of rows) {
+        // `r` can spell a number no worksheet has, which might not fit here.
+        if (row < 0 || row >= MAX_WORKSHEET_ROWS) continue;
+        index[length] = row;
+        if (owners.length === 1) {
+            index[length + 1] = owners[0].start;
+            index[length + 2] = owners[0].end;
+        }
+        length += 3;
+    }
+    return index.subarray(0, length);
+}
+
+/** Where each of `rows` that the worksheet describes is, or undefined when several elements describe one. */
+export function indexed_row_elements(
+    index: RowElementIndex,
+    rows: ReadonlySet<number>,
+): Map<number, { readonly start: number; readonly end: number }> | undefined {
+    const found = new Map<number, { readonly start: number; readonly end: number }>();
+    for (let at = 0; at < index.length; at += 3) {
+        if (!rows.has(index[at])) continue;
+        const start = index[at + 1];
+        const end = index[at + 2];
+        if (start === end) return undefined;
+        found.set(index[at], { start, end });
+    }
+    return found;
 }
 
 /**

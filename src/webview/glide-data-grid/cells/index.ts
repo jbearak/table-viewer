@@ -6,7 +6,7 @@ import { markerCellRenderer } from "./marker-cell.js";
 import { newRowCellRenderer } from "./new-row-cell.js";
 import { textCellRenderer } from "./text-cell.js";
 
-// Trimmed from upstream: this fork keeps only the cell kinds Frames
+// Trimmed from upstream: this fork keeps only the cell kinds Table Viewer
 // renders (Text/Loading/Boolean plus the internal Marker/NewRow cells).
 // Image, markdown, number, bubble, drilldown, uri and row-id renderers were
 // dropped along with their dependencies (marked, react-number-format,

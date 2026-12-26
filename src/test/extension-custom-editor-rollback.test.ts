@@ -55,12 +55,12 @@ describe('VS Code custom-editor activation rollback', () => {
         vi.spyOn(vscode_mock.window, 'registerCustomEditorProvider')
             .mockImplementation((view_type) => {
                 seams.events.push(`register:${view_type}`);
-                throw new Error('Frames provider registration failed');
+                throw new Error('Table Viewer provider registration failed');
             });
         const extension_context = context();
 
         await expect(activate(extension_context)).rejects
-            .toThrow('Frames provider registration failed');
+            .toThrow('Table Viewer provider registration failed');
 
         expect(seams.events).toEqual([
             'open:database',
