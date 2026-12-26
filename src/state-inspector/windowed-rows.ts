@@ -4,8 +4,10 @@
  * Rows differ in height, because a long path wraps, so a row's position cannot
  * be worked out from its index. The rows are cut into blocks instead, one
  * `<tbody>` each. A block near the viewport holds its real rows; any other holds
- * one empty row of the same height. The browser still lays out the whole list,
- * so the scrollbar has its true length and any place in it is one jump away.
+ * one empty row of about the same height. The browser still lays out the whole
+ * list, so any place in it is one jump away. The height is an estimate until the
+ * block is first drawn, so where paths wrap unevenly the scrollbar moves a little
+ * as rows appear.
  */
 
 const ROWS_PER_BLOCK = 50;
@@ -48,6 +50,8 @@ export function windowed_rows(
     table: HTMLTableElement,
     count: number,
     build_row: (index: number) => HTMLTableRowElement,
+    /** Whether Tab stops at the row. */
+    takes_focus: (index: number) => boolean,
     place?: RowPlace,
 ): WindowedRows {
     const blocks: RowBlock[] = [];
@@ -56,6 +60,8 @@ export function windowed_rows(
         blocks.push({ body, first, count: Math.min(ROWS_PER_BLOCK, count - first), drawn: false });
     }
     table.append(...blocks.map((block) => block.body));
+    const tab_stops = blocks.filter(({ first, count: rows }) =>
+        Array.from({ length: rows }, (_, index) => first + index).some(takes_focus));
 
     function draw_block(block: RowBlock): void {
         block.body.replaceChildren(
@@ -77,14 +83,18 @@ export function windowed_rows(
         const reach = scroller.clientHeight;
         const top = scroller.scrollTop - reach;
         const bottom = scroller.scrollTop + 2 * reach;
-        // The block with the keyboard focus stays, wherever it is, and so do its
-        // neighbours: dropping it would drop the focus, and Tab from its last
-        // row has to find the next one.
-        const focused = blocks.findIndex((block) => block.body.contains(document.activeElement));
-        return new Set(blocks.filter(({ body }, index) => {
-            const start = body.offsetTop;
-            return (start <= bottom && start + body.offsetHeight >= top)
-                || (focused >= 0 && Math.abs(index - focused) <= 1);
+        // Tab finds only rows that are drawn. Wherever the list is scrolled to,
+        // it has to find the first or last from outside the list, and from
+        // inside it the nearest on either side, which protected rows may be far
+        // from. Dropping the block with the focus would drop the focus.
+        const focused = blocks.find((block) => block.body.contains(document.activeElement));
+        const kept = [tab_stops[0], tab_stops.at(-1), focused, ...(focused === undefined ? [] : [
+            tab_stops.filter((block) => block.first < focused.first).at(-1),
+            tab_stops.find((block) => block.first > focused.first),
+        ])];
+        return new Set(blocks.filter((block) => {
+            const start = block.body.offsetTop;
+            return (start <= bottom && start + block.body.offsetHeight >= top) || kept.includes(block);
         }));
     }
 

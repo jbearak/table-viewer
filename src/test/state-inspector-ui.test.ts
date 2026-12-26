@@ -729,19 +729,21 @@ describe('a list too long to draw whole', () => {
 
     it('draws rows where the list is scrolled to and remembers their ticks', async () => {
         const { root } = await mount(MANY);
-        await click(checkbox(root, '/files/even-0004.csv')!);
+        // Past the first rows, which stay drawn for Tab.
+        scroll_to(root, 60 * ROW);
+        await click(checkbox(root, '/files/even-0104.csv')!);
         const height = root.querySelector('.table-scroll')!.scrollHeight;
         expect(height).toBe(HEADER + COUNT * ROW);
 
         scroll_to(root, height - VIEWPORT);
         expect(drawn(root).at(-1)).toBe('/files/odd-1999.csv');
         expect(drawn(root).length).toBeLessThan(200);
-        expect(checkbox(root, '/files/even-0004.csv')).toBeUndefined();
+        expect(checkbox(root, '/files/even-0104.csv')).toBeUndefined();
         expect(root.querySelector('.table-scroll')!.scrollHeight).toBe(height);
 
-        scroll_to(root, 0);
-        expect(checkbox(root, '/files/even-0004.csv')!.checked).toBe(true);
-        expect(checkbox(root, '/files/even-0006.csv')!.checked).toBe(false);
+        scroll_to(root, 60 * ROW);
+        expect(checkbox(root, '/files/even-0104.csv')!.checked).toBe(true);
+        expect(checkbox(root, '/files/even-0106.csv')!.checked).toBe(false);
     });
 
     it('stays at the same row when "select all" or Deselect redraws the list', async () => {
@@ -760,16 +762,49 @@ describe('a list too long to draw whole', () => {
     it('keeps a focused checkbox, and the row after it, when scrolled away', async () => {
         const { root } = await mount(MANY);
         // The last row of its block, so the next row belongs to another one.
-        const focused = checkbox(root, '/files/even-0098.csv')!;
+        scroll_to(root, 90 * ROW);
+        const focused = checkbox(root, '/files/even-0198.csv')!;
         focused.focus();
 
         scroll_to(root, 1500 * ROW);
         expect(document.activeElement).toBe(focused);
-        expect(checkbox(root, '/files/even-0100.csv')).toBeDefined();
+        expect(checkbox(root, '/files/even-0200.csv')).toBeDefined();
 
         focused.blur();
         scroll_to(root, 1500 * ROW + 1);
-        expect(checkbox(root, '/files/even-0098.csv')).toBeUndefined();
+        expect(checkbox(root, '/files/even-0198.csv')).toBeUndefined();
+    });
+
+    it('lets Tab reach every row that can be ticked, in order, from wherever it is scrolled', async () => {
+        // Protected rows cannot be ticked, and here they fill whole blocks: the first, and some in between.
+        const entries = MANY.slice(0, 700).map((entry, index): StoredFileStateEntry => ({
+            ...entry,
+            path: `/files/${String(index).padStart(4, '0')}.csv`,
+            isProtected: index < 60 || (index >= 200 && index < 520) || index >= 640,
+        }));
+        const order = entries.filter((entry) => !entry.isProtected).map((entry) => `Select ${entry.path}`);
+        const { root } = await mount(entries);
+        const stops = () => Array.from(root.querySelectorAll<HTMLInputElement>('table input:not(:disabled)'));
+        const walk = (step: 1 | -1): string[] => {
+            const seen: string[] = [];
+            for (;;) {
+                const next = stops()[stops().indexOf(document.activeElement as HTMLInputElement) + step];
+                if (next === undefined) return seen;
+                next.focus();
+                seen.push(next.getAttribute('aria-label')!);
+            }
+        };
+
+        scroll_to(root, 350 * ROW);
+        root.querySelector<HTMLInputElement>('thead input')!.focus();
+        expect(walk(1)).toEqual(order);
+        scroll_to(root, 350 * ROW);
+        // Back from what follows the list.
+        (document.activeElement as HTMLElement).blur();
+        scroll_to(root, 350 * ROW + 1);
+        stops().at(-1)!.focus();
+        expect(document.activeElement!.getAttribute('aria-label')).toBe(order.at(-1));
+        expect(walk(-1)).toEqual([...order.slice(0, -1).reverse(), 'Select all shown entries']);
     });
 
     it('tells a screen reader how long the list is and where each row sits', async () => {

@@ -76,10 +76,12 @@ every row they are about to act on.
 A long list keeps only the rows near the screen in the document
 (`src/state-inspector/windowed-rows.ts`): with ten thousand files remembered,
 building every row took over half a second per keystroke in the filter. The rest
-are blank rows of the right height, so the scrollbar is true to the whole list,
-and `aria-rowcount` and `aria-rowindex` give screen readers the real count. What
-is drawn is never what is selected: "select all" and clearing work on the entries
-the filter shows, whether or not their rows exist yet.
+are blank rows of about the right height, so the scrollbar covers the whole list
+and moves a little as rows are drawn where paths wrap unevenly. `aria-rowcount`
+and `aria-rowindex` give screen readers the real count, and the rows Tab would
+reach next are always there. What is drawn is never what is selected: "select all"
+and clearing work on the entries the filter shows, whether or not their rows
+exist yet.
 
 The word throughout the interface is *clear*, never *delete*, and a standing
 paragraph at the top of the window says that clearing never touches the file on

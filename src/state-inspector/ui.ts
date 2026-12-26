@@ -297,6 +297,8 @@ export function mount_state_inspector(
     let tableRows: WindowedRows | undefined;
     tableScroll.addEventListener('scroll', () => tableRows?.draw());
     window.addEventListener('resize', () => tableRows?.draw());
+    // What Tab reaches next depends on where the focus is.
+    tableScroll.addEventListener('focusin', () => tableRows?.draw());
     const statusBar = element('div', 'status-bar');
     statusBar.setAttribute('role', 'status');
     statusBar.setAttribute('aria-live', 'polite');
@@ -544,7 +546,7 @@ export function mount_state_inspector(
             const row = build_row(entries[index]);
             if (windowed) row.setAttribute('aria-rowindex', String(index + 2));
             return row;
-        }, place);
+        }, (index) => !entries[index].isProtected, place);
     }
 
     function render(): void {
