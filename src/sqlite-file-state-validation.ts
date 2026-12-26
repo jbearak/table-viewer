@@ -214,11 +214,12 @@ function validate_schema_objects(
 /**
  * Every row that could hold unsaved work, as `state_has_pending_edits` counts
  * it, even if damage cleared its flag or broke its text. Those rows get the full
- * check, so a damaged one can't pass for an ordinary view and be deleted.
+ * check at launch, so a damaged one can't pass for an ordinary view and be
+ * deleted, and a reset is never offered for them.
  */
-const POSSIBLE_UNSAVED_WORK = ` WHERE has_pending_edits IS NOT 0
+export const POSSIBLE_UNSAVED_WORK = `(has_pending_edits IS NOT 0
     OR instr(state_json, 'pendingEdits') OR instr(state_json, 'structuralRekeyIntent')
-    OR instr(state_json, '\\u')`;
+    OR instr(state_json, '\\u'))`;
 
 function validate_pragmas(database: DatabaseSync, identity: SqliteFileStateIdentity): void {
     const expectedUserVersion = sqlite_file_state_schema_identity(identity).userVersion;
@@ -588,7 +589,7 @@ function validate_snapshot(
     if (paged && row(database, `SELECT 1 FROM draft_pages p JOIN entries e ON e.path = p.entry_path
         WHERE e.has_pending_edits = 0 LIMIT 1`)) throw sqlite_file_state_malformed_error();
     const pending = validate_entries(database, requiresPendingEditRecovery, nextRevision, paged,
-        options.deferSavedViews ? POSSIBLE_UNSAVED_WORK : '');
+        options.deferSavedViews ? ` WHERE ${POSSIBLE_UNSAVED_WORK}` : '');
     validate_stages(database, nextRevision);
     validate_coordination(database, meta);
     validate_legacy(database, options.identity, meta, pending);

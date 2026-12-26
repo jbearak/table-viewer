@@ -253,6 +253,15 @@ it('launches with an ordinary view of a sheet named like the draft key', async (
     expect((await opened.store.read('/named.xlsx')).state).toEqual(view);
 });
 
+it('does not offer to reset a damaged entry whose edits are still stored without their flag', async () => {
+    peer.exec('PRAGMA ignore_check_constraints = ON');
+    peer.exec(`UPDATE entries SET has_pending_edits = 0, touched_at_ms = 9223372036854775807
+        WHERE path = '/draft.csv'`);
+    const failure = await opened.store.read('/draft.csv').catch(error => error);
+    expect(failure).toMatchObject({ category: 'counter' });
+    expect(await opened.store.prepare_saved_view_reset!(failure)).toBeUndefined();
+});
+
 it('does not offer to reset a damaged draft', async () => {
     peer.prepare(`UPDATE entries SET state_json = json_set(state_json, '$.activeSheetIndex', 'oops')
         WHERE path = '/draft.csv'`).run();

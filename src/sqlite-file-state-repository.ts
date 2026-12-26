@@ -8,6 +8,7 @@ import {
     sqlite_file_state_protocol_error,
     sqlite_file_state_malformed_error,
 } from './sqlite-file-state-errors';
+import { POSSIBLE_UNSAVED_WORK } from './sqlite-file-state-validation';
 import { validate_version_directory } from './cell-version-pages';
 import {
     DRAFT_PAGES_SQL, KEEP_PAGED_AT_BYTES, PAGE_DRAFT_AT_BYTES,
@@ -409,9 +410,10 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
                 paged ? !this.#verified.has(paged.digest) : !metadata.hasPendingEdits);
             if (paged && stored_pending_edits_version(decoded.state) !== 3) malformed();
         } catch (error) {
-            if (!paged && row.has_pending_edits === 0n && row.authority_stage_count === 0n
+            if (!paged && row.authority_stage_count === 0n
                 && error instanceof SqliteFileStateError
-                && (error.category === 'malformed-state' || error.category === 'counter')) {
+                && (error.category === 'malformed-state' || error.category === 'counter')
+                && !this.#tx.prepare(`SELECT 1 FROM entries WHERE path = ? AND ${POSSIBLE_UNSAVED_WORK}`).get(path)) {
                 damaged_views.set(error, path);
             }
             throw error;
