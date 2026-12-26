@@ -66,17 +66,24 @@ function refresh_mounts(): boolean {
     return found.length > 0 || process.platform === 'win32';
 }
 
-function link_target(entry: string): string | undefined {
+/** What each path links to, or that it is no link: kept while asking about many files at once. */
+export type LinksRead = Map<string, string | undefined>;
+
+function link_target(entry: string, links_read?: LinksRead): string | undefined {
+    if (links_read?.has(entry)) return links_read.get(entry);
+    let target: string | undefined;
     try {
-        return fs.readlinkSync(entry);
+        target = fs.readlinkSync(entry);
     } catch {
-        return undefined; // Not a link, or not there.
+        // Not a link, or not there.
     }
+    links_read?.set(entry, target);
+    return target;
 }
 
 /** Walk the path, following links, for as long as it stays on the app's own
  *  disks. The first step off them names the drive, and is not taken. */
-function locate(file: string): string | undefined {
+function locate(file: string, links_read?: LinksRead): string | undefined {
     let at = path.parse(file).root;
     const rest = file.slice(at.length).split(path.sep);
     for (let links = 0; ;) {
@@ -85,7 +92,7 @@ function locate(file: string): string | undefined {
         const mount = mount_holding(next);
         if (!own_mounts.has(mount)) return mount;
         if (name === undefined) return undefined;
-        const target = links < MAX_LINKS ? link_target(next) : undefined;
+        const target = links < MAX_LINKS ? link_target(next, links_read) : undefined;
         if (target === undefined) {
             at = next;
             continue;
@@ -102,11 +109,11 @@ function locate(file: string): string | undefined {
  * have changed since the last time. For when a file is opened or asked about
  * afresh; every other call on it goes by `drive_of`.
  */
-export function find_drive(file_path: string): string | undefined {
+export function find_drive(file_path: string, links_read?: LinksRead): string | undefined {
     if (!rationing) return undefined;
     const mounts_are_new = refresh_mounts();
     const file = canonical_file_key(file_path);
-    const drive = locate(file);
+    const drive = locate(file, links_read);
     // On the app's own disks, it seems. But if it is not there, it may be on a
     // share that is not mounted now, and if it is, on one mounted since the
     // list was read. So nothing is remembered that would hold after that.

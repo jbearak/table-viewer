@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { canonical_file_key } from '../../src/resource-identity';
 import { is_gone } from './drive-answers';
 
 const OPEN_WINDOWS_FILE_NAME = 'open-windows.json';
@@ -90,14 +91,22 @@ export class PreviousWindows {
     /** Go on where a quit stopped it, now that the quit has been refused. */
     resume(): Promise<void> {
         this.reopening = this.reopening.then(async () => {
-            for (const answer of this.waiting.map(is_gone)) {
-                const gone = await answer;
-                if (!this.may_open()) return;
+            const answers = new Map(this.waiting.map((file_path) => [file_path, is_gone(file_path)]));
+            while (this.waiting.length > 0) {
                 const [file_path, ...rest] = this.waiting;
+                const gone = await answers.get(file_path);
+                if (!this.may_open()) return;
+                if (this.waiting[0] !== file_path) continue; // Left out meanwhile.
                 this.waiting = rest;
                 if (!gone) this.open(file_path);
             }
         });
         return this.reopening;
+    }
+
+    /** Wait no more for files the person opened: one they then close stays closed. */
+    leave_out(file_paths: readonly string[]): void {
+        const opened = new Set(file_paths.map((file_path) => canonical_file_key(file_path)));
+        this.waiting = this.waiting.filter((file_path) => !opened.has(canonical_file_key(file_path)));
     }
 }

@@ -697,6 +697,7 @@ function submit_window_request(request: DesktopWindowRequest, source?: BrowserWi
             }
             return;
         }
+        previous_windows.leave_out(action.files);
         let opened_any = false;
         for (const file of action.files) {
             if (viewer_windows.open_file(file)) {
@@ -819,6 +820,8 @@ async function welcome_recent_request(
 }
 
 let recent_broadcasts = 0;
+/** Counts the clicks in Recent, so that only the last one opens a file. */
+let recent_click = 0;
 
 /** Tell every launcher on screen that the list changed. */
 async function broadcast_recent_entries(): Promise<void> {
@@ -1411,13 +1414,16 @@ function register_ipc(): void {
     });
     ipcMain.on(CHANNEL_WELCOME_OPEN_RECENT, async (event, entry: unknown) => {
         const source = BrowserWindow.fromWebContents(event.sender) ?? undefined;
+        const click = recent_click += 1;
         // Re-validated here rather than trusted: the row was rendered from a
         // list read at some earlier point, and the file may have moved since.
         // A vanished entry leaves the launcher up with the row still there —
         // the next refresh drops it, and refusing silently beats closing the
         // launcher to show nothing.
         const request = await welcome_recent_request(entry);
-        if (!request) return;
+        // While its drive was asked, the person can have clicked another row, or
+        // had the launcher open something else and close: that is what they want.
+        if (!request || click !== recent_click || source?.isDestroyed()) return;
         if (request.kind === 'file') {
             open_files([request.path], source);
             return;
@@ -1962,8 +1968,11 @@ if (!got_lock) {
         const previous = take_open_window_paths(user_data_dir, is_supported_file);
         let startup_files: readonly string[] = requested;
         if (previous.length > 0) {
+            const reopened = previous_windows.reopen(previous);
+            // Opened from Finder, or by a second launch, before the app was ready.
+            previous_windows.leave_out(viewer_windows.open_file_paths());
             if (requested.length > 0) open_files(requested);
-            await previous_windows.reopen(previous);
+            await reopened;
             const open = new Set(viewer_windows.open_file_paths().map((file) => canonical_file_key(file)));
             startup_files = files_asked_for.filter((file) => open.has(canonical_file_key(file)));
         }

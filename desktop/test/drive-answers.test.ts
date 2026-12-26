@@ -4,6 +4,8 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { drive_calls_out, OVERDUE_MS } from '../../src/drive-queue';
 import { ration_drives } from '../../src/drives';
+import { open_sqlite_file_state_store } from '../../src/sqlite-file-state-persistence';
+import { SqliteTestDatabase } from '../../src/test/helpers/sqlite-test-database';
 import { ask_drive, gone_files, wait_for_drive } from '../main/drive-answers';
 import { open_dialog_directory } from '../main/open-dialog-directory';
 import { check_compare_path, checks_for_submit, unique_completion } from '../main/compare-path-complete';
@@ -209,6 +211,22 @@ describe('reopening the previous session', () => {
         expect(left_at_open).toEqual([rest, rest.slice(1), []]);
     });
 
+    it('leaves out files opened meanwhile, so that one closed again stays closed', async () => {
+        const files = ['first.csv', 'second.csv', 'third.csv'].map(local_file);
+        const opened: string[] = [];
+        const windows = new PreviousWindows(() => true, (file) => {
+            opened.push(file);
+            if (file === files[1]) windows.leave_out([files[2]]);
+        });
+        const reopened = windows.reopen([`${DEAD}/silent.csv`, ...files]);
+        // Its drive is being asked.
+        windows.leave_out([`${DEAD}/silent.csv`, files[0]]);
+        expect(windows.waiting).toEqual(files.slice(1));
+        await reopened;
+        expect(opened).toEqual([files[1]]);
+        expect(windows.waiting).toEqual([]);
+    });
+
     it('stops for a quit, and goes on when the quit is refused', async () => {
         const files = ['first.csv', 'second.csv', 'third.csv'].map(local_file);
         const opened: string[] = [];
@@ -227,4 +245,33 @@ describe('reopening the previous session', () => {
         expect(opened).toEqual(files);
         expect(windows.waiting).toEqual([]);
     });
+});
+
+it('lists the stored files though a drive is silent, and calls none of its files missing', async () => {
+    const database = new SqliteTestDatabase(path.join(dir, 'state', 'file-state.sqlite3'));
+    const held: (() => void)[] = [];
+    const { store, maintenance, close } = await open_sqlite_file_state_store(database.databasePath, database.options, undefined, {
+        fileExists: (file) => new Promise((resolve) => {
+            if (file.startsWith(DEAD)) held.push(() => resolve(true));
+            else resolve(false);
+        }),
+    });
+    const files = Array.from({ length: 60 }, (_, index) => `${index % 2 ? DEAD : dir}/${index}.csv`);
+    for (const file of files) await store.compare_and_set(file, 0, { activeSheetIndex: 0 });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const listing = maintenance.inspect();
+    await vi.waitFor(() => expect(held.length).toBeGreaterThan(0));
+    await vi.advanceTimersByTimeAsync(3_000);
+    const { entries } = await listing;
+    expect(entries.map(({ path: file, isMissing }) => [file, isMissing]))
+        .toEqual(files.map((file) => [file, !file.startsWith(DEAD)]).sort());
+    // Asked about a few of its files, and then about no more.
+    expect(held.length).toBeLessThan(16);
+    vi.useRealTimers();
+    await vi.waitFor(() => {
+        for (const answer of held.splice(0)) answer();
+        expect(drive_calls_out()).toBe(0);
+    });
+    await close();
+    await database.close();
 });
