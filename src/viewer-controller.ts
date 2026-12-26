@@ -15958,7 +15958,7 @@ export function attach_viewer(
         if (first_rows === undefined) return handle_webview_message(msg);
         if (!first_rows_answer(first_rows, msg)) return handle_after_first_rows(msg, first_rows.whole);
         // The whole workbook may be here already, and the window not know it yet.
-        return is_page_outgrown(msg) ? Promise.resolve() : handle_webview_message(msg);
+        return handle_unless_outgrown(msg);
     };
 
     async function handle_after_first_rows(msg: WebviewMessage, whole: Promise<void>): Promise<void> {
@@ -15966,17 +15966,26 @@ export function attach_viewer(
         await whole;
         // Asked by a renderer that has since reloaded: nobody waits for it.
         if (disposed || session.current_receiver_epoch !== receiver_epoch) return;
-        if (!is_page_outgrown(msg)) await handle_webview_message(msg);
+        await handle_unless_outgrown(msg);
     }
 
     /**
-     * Whether `msg`, sent before the window had the whole workbook, asks for a
-     * larger page than its grid has now: rows further down can be heavy enough
-     * for smaller ones. The window drops what it asked for, and asks again.
+     * Handle `msg`, sent before the window had the whole workbook, unless it
+     * asks for a larger page than its grid has now: rows further down can be
+     * heavy enough for smaller ones. The window drops what it asked for, and
+     * asks again.
      */
-    function is_page_outgrown(msg: WebviewMessage): boolean {
-        return msg.type === 'requestRows'
-            && msg.count > page_rows_for_row_bytes(source?.meta().sheets[msg.sheetIndex]?.estimatedRowBytes ?? 0);
+    async function handle_unless_outgrown(msg: WebviewMessage): Promise<void> {
+        if (
+            msg.type !== 'requestRows'
+            || msg.count <= page_rows_for_row_bytes(source?.meta().sheets[msg.sheetIndex]?.estimatedRowBytes ?? 0)
+        ) return handle_webview_message(msg);
+        // It reads for no more merges than two until told that one is done.
+        if (msg.mergeAnchor) {
+            await post_to_receiver(
+                { type: 'mergeAnchorComplete', requestId: msg.requestId }, session.current_receiver_epoch,
+            );
+        }
     }
 
     const handle_webview_message = async (msg: WebviewMessage): Promise<void> => {

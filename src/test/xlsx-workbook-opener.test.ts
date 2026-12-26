@@ -329,9 +329,11 @@ describe('the XLSX workbook opener', () => {
 
         it('parses on the calling thread when the worker dies after them, and does not say they hold', async () => {
             const { port, fallbacks } = ahead({ worker_path: scripted('dies.js',
-                `if ('structure' in job) throw new Error('boom'); port.postMessage({});`) });
+                `if ('structure' in job) throw new Error('boom'); require(${JSON.stringify(worker_path)}); port.emit('message', job);`) });
             const raw = long_workbook();
-            const opened = await port.open({ raw, structure: true, firstRowsOf: 0 }, { on_first_rows: () => {} });
+            const on_first_rows = vi.fn();
+            const opened = await port.open({ raw, structure: true, firstRowsOf: 0 }, { on_first_rows });
+            expect(on_first_rows).toHaveBeenCalledOnce();
             expect(fallbacks).toHaveLength(1);
             expect(opened).not.toHaveProperty('firstRowsKept');
             expect_same_source(opened.source, await XlsxDataSource.create(raw));

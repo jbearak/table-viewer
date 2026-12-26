@@ -661,6 +661,10 @@ describe('an .xlsx whose first rows are shown while it parses', () => {
         await vi.waitFor(() => expect(viewer.snapshots()).toHaveLength(2));
         // Nor one asked for before the window has shown the whole workbook.
         request(viewer, 'late', 600);
+        for (const requestId of ['a merge', 'another']) {
+            void viewer.send({ type: 'requestRows', mergeAnchor: true, sheetIndex: 0, startRow: 0, count: 100, requestId,
+                generation: first.generation });
+        }
         const last = await whole(viewer);
         expect(first.meta.sheets[0]!.estimatedRowBytes).toBeUndefined();
         const page = page_rows_for_row_bytes(last.meta.sheets[0]!.estimatedRowBytes!);
@@ -668,6 +672,11 @@ describe('an .xlsx whose first rows are shown while it parses', () => {
         await idle();
         expect(rows(viewer, 'far')).toBeUndefined();
         expect(rows(viewer, 'late')).toBeUndefined();
+        // Of the reads for merges it has out, which are few, it is told that they are over.
+        expect(rows(viewer, 'a merge')).toBeUndefined();
+        expect(viewer.messages().filter(({ type }) => type === 'mergeAnchorComplete')).toEqual(
+            ['a merge', 'another'].map((requestId) => ({ type: 'mergeAnchorComplete', requestId })),
+        );
         void viewer.send({ type: 'requestRows', sheetIndex: 0, startRow: 600, count: page, requestId: 'again', generation: last.generation });
         await vi.waitFor(() => expect(rows(viewer, 'again')).toBeDefined());
         expect(page_cells(rows(viewer, 'again')!.rows)).toHaveLength(page);
