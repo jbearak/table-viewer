@@ -313,6 +313,60 @@ async function check_damaged_draft() {
     expect(fresh.dialog).not.toHaveBeenCalled();
 }
 
+// Just before its values, a row says how long that header is, then what each
+// column holds, starting with the path.
+async function damage_draft_layout(column: number, change: (type: number) => number) {
+    const json = peer.prepare("SELECT state_json FROM entries WHERE path = '/draft.csv'").get()!.state_json as string;
+    await opened.close();
+    peer.exec('VACUUM');
+    const bytes = fs.readFileSync(database.databasePath);
+    const values = bytes.lastIndexOf('/draft.csv', bytes.indexOf(json));
+    let header = 1;
+    while (header < 40 && bytes[values - header] !== header) header++;
+    const types = values - header + 1;
+    expect(bytes[types]).toBe(13 + 2 * '/draft.csv'.length);
+    bytes[types + column] = change(bytes[types + column]!);
+    fs.writeFileSync(database.databasePath, bytes);
+}
+
+it.each([
+    ['row SQLite calls corrupt', 5, () => 40, 'corrupt'],
+    ['path that is no longer text', 0, (type: number) => type ^ 1, 'schema'],
+] as const)('refuses to launch with a %s', async (_, column, change, category) => {
+    await damage_draft_layout(column, change);
+    await expect(open_sqlite_file_state_store(database.databasePath, database.options)).rejects.toMatchObject({ category });
+});
+
+it('lists every entry when the edits of one read as missing', async () => {
+    // SQLite reads this reserved type as NULL, even in a column that forbids it.
+    await damage_draft_layout(2, () => 10);
+    opened = await open_sqlite_file_state_store(database.databasePath, database.options);
+    const { entries } = await opened.maintenance.inspect();
+    expect(entries.map(entry => [entry.path, entry.hasPendingEdits]).sort())
+        .toEqual([[file, false], ['/draft.csv', true], ['/other.csv', false]].sort());
+    await expect(opened.store.read('/draft.csv')).rejects.toThrow("can't read the unsaved edits");
+});
+
+it('keeps writing other files when the list of old staged changes is damaged', async () => {
+    peer.prepare(`INSERT INTO authority_stages VALUES (?, 'old', 'physical', 0, 1, 5, NULL, NULL, 0)`).run('/other.csv');
+    peer.exec('VACUUM');
+    const bytes = fs.readFileSync(database.databasePath);
+    const rows = [...bytes.toString('latin1').matchAll(/\/other\.csvold/g)].map(match => match.index);
+    expect(rows).toHaveLength(2);
+    for (const at of rows) {
+        // The index holds the time first. Only the table's row has a kind.
+        if (bytes.subarray(at, at + 30).includes('physical')) continue;
+        const type = bytes.lastIndexOf(13 + 2 * '/other.csv'.length, at);
+        expect(at - type).toBeLessThan(10);
+        bytes[type]! ^= 1;
+    }
+    await opened.close();
+    fs.writeFileSync(database.databasePath, bytes);
+    opened = await open_sqlite_file_state_store(database.databasePath, database.options);
+    expect((await opened.store.compare_and_set('/new.csv', 0, draft)).type).toBe('committed');
+    expect((await opened.store.read('/draft.csv')).state).toEqual(draft);
+});
+
 it('keeps a hidden draft and evicts a view mentioning pendingEdits without taking an extra victim', async () => {
     const view = { excelFirstRowHeaderActive: { pendingEdits: true } };
     await opened.store.compare_and_set('/named.xlsx', 0, view);

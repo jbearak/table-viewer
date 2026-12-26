@@ -532,6 +532,24 @@ function validate_migration_history(
     }
 }
 
+/**
+ * Have SQLite read every row that belongs to one file, whatever it holds. On a
+ * database it calls corrupt, every file's next write can fail, and a file can
+ * look as if it had no unsaved edits, so launch must still refuse. The same goes
+ * for a path that isn't text.
+ */
+function read_every_row(database: DatabaseSync, paged: boolean): void {
+    // Asking for the length of text reads all of it, and asking for the last
+    // column checks the row's whole layout.
+    const entries = row(database, `SELECT max(typeof(path) <> 'text') AS keyless,
+        sum(length(state_json)), max(copy_source_revision) FROM entries`);
+    if (entries?.keyless === 1n) throw sqlite_file_state_schema_error();
+    row(database, `SELECT max(copy_source_revision) FROM entries
+        INDEXED BY entries_with_pending_edits WHERE has_pending_edits = 1`);
+    row(database, 'SELECT sum(length(next_state_json)), max(created_at_ms) FROM authority_stages');
+    if (paged) row(database, 'SELECT sum(length(payload)) FROM draft_pages');
+}
+
 /** Validate a canonical v1 database without repairing, deleting, or defaulting any state. */
 export function validate_sqlite_file_state_database(
     database: DatabaseSync,
@@ -572,7 +590,9 @@ function validate_snapshot(
         && meta.min_writer_protocol === 1n && meta.max_writer_protocol === 1n;
     if (paged !== requiresPages) throw sqlite_file_state_schema_error();
     let pending: Map<string, boolean> | undefined;
-    if (!options.deferSavedViews) {
+    if (options.deferSavedViews) {
+        read_every_row(database, paged);
+    } else {
         if (paged && !row(database, 'SELECT 1 FROM draft_pages LIMIT 1')) throw sqlite_file_state_schema_error();
         if (paged && row(database, `SELECT 1 FROM draft_pages p JOIN entries e ON e.path = p.entry_path
             WHERE e.has_pending_edits = 0 LIMIT 1`)) throw sqlite_file_state_malformed_error();

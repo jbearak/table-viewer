@@ -920,7 +920,9 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
             WHERE created_at_ms < ?`).all(safeBoundary);
         let changed = false;
         for (const row of stale) {
-            const path = text(row.entry_path);
+            const path = row.entry_path;
+            // The index can be damaged on its own.
+            if (typeof path !== 'string') continue;
             try {
                 if (this.#possible_draft(path)) this.read_entry(path);
                 else this.read_authority_stages(path);
@@ -1071,7 +1073,7 @@ export function scan_sqlite_file_state_inspection(
             AND e.updated_at_ms BETWEEN 0 AND 9007199254740991 THEN e.updated_at_ms END AS updated_at_ms,
         CASE WHEN typeof(e.touched_at_ms) = 'integer'
             AND e.touched_at_ms BETWEEN 0 AND 9007199254740991 THEN e.touched_at_ms END AS touched_at_ms,
-        length(CAST(e.state_json AS BLOB))${extra} AS size_bytes,
+        COALESCE(length(CAST(e.state_json AS BLOB)), 0)${extra} AS size_bytes,
         EXISTS(SELECT 1 FROM entry_leases l WHERE l.current_entry_path = e.path
             AND l.writer_session_id = ?) AS is_leased_here,
         EXISTS(SELECT 1 FROM authority_stages s WHERE s.entry_path = e.path) AS has_stages
@@ -1080,7 +1082,7 @@ export function scan_sqlite_file_state_inspection(
             const updatedAtMs = optional_integer(tx, row.updated_at_ms, 'updated at');
             const touchedAtMs = optional_integer(tx, row.touched_at_ms, 'touched at');
             const path = text(row.path);
-            let hasPendingEdits = row.has_pending_edits !== 0n || (row.possible !== 0n && repository.protect_draft(path));
+            let hasPendingEdits = row.has_pending_edits !== 0n || (row.possible === 1n && repository.protect_draft(path));
             // A readable stage can still be in flight. An unreadable one
             // needs the same confirmation as unreadable edits.
             let hasAuthorityStages = false;
