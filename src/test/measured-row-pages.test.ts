@@ -98,6 +98,27 @@ describe('pages of a sheet paged by measured text', () => {
         }
     });
 
+    it('asks any sheet for smaller pages when one holds more text than a string can', async () => {
+        // A value label repeated through a Stata sheet, which says nothing of its rows' weight.
+        const label = 'x'.repeat(1_500_000);
+        const source = new CountingSource([{
+            name: 'Sheet1', unnamedSingleSheet: true, rows: Array.from({ length: 100 }, () => [label, label, label, label]),
+        }]);
+        const { request, withheld } = serve(source);
+        const [control] = await request(0, 100);
+        expect(control.type).toBe('rowPageSize');
+        const page = page_rows_for_row_bytes((control as Extract<Posted, { type: 'rowPageSize' }>).estimatedRowBytes);
+        expect(page).toBe(1);
+        const [data] = await request(7, page);
+        const [row] = page_cells((data as Extract<Posted, { type: 'rowData' }>).rows);
+        // A boolean, so a failure prints no text.
+        expect(row.map((cell) => cell!.raw === label)).toEqual([true, true, true, true]);
+        expect(withheld).toEqual([]);
+        const { decoded } = source;
+        expect((await request(0, 100)).map(({ type }) => type)).toEqual(['rowPageSize']);
+        expect(source.decoded).toBe(decoded);
+    });
+
     it('answers a request at the old page size without decoding it', async () => {
         const doc = 'y'.repeat(200_000);
         const source = new CountingSource([heavy_sheet(Array.from({ length: 300 }, (_, i) => [String(i), doc]))]);
