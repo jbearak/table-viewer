@@ -3836,7 +3836,12 @@ export function attach_viewer(
      * so until then, so a delivery the renderer rejects as stale leaves the
      * claim to the recovery that replaces it.
      */
-    let own_saved: { readonly digest: string; readonly saveRequestId: string } | undefined;
+    let own_saved: {
+        readonly digest: string;
+        readonly saveRequestId: string;
+        /** It inserted, removed or moved rows or columns. */
+        readonly structural: boolean;
+    } | undefined;
     const own_save_claim = (digest: string | undefined): string | undefined =>
         own_saved !== undefined && own_saved.digest === digest ? own_saved.saveRequestId : undefined;
     /**
@@ -14069,28 +14074,59 @@ export function attach_viewer(
     }
 
     /**
-     * Before a Save: a worker may be parsing what the last one wrote, and until
-     * that is on screen the file seems changed by another program. Workers
-     * always answer. The rest takes milliseconds (currency check, commit,
-     * adoption, the renderer's acknowledgment) unless a read stalls, and then
-     * the Save goes on and says what is wrong.
+     * Whether the file is on screen as the workers parsing it now read it.
+     * They always answer. The rest takes milliseconds (currency check, commit,
+     * adoption, the renderer's acknowledgment) unless a read stalls. A load
+     * can be replaced meanwhile, but not without end.
      */
-    async function parsed_files_shown(): Promise<void> {
-        let parsed_at = 0;
-        do {
-            while (worker_parses !== undefined) {
-                await worker_parses;
-                parsed_at = performance.now();
+    async function parsed_files_shown(): Promise<boolean> {
+        const is_shown = () => worker_parses === undefined
+            && refresh_under_way === undefined
+            && session.acknowledged_current();
+        for (let parses = 0; parses < 3; parses += 1) {
+            await worker_parses;
+            const parsed_at = performance.now();
+            while (worker_parses === undefined && !is_shown()) {
+                if (disposed || performance.now() - parsed_at > POST_SAVE_JOIN_LIMIT_MS) return false;
+                await new Promise((resolve) => { setTimeout(resolve, 5); });
             }
-            await new Promise((resolve) => { setTimeout(resolve, 5); });
-        } while (
-            !disposed
-            && (worker_parses !== undefined || refresh_under_way !== undefined || !session.acknowledged_current())
-            && performance.now() - parsed_at < POST_SAVE_JOIN_LIMIT_MS
-        );
+            if (is_shown()) return true;
+        }
+        return false;
     }
 
-    async function handle_save(input: unknown, stored_cell_keys?: unknown, live_versions?: unknown): Promise<void> {
+    /**
+     * A Save that comes while a worker parses what the last one wrote, of
+     * digest `saved_digest`: until that is on screen the file seems changed by
+     * another program. The Save names cells by their rows, so it runs only if
+     * exactly those bytes are shown then, with every row where it was.
+     */
+    async function handle_early_save(
+        msg: Extract<WebviewMessage, { type: 'saveCsv' }>,
+        saved_digest: string,
+    ): Promise<void> {
+        const receiver_epoch = session.current_receiver_epoch;
+        const last_edit = highest_pending_edit_sequence;
+        const made_on = source;
+        const is_shown = await parsed_files_shown();
+        // The renderer now here has the edits, and its own Save.
+        if (session.current_receiver_epoch !== receiver_epoch) return;
+        const may_save = is_shown
+            && source_observation?.digest === saved_digest
+            && source !== undefined
+            && source_row_projections_match(made_on, source)
+            // Edits made since are not in this Save, which must not replace them.
+            && highest_pending_edit_sequence === last_edit;
+        await handle_save(msg.operation, msg.storedCellKeys, msg.liveCellVersions, !may_save);
+    }
+
+    async function handle_save(
+        input: unknown,
+        stored_cell_keys?: unknown,
+        live_versions?: unknown,
+        /** The file is still loading: only say so. */
+        too_early = false,
+    ): Promise<void> {
         // The written cells the renderer's history refers to. Absent (an
         // older caller), attempt all written cells. A versioned writer can
         // retain complete pairs up to the budget and count omissions.
@@ -14157,7 +14193,8 @@ export function attach_viewer(
         // short, so a retry costs the user one keystroke.
         const history_replay_in_flight = history_replay_blocks_save();
         if (
-            edit_cleanup_blocked()
+            too_early
+            || edit_cleanup_blocked()
             || transform_work_in_flight()
             || history_replay_in_flight
             || !editing_supported
@@ -15254,7 +15291,11 @@ export function attach_viewer(
         }
 
         refresh_end_notice.save_requested(succeeded_lifecycle.revision);
-        own_saved = { digest: saved_digest, saveRequestId: identity.saveRequestId };
+        own_saved = {
+            digest: saved_digest,
+            saveRequestId: identity.saveRequestId,
+            structural: identity.worksheets.some(({ structuralChanges }) => structuralChanges !== undefined),
+        };
         void refresh_subscription.request('postSave', saved_digest).catch((error) => {
             if (disposed) return;
             log_sanitized_failure('Post-save refresh request failed (file was written)', error);
@@ -16289,7 +16330,7 @@ export function attach_viewer(
                 if (own_release !== undefined || worker_parses !== undefined) {
                     const receiver_epoch = session.current_receiver_epoch;
                     await own_release?.completion.catch(() => undefined);
-                    while (worker_parses !== undefined) await worker_parses;
+                    await worker_parses;
                     // The renderer that asked was replaced while this waited:
                     // a grant now would go to one that never asked for it.
                     if (session.current_receiver_epoch !== receiver_epoch) return;
@@ -17651,8 +17692,9 @@ export function attach_viewer(
             }
             case 'saveCsv':
                 if (editing_supported) {
-                    const start = () => handle_save(msg.operation, msg.storedCellKeys, msg.liveCellVersions);
-                    const save = worker_parses === undefined ? start() : parsed_files_shown().then(start);
+                    const save = worker_parses === undefined || own_saved === undefined || own_saved.structural
+                        ? handle_save(msg.operation, msg.storedCellKeys, msg.liveCellVersions)
+                        : handle_early_save(msg, own_saved.digest);
                     active_save_drain = save;
                     try {
                         await save;
@@ -18708,7 +18750,7 @@ export function attach_viewer(
         receiver_epoch: number,
         refuse: (reason: HistoryReplayPrepareRefused['reason']) => void,
     ): Promise<void> {
-        while (worker_parses !== undefined) await worker_parses;
+        await worker_parses;
         // Every edit the host has already admitted becomes durable before
         // anything is compared against durable state. A message still in the
         // renderer's own queue is not covered, and does not need to be: it will
