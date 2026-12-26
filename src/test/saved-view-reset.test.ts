@@ -230,10 +230,13 @@ it('keeps retention and copying independent of damaged views', async () => {
 });
 
 it.each([
-    ['flag', 'has_pending_edits = 2'],
+    ['invalid flag', 'has_pending_edits = 2'],
     ['cleared flag', 'has_pending_edits = 0'],
     ['cleared flag and cut-off text', "has_pending_edits = 0, state_json = substr(state_json, 1, length(state_json) - 1)"],
-])('still refuses to launch when a damaged %s could hide a draft', async (_, damaged) => {
+    ['cleared flag and escaped key', String.raw`has_pending_edits = 0, state_json = replace(state_json, 'pendingEdits', 'pending\u0045dits')`],
+    ['cleared flag and NUL', `has_pending_edits = 0, state_json = '{"a":"' || char(0) || '",' || substr(state_json, 2)`],
+    ['unfinished structural save', `has_pending_edits = 0, state_json = '{"structuralRekeyIntent":{}}'`],
+])('still refuses to launch when unsaved work could be hidden (%s)', async (_, damaged) => {
     await opened.close();
     peer.exec('PRAGMA ignore_check_constraints = ON');
     peer.exec(`UPDATE entries SET ${damaged} WHERE path = '/draft.csv'`);
