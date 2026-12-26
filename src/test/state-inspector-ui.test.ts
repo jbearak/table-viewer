@@ -779,6 +779,18 @@ describe('a list too long to draw whole', () => {
         expect(checkbox(root, '/files/even-0198.csv')).toBeUndefined();
     });
 
+    it('keeps the rows around a path that was clicked, where Tab goes on from', async () => {
+        const { root } = await mount(MANY);
+        scroll_to(root, 70 * ROW);
+        const clicked = Array.from(root.querySelectorAll('tbody td.path'))
+            .find((cell) => cell.textContent === '/files/even-0198.csv')!;
+        document.getSelection()!.collapse(clicked.firstChild, 3);
+        scroll_to(root, 1500 * ROW);
+        expect(checkbox(root, '/files/even-0198.csv')).toBeDefined();
+        expect(checkbox(root, '/files/even-0200.csv')).toBeDefined();
+        document.getSelection()!.removeAllRanges();
+    });
+
     it('lets Tab reach every row that can be ticked, in order, from wherever it is scrolled', async () => {
         // Protected rows cannot be ticked, and here they fill whole blocks: the first, and some in between.
         const entries = MANY.slice(0, 400).map((entry, index): StoredFileStateEntry => ({
@@ -890,6 +902,13 @@ describe('a list too long to draw whole', () => {
         }
         // In the search box End only moves the caret, so a later scroll is not its doing.
         press('End', root.querySelector('.filter-input')!);
+        stop_at(1400 * ROW);
+        expect(scroller.scrollTop).toBe(1400 * ROW);
+        // Nor one long after, as when a screen reader moves the focus.
+        press('End');
+        stop_at(1500 * ROW);
+        const now = performance.now();
+        vi.spyOn(performance, 'now').mockReturnValue(now + 1_500);
         stop_at(1400 * ROW);
         expect(scroller.scrollTop).toBe(1400 * ROW);
         // Nor is one that resizing the window causes.

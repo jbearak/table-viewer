@@ -87,7 +87,9 @@ export function windowed_rows(
         // it has to find the first or last from outside the list, and from
         // inside it the nearest on either side, which protected rows may be far
         // from. Dropping the block with the focus would drop the focus.
-        const focused = blocks.find((block) => block.body.contains(document.activeElement));
+        // Clicking a row's text focuses nothing, but Tab goes on from there.
+        const holding = (node: Node | null | undefined) => blocks.find(({ body }) => node && body.contains(node));
+        const focused = holding(document.activeElement) ?? holding(document.getSelection()?.anchorNode);
         const kept = [tab_stops[0], tab_stops.at(-1), focused, ...(focused === undefined ? [] : [
             tab_stops.filter((block) => block.first < focused.first).at(-1),
             tab_stops.find((block) => block.first > focused.first),

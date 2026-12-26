@@ -295,12 +295,20 @@ export function mount_state_inspector(
 
     const tableScroll = element('div', 'table-scroll');
     let tableRows: WindowedRows | undefined;
-    tableScroll.addEventListener('scroll', () => tableRows?.draw());
     // End and Home scroll smoothly to where the ends were when the key was
     // pressed, and the rows drawn on the way move them. The key stands until
     // the next input: pressed on the way to one end, Home or End first ends
-    // that trip, and the browser may still move the list after that.
+    // that trip, and the browser may still move the list after that. A scroll
+    // after a pause is another matter, such as a screen reader's.
+    const PAUSE_MS = 400;
     let bound_for: 'start' | 'end' | undefined;
+    let moved_at = 0;
+    tableScroll.addEventListener('scroll', () => {
+        const now = performance.now();
+        if (now - moved_at > PAUSE_MS) bound_for = undefined;
+        moved_at = now;
+        tableRows?.draw();
+    });
     window.addEventListener('keydown', ({ key, metaKey, target }) => {
         // In a text box they move the caret.
         const typing = target instanceof HTMLInputElement && target.type !== 'checkbox';
@@ -308,6 +316,7 @@ export function mount_state_inspector(
             : key === 'End' || (metaKey && key === 'ArrowDown') ? 'end'
             : key === 'Home' || (metaKey && key === 'ArrowUp') ? 'start'
             : undefined;
+        moved_at = performance.now();
     }, true);
     for (const type of ['wheel', 'pointerdown']) {
         window.addEventListener(type, () => { bound_for = undefined; }, { capture: true, passive: true });
