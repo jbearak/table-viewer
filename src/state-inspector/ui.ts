@@ -317,6 +317,8 @@ export function mount_state_inspector(
             : key === 'Home' || (metaKey && key === 'ArrowUp') ? 'start'
             : undefined;
         moved_at = performance.now();
+        // A click on a row's text moves where Tab goes on from, and says nothing.
+        if (key === 'Tab') tableRows?.draw();
     }, true);
     for (const type of ['wheel', 'pointerdown']) {
         window.addEventListener(type, () => { bound_for = undefined; }, { capture: true, passive: true });
