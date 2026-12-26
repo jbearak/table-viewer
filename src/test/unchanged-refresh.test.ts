@@ -575,6 +575,40 @@ describe('a comparison', () => {
         expect(viewer.snapshots()).toHaveLength(2);
     });
 
+    it('is built again when its original changes while the file is hashed', async () => {
+        const files = disk(COMPARED);
+        const viewer = await open(files, { options });
+        files.write(FILE);
+        files.forget();
+        files.hook.before = (call, file) => {
+            // No watcher reports it: only the refresh under way can see it.
+            if (call !== 'digest' || file !== FILE) return;
+            files.hook.before = undefined;
+            files.write(ORIGINAL, 'h\nZ\n');
+        };
+
+        expect(await viewer.controller.refresh_if_changed()).toBe(true);
+
+        expect(viewer.builds).toHaveLength(2);
+        expect(viewer.snapshots()).toHaveLength(2);
+    });
+
+    it('does not hash the original for a file that changed at the same size', async () => {
+        const files = disk(COMPARED);
+        const viewer = await open(files, { options });
+        files.write(FILE, 'h\nz\nb\n');
+        files.forget();
+        let hashed_before_build = 0;
+        files.hook.before = (call, file) => {
+            if (call === 'digest' && file === ORIGINAL && files.count('read') === 0) hashed_before_build += 1;
+        };
+
+        expect(await viewer.controller.refresh_if_changed()).toBe(true);
+
+        expect(viewer.builds).toHaveLength(2);
+        expect(hashed_before_build).toBe(0);
+    });
+
     it('is built again when its original could not be read before, and can be now', async () => {
         const files = disk(COMPARED);
         const original = files.files.get(ORIGINAL)!;

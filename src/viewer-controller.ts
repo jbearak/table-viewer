@@ -9856,11 +9856,14 @@ export function attach_viewer(
             // Another size is other bytes, known without reading them.
             || stat.size !== observed.byteLength
         ) return undefined;
-        const comparison_fingerprint = compare_original_uri
-            ? await unchanged_original_fingerprint(compare_original_uri, observed)
-            : undefined;
-        const unchanged = (!compare_original_uri || comparison_fingerprint !== undefined)
-            && (await read_file_digest(uri)).digest === observed.digest;
+        let unchanged = (await read_file_digest(uri)).digest === observed.digest;
+        let comparison_fingerprint: string | undefined;
+        // Last, as a build does: what changed the original while the file was
+        // hashed is seen, and a file that changed costs no hash of the original.
+        if (unchanged && compare_original_uri) {
+            comparison_fingerprint = await unchanged_original_fingerprint(compare_original_uri, observed);
+            unchanged = comparison_fingerprint !== undefined;
+        }
         if (!load_is_current(load_request.seq, load_request.refreshEvent)) return { type: 'stale' };
         if (!unchanged) return undefined;
         const fingerprint = `${stat.mtime}:${stat.size}`;
