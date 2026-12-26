@@ -62,7 +62,8 @@ function refresh_mounts(): boolean {
         }
     }));
     mounts_read_at = performance.now();
-    return found.length > 0;
+    // On Windows there is no list to read: a path's root names its drive.
+    return found.length > 0 || process.platform === 'win32';
 }
 
 function link_target(entry: string): string | undefined {

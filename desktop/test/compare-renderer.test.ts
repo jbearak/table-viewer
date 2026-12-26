@@ -360,6 +360,28 @@ describe('compare dialog renderer', () => {
             await settle();
             expect(compare_button().disabled).toBe(false);
         });
+
+        it('keeps the verdict of a submit when the check of a field just left is answered later', async () => {
+            const check = vi.fn(async (_path: string) => ok());
+            await mount({
+                check_path: check,
+                submit: vi.fn(async (): Promise<CompareSubmitResult> => ({
+                    accepted: false, checks: { original: missing(), modified: ok() },
+                })),
+            });
+            await type_into('modifiedPath', 'b.csv');
+            await type_into('originalPath', '/slow/a.csv');
+            check.mockImplementation(check_path());
+            input('originalPath').dispatchEvent(new Event('blur'));
+            compare_button().click();
+            await settle();
+            expect(element('originalError').textContent).toMatch(/does not exist/u);
+            answers[0](completable('/slow/a.csv.bak'));
+            await settle();
+            expect(input('originalPath').value).toBe('/slow/a.csv');
+            expect(element('originalError').textContent).toMatch(/does not exist/u);
+            expect(compare_button().disabled).toBe(true);
+        });
     });
 
     it('shows the failure when main rejects a submit it re-validated', async () => {

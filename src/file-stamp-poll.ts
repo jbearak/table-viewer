@@ -135,8 +135,8 @@ export class FileStampPoll {
         if (this.disposed) return;
         // Off the queue's promise of order: a load or a newer stamp may have
         // been let past, so this one says nothing about what they saw. One that
-        // differs is still reported. At worst that is a refresh too many, and
-        // a drive may answer no sooner than this for as long as it is slow.
+        // differs is still reported. At worst that is a refresh or two too many,
+        // and a drive may answer no sooner than this for as long as it is slow.
         const overdue_answer = took_ms >= OVERDUE_MS && !this.may_block();
         if (this.last_stamp === undefined) this.last_stamp = overdue_answer ? UNSEEN_FILE_STAMP : stamp;
         else if (stamp !== this.last_stamp) this.reconcile(stamp);
