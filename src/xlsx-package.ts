@@ -2207,7 +2207,8 @@ export interface XlsxWorkbookWriteOptions {
      * cells this write saw exactly as a read of the file before it and after
      * it finds them. A cut, a link edit, a renamed column and a row or column
      * change can alter a cell outside the pass that writes it, so a write
-     * with one of those leaves the worksheet out. `storedCellKeys` applies.
+     * with one of those leaves the worksheet out, as does one that uncovers a
+     * cell the file stored twice. `storedCellKeys` applies.
      */
     readonly onWrittenCells?: (sheetIndex: number, cells: XlsxWrittenCells) => void;
     /**
@@ -3441,6 +3442,8 @@ export function write_xlsx_workbook_cell_edits(
         ? undefined
         : new Map(active.map(({ sheetIndex }) => [sheetIndex, [] as WrittenLiteral[]]));
     let literal_count = 0;
+    /** Worksheets where a removed cell shows an element of the file's own, spelled in any way a file may. */
+    const uncovered_sheets = new Set<number>();
     for (const sheet_index of formula_invalidations_by_sheet.keys()) {
         touched_sheets.add(sheet_index);
     }
@@ -3507,8 +3510,11 @@ export function write_xlsx_workbook_cell_edits(
                     formula_result_invalidations: invalidations,
                     formula_result_updates,
                     ...(written_by_sheet.has(sheetIndex) || literals !== undefined ? {
-                        on_cell_written: (row: number, col: number, before: XlsxWrittenCellXml | null, after: string) => {
-                            if (LITERAL_CELL.test(after) && (before === null
+                        on_cell_written: (
+                            row: number, col: number, before: XlsxWrittenCellXml | null, after: string, uncovered?: boolean,
+                        ) => {
+                            if (uncovered) uncovered_sheets.add(sheetIndex);
+                            if (!uncovered && LITERAL_CELL.test(after) && (before === null
                                 || LITERAL_CELL.test(before.inner === '' ? before.open : `${before.open}${before.inner}</${before.name}>`))) {
                                 literals?.get(sheetIndex)?.push({ row, col, xml: after });
                                 if (++literal_count > MAX_SAVED_CELLS) literals = undefined;
@@ -3575,7 +3581,7 @@ export function write_xlsx_workbook_cell_edits(
     for (const [sheet_index, cells] of written_cell_readers(zip, written_by_sheet)) {
         options?.onStoredCells?.(sheet_index, stored_cell_writes(cells));
         const { link_edits, row_changes } = active_by_sheet.get(sheet_index)!;
-        if (rewrites_cells || link_edits?.length || row_changes !== undefined) continue;
+        if (rewrites_cells || link_edits?.length || row_changes !== undefined || uncovered_sheets.has(sheet_index)) continue;
         options?.onWrittenCells?.(sheet_index, cells);
     }
     if (literals !== undefined) {

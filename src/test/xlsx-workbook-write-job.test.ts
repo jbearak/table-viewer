@@ -133,6 +133,15 @@ describe('an XLSX workbook write job', () => {
             expect(output.storedCells![0]!.cells[0]).toMatchObject({ before: { s: 1, v: '2' }, after: { v: '1' } });
         });
 
+        it('name it however the file spells it', () => {
+            const spelled = build_fixture_xlsx({
+                sheets: [{ name: 'Data', body: '<sheetData><row r="1"><c r="A1" t="s"><v>1</v></c ><c r="A1"><v>2</v></c></row></sheetData>' }],
+                sharedStrings: ['zero', 'one'],
+            });
+            const output = run_xlsx_workbook_write_job({ ...job([{ row: 0, col: 0, value: '', restore_absence: true }], ['0:0']), raw: spelled });
+            expect(output.storedCells![0]!.cells[0]).toMatchObject({ before: { v: '2' }, after: { t: 's', si: [{ n: 't', c: ['one'] }] } });
+        });
+
         it.each<[string, XlsxWorkbookWriteJob['worksheets'][number]['edits'], readonly string[], Partial<XlsxWorkbookWriteJob['worksheets'][number]>]>([
             ['a cell this write did not touch', [{ row: 0, col: 1, value: '1' }], ['0:1', '0:0'], {}],
             ['a cut', [

@@ -241,8 +241,12 @@ export interface XlsxWriteOptions {
      * that writes it: the element it replaces (`null` where none was) and
      * the one it writes (`''` where it leaves none). For a Save's receipt of
      * what it wrote over, at no cost of another read of the worksheet.
+     * `uncovered` when it only removed one, of a cell the file stores twice,
+     * and `after` is the element of the file's own that shows then.
      */
-    readonly on_cell_written?: (row: number, col: number, before: XlsxWrittenCellXml | null, after: string) => void;
+    readonly on_cell_written?: (
+        row: number, col: number, before: XlsxWrittenCellXml | null, after: string, uncovered?: boolean,
+    ) => void;
 }
 
 /** A stored `<c>` as written: its qualified name, opening tag and inner XML. */
@@ -3059,7 +3063,7 @@ function apply_cell_edits_bytes(
                     inner: cell_span.inner_end > cell_span.inner_start
                         ? utf8_text(xml, cell_span.inner_start, cell_span.inner_end)
                         : '',
-                }, left === undefined ? text : utf8_text(xml, left.start, left.end));
+                }, left === undefined ? text : utf8_text(xml, left.start, left.end), left !== undefined);
             } else {
                 let inserts = inserts_by_owner.get(row_span);
                 if (!inserts) {

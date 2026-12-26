@@ -9,7 +9,6 @@ import { XlsxDataSource } from '../data-source/xlsx-source';
 import type { ViewerHost } from '../host-ports';
 import { make_dirty_entry, type CsvDirtyEntry } from '../types';
 import { profile_for, simulate_process_restart_for_tests } from '../viewer-controller';
-import { ABSENT_CELL } from '../xlsx-cell-versions';
 import { MAX_SAVED_CELLS, type XlsxSavedCell } from '../xlsx-saved-cells';
 import { run_xlsx_workbook_write_job } from '../xlsx-workbook-write-job';
 import { awkward_workbooks, saved_cells_differential, source_differences } from './helpers/saved-cells-differential';
@@ -88,31 +87,29 @@ describe('random Saves against a fresh open of the file each wrote', () => {
     }, 60_000);
 
     it.each([
-        ['as usual', 't="s"', true],
-        ['with an entity', 't="&#115;"', false],
-    ])('show the string a removed cell uncovers, its type spelled %s', async (_how, type, adopts) => {
-        // The file stores B2 twice, and an Undo takes out the last, as a cell that was not there.
+        ['as usual', '<c r="B1" t="s"><v>1</v></c>'],
+        ['with an entity', '<c r="B1" t="&#115;"><v>1</v></c>'],
+        ['with a tab', '<c r="B1"\tt="s"><v>1</v></c>'],
+        ['with a space in its end tag', '<c r="B1" t="s"><v>1</v></c >'],
+        ['in another row element', '<c r="B1" t="s"><v>1</v></c></row><row r="8">'],
+    ])('leave a file to be parsed when a removed cell uncovers one stored earlier, spelled %s', async (_how, earlier) => {
+        // The file stores B1 twice, and pasting A1, a cell that is not there, over it takes out the last.
         const raw = build_fixture_xlsx({
-            sheets: [{ name: 'Data', body: `<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1" ${type}><v>1</v></c>`
-                + '<c r="B1"><v>2</v></c></row></sheetData>' }],
+            sheets: [{ name: 'Data', body: `<sheetData><row r="1">${earlier}<c r="B1"><v>2</v></c></row></sheetData>` }],
             sharedStrings: ['zero', 'one'],
         });
-        const profile = profile_for(FILE);
-        const source = await profile.build_source(raw, FILE, {});
-        const plan = profile.plan_save!({ source, file_path: FILE, worksheets: [{
-            sheet_index: 0, edits: { '0:1': '' }, wanted_bases: new Set(['0:1']),
-            dirty_edits: { '0:1': make_dirty_entry('', '2', undefined, undefined, undefined, undefined, {
-                storedValue: { value: '', cell: ABSENT_CELL },
-            }) },
-        }] });
-        const written = await plan.produce(raw, () => {}, [{ sheetIndex: 0, keys: ['0:1'] }], true);
-        const opened = await profile.build_source(written, FILE, {});
-        expect(text_at(opened, 0, 0, 1)).toBe('one');
-        const saved = plan.saved_cells?.value;
-        expect(saved !== undefined).toBe(adopts);
-        if (saved !== undefined) {
-            expect(source_differences(profile.build_saved_source!(source, saved, {})!, opened)).toEqual([]);
-        }
+        const open = await open_counting(raw);
+        expect(text_at(open.source(), 0, 0, 1)).toBe('2');
+        const { cells } = await open.viewer.capture({
+            type: 'captureCellVersions', requestId: 'copy', sheetIndex: 0, sourceGeneration: open.viewer.generation(), keys: ['0:0'],
+        });
+        const removed = make_dirty_entry('', '2', undefined, undefined, undefined, undefined, {
+            storedValue: { value: '', cell: cells['0:0']! },
+        });
+        expect(await open.save({ '0:1': removed })).toMatchObject({ success: true });
+        expect(open.parses()).toBe(1);
+        expect(text_at(open.source(), 0, 0, 1)).toBe('one');
+        expect(await open.differences()).toEqual([]);
     });
 
     it('hold for the workbooks other programs wrote', async () => {
