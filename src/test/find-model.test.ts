@@ -2,50 +2,55 @@ import { describe, expect, it } from 'vitest';
 import {
     find_matcher,
     is_find_hotkey,
-    MAX_REPAGE_RETRIES,
     scan_for_match,
-    type FindChunk,
+    type FindPosition,
     type FindScanInput,
 } from '../webview/find-model';
 
-/** A grid of text, chunked every `chunk_rows` rows, recording loads. */
-function grid(rows: string[][], overrides: Partial<FindScanInput> = {}) {
-    const loads: FindChunk[] = [];
-    const released: FindChunk[] = [];
-    const chunk_rows = 2;
+/** A grid of text whose cells are read `per_read` at a time, recording the spans asked for. */
+function grid(rows: string[][], overrides: Partial<FindScanInput> = {}, per_read = Infinity) {
+    const spans: [FindPosition, FindPosition][] = [];
+    const column_count = rows[0]?.length ?? 0;
     const input: FindScanInput = {
         start: undefined,
         direction: 1,
         inclusive: true,
         row_count: rows.length,
-        column_count: rows[0]?.length ?? 0,
-        matches: find_matcher('x')!,
-        plan_chunk: (row, direction) => direction === 1
-            ? { start: row, end: row + chunk_rows - 1 }
-            : { start: row - chunk_rows + 1, end: row },
-        load_chunk: async (chunk) => {
-            loads.push(chunk);
-            return () => released.push(chunk);
+        column_count,
+        matches: find_matcher('x', 'en-US')!,
+        read_span: async (from, to) => {
+            spans.push([from, to]);
+            const direction = overrides.direction ?? 1;
+            const cell = (index: number) => ({ row: Math.floor(index / column_count), column: index % column_count });
+            const first = from.row * column_count + from.column;
+            const last = to.row * column_count + to.column;
+            const count = Math.min(per_read, (last - first) * direction + 1);
+            const cells = Array.from({ length: count }, (_, i) => cell(first + i * direction));
+            return {
+                candidates: cells.map((position) => ({
+                    position, text: () => rows[position.row]![position.column]!,
+                })),
+                reached: cells.at(-1)!,
+            };
         },
-        text_at: ({ row, column }) => rows[row]![column]!,
         is_stale: () => false,
         yield_to_ui: async () => {},
         ...overrides,
     };
-    return { input, loads, released };
+    return { input, spans };
 }
 
 describe('find_matcher', () => {
     it('matches a case-insensitive substring', () => {
-        const matches = find_matcher('ROn')!;
+        const matches = find_matcher('ROn', 'en-US')!;
         expect(matches('Toronto')).toBe(true);
         expect(matches('Paris')).toBe(false);
     });
 
     it('matches nothing for an empty query, and never an empty cell', () => {
-        expect(find_matcher('')).toBeUndefined();
-        expect(find_matcher(' ')!('')).toBe(false);
-        expect(find_matcher(' ')!('a b')).toBe(true);
+        expect(find_matcher('', 'en-US')).toBeUndefined();
+        expect(find_matcher(' ', 'en-US')!('')).toBe(false);
+        expect(find_matcher(' ', 'en-US')!('a b')).toBe(true);
     });
 });
 
@@ -116,161 +121,63 @@ describe('scan_for_match', () => {
         }
     });
 
-    it('reports none after reading every cell, loading each chunk once and releasing it', async () => {
-        const { input, loads, released } = grid(rows, { matches: find_matcher('zzz')! });
+    it('covers every cell once before it reports none', async () => {
+        const { input, spans } = grid(rows, { matches: find_matcher('zzz', 'en-US')!, start: { row: 1, column: 1 } });
         expect(await scan_for_match(input)).toEqual({ kind: 'none' });
-        expect(loads).toEqual([{ start: 0, end: 1 }, { start: 2, end: 2 }]);
-        expect(released).toEqual(loads);
+        expect(spans).toEqual([
+            [{ row: 1, column: 1 }, { row: 2, column: 2 }],
+            [{ row: 0, column: 0 }, { row: 1, column: 0 }],
+        ]);
+        const back = grid(rows, { matches: find_matcher('zzz', 'en-US')!, start: { row: 0, column: 0 }, direction: -1 });
+        expect(await scan_for_match(back.input)).toEqual({ kind: 'none' });
+        expect(back.spans).toEqual([
+            [{ row: 0, column: 0 }, { row: 0, column: 0 }],
+            [{ row: 2, column: 2 }, { row: 0, column: 1 }],
+        ]);
     });
 
-    it('reports none on an empty grid without loading', async () => {
-        const { input, loads } = grid([], { column_count: 3 });
-        expect(await scan_for_match(input)).toEqual({ kind: 'none' });
-        expect(loads).toEqual([]);
+    it('asks on from where a partial answer ends', async () => {
+        const { input, spans } = grid(rows, { matches: find_matcher('x3', 'en-US')!, start: { row: 0, column: 1 } }, 4);
+        expect(await scan_for_match(input)).toEqual({ kind: 'match', position: { row: 2, column: 0 } });
+        expect(spans.map(([from]) => from)).toEqual([{ row: 0, column: 1 }, { row: 1, column: 2 }]);
     });
 
-    it('stops without a verdict when a chunk fails to load', async () => {
+    it('refuses an answer outside the span it asked for, which would never end', async () => {
         const { input } = grid(rows, {
-            matches: find_matcher('zzz')!,
-            load_chunk: async (chunk) => chunk.start === 0 ? () => {} : false,
+            start: { row: 1, column: 0 },
+            read_span: async () => ({ candidates: [], reached: { row: 0, column: 0 } }),
         });
+        await expect(scan_for_match(input)).rejects.toThrow(RangeError);
+    });
+
+    it('reports none on an empty grid without reading', async () => {
+        const { input, spans } = grid([]);
+        expect(await scan_for_match(input)).toEqual({ kind: 'none' });
+        expect(spans).toEqual([]);
+    });
+
+    it('stops without a verdict when a span cannot be read', async () => {
+        const { input } = grid(rows, { read_span: async () => undefined });
         expect(await scan_for_match(input)).toEqual({ kind: 'stopped' });
     });
 
-    it('stops at the next await once stale, loading no further chunk', async () => {
+    it('stops once stale, after a read and after a yield, asking nothing more', async () => {
         let stale = false;
-        const { input, loads, released } = grid(rows, {
-            matches: find_matcher('zzz')!,
-            yield_every: 1,
-            yield_to_ui: async () => {
-                stale = true;
-            },
+        const read = grid(rows, { matches: find_matcher('zzz', 'en-US')!, is_stale: () => stale }, 1);
+        const read_span = read.input.read_span;
+        expect(await scan_for_match({
+            ...read.input,
+            read_span: async (from, to) => { stale = true; return read_span(from, to); },
+        })).toEqual({ kind: 'stopped' });
+        expect(read.spans).toHaveLength(1);
+        stale = false;
+        const yielded = grid(rows, {
             is_stale: () => stale,
+            matches: find_matcher('x3', 'en-US')!,
+            yield_every: 2,
+            yield_to_ui: async () => { stale = true; },
         });
-        expect(await scan_for_match(input)).toEqual({ kind: 'stopped' });
-        expect(loads).toEqual([{ start: 0, end: 1 }]);
-        expect(released).toEqual(loads);
-    });
-
-    it('keeps walking when the planner returns a chunk without the row', async () => {
-        const { input } = grid(rows, { plan_chunk: () => ({ start: 0, end: 0 }) });
-        expect(await scan_for_match(input)).toEqual({
-            kind: 'match',
-            position: { row: 0, column: 1 },
-        });
-        const later = grid(rows, {
-            plan_chunk: () => ({ start: 0, end: 0 }),
-            matches: find_matcher('x3')!,
-        });
-        expect(await scan_for_match(later.input)).toEqual({
-            kind: 'match',
-            position: { row: 2, column: 0 },
-        });
-    });
-});
-
-describe('scan_for_match across a repage', () => {
-    it('reloads a chunk whose rows were dropped during a yield, and still finds the match', async () => {
-        // Sol's plan-review probe: the pages go between two reads of one chunk.
-        let resident = false;
-        let revision = 0;
-        let loads = 0;
-        const result = await scan_for_match({
-            start: undefined,
-            direction: 1,
-            inclusive: true,
-            row_count: 100,
-            column_count: 300,
-            matches: (text) => text === 'match',
-            plan_chunk: () => ({ start: 0, end: 99 }),
-            load_chunk: async () => {
-                loads += 1;
-                resident = true;
-                return () => {};
-            },
-            paging_revision: () => revision,
-            text_at: ({ row, column }) => {
-                if (!resident) throw new Error('read a dropped row');
-                return row === 70 && column === 0 ? 'match' : '';
-            },
-            is_stale: () => false,
-            yield_to_ui: async () => {
-                if (revision === 0) {
-                    resident = false;
-                    revision += 1;
-                }
-            },
-        });
-        expect(result).toEqual({ kind: 'match', position: { row: 70, column: 0 } });
-        expect(loads).toBe(2);
-    });
-
-    it('plans a chunk again when its load reports the pages shrank', async () => {
-        const { input } = grid([['a'], ['b'], ['c'], ['d'], ['x']]);
-        // Chunks of four rows until the pages shrink, then of two.
-        let rows_per_chunk = 4;
-        const attempts: FindChunk[] = [];
-        const result = await scan_for_match({
-            ...input,
-            plan_chunk: (row) => ({ start: row, end: row + rows_per_chunk - 1 }),
-            load_chunk: async (chunk) => {
-                attempts.push(chunk);
-                if (attempts.length === 1) {
-                    rows_per_chunk = 2;
-                    return 'repaged';
-                }
-                return () => {};
-            },
-        });
-        expect(result).toEqual({ kind: 'match', position: { row: 4, column: 0 } });
-        // The retry is planned again at the smaller size, not the old chunk reused.
-        expect(attempts.slice(0, 2)).toEqual([{ start: 0, end: 3 }, { start: 0, end: 1 }]);
-    });
-
-    it('repages as often as a pass needs, so long as each chunk then loads', async () => {
-        // Rows that grow heavier down the sheet: every chunk's first load is
-        // cut short by smaller pages, many more times than the cap.
-        const rows = Array.from({ length: 2 * (MAX_REPAGE_RETRIES + 4) }, (_, i) => [i === 2 * (MAX_REPAGE_RETRIES + 3) + 1 ? 'x' : 'a']);
-        const { input } = grid(rows);
-        const attempts: FindChunk[] = [];
-        const tried = new Set<number>();
-        let repaged = 0;
-        const result = await scan_for_match({
-            ...input,
-            // Two rows a chunk until a chunk's load is cut short, then one.
-            plan_chunk: (row) => ({ start: row, end: Math.min(rows.length - 1, row + (tried.has(row) ? 0 : 1)) }),
-            load_chunk: async (chunk) => {
-                attempts.push(chunk);
-                if (!tried.has(chunk.start)) {
-                    tried.add(chunk.start);
-                    repaged += 1;
-                    return 'repaged';
-                }
-                return () => {};
-            },
-        });
-        expect(result).toEqual({ kind: 'match', position: { row: rows.length - 1, column: 0 } });
-        expect(repaged).toBeGreaterThan(MAX_REPAGE_RETRIES);
-        // Each retry loads a chunk planned at the smaller size.
-        for (let i = 1; i < attempts.length; i++) {
-            // A one-row chunk (the last row) has no smaller size to retry at.
-            if (attempts[i].start !== attempts[i - 1].start || attempts[i - 1].end === attempts[i - 1].start) continue;
-            expect(attempts[i].end - attempts[i].start).toBeLessThan(attempts[i - 1].end - attempts[i - 1].start);
-        }
-    });
-
-    it('stops rather than spin when the pages keep shrinking', async () => {
-        const { input } = grid([['a'], ['x']]);
-        let calls = 0;
-        const result = await scan_for_match({
-            ...input,
-            load_chunk: async () => {
-                calls += 1;
-                return 'repaged';
-            },
-        });
-        expect(result).toEqual({ kind: 'stopped' });
-        expect(calls).toBe(MAX_REPAGE_RETRIES + 1);
+        expect(await scan_for_match(yielded.input)).toEqual({ kind: 'stopped' });
     });
 });
 

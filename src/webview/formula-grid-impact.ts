@@ -1,6 +1,6 @@
 import { LinkReplayLimitError, replay_rectangle_links, split_link_rows } from '../cut-link-replay';
 import { MAX_SHEET_HYPERLINKS } from '../spreadsheet-safety';
-import type { XlsxFormulaCellMove } from '../xlsx-formula';
+import type { A1FormulaReference, XlsxFormulaCellMove } from '../xlsx-formula';
 import type { SheetMeta } from '../data-source/interface';
 import type { FormulaSheetImpact, WorkbookCellAddress } from '../formula-dependencies';
 
@@ -8,6 +8,8 @@ import type { FormulaSheetImpact, WorkbookCellAddress } from '../formula-depende
  * Grid membership also covers their outputs, in source coordinates. */
 export interface GridFormulaImpact extends FormulaSheetImpact {
     readonly follower?: (row: number, column: number) => boolean;
+    /** The rectangles of those outputs, owners included. */
+    readonly outputs?: readonly A1FormulaReference[];
 }
 
 const COLUMNS = 16_384;
@@ -76,6 +78,7 @@ export function grid_formula_impact(
         keys: () => owners.keys(),
         has: (row, column) => owners.has(row, column) || covered(row, column),
         follower: (row, column) => !owners.has(row, column) && covered(row, column),
+        outputs: groups,
     };
 }
 

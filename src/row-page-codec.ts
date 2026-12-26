@@ -75,10 +75,10 @@ const MIN_SHARED_SUBSTRING = 13;
 /**
  * `text` as a string of its own, keeping alive nothing it was cut from: an
  * edit's base must not hold the page its cell was read on, nor a cached page
- * the read its cells were decoded in. V8 writes a concatenation out as a new
- * string before it slices it.
+ * or an answer to Find the read its cells were decoded in. V8 writes a
+ * concatenation out as a new string before it slices it.
  */
-function own_text(text: string): string {
+export function own_text(text: string): string {
     return text.length < MIN_SHARED_SUBSTRING ? text : (' ' + text).slice(1);
 }
 

@@ -276,6 +276,11 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
         return this._meta;
     }
 
+    /** Every Stata type but strL takes the same room in each row. */
+    rows_weigh_alike(_sheet_index: number): boolean {
+        return this.variables.every(({ type }) => type !== 'strL');
+    }
+
     read_rows(sheet_index: number, start_row: number, count: number): RowWindow {
         this.open_reader();
         this.assert_sheet(sheet_index);

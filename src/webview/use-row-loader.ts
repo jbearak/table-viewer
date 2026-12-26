@@ -95,6 +95,8 @@ export interface UseRowLoader {
     restore_saved_cells(): boolean;
     /** Whether saved cells are shown. */
     saved_cells_active(): boolean;
+    /** The saved cells shown, if any, for cells read past the loader. */
+    shown_saved_cells(): SavedCellPatches | undefined;
     /** The generation the loader holds rows for. */
     loaded_generation(): number;
     /** Bumps on every ingested page so consumers can re-key Glide redraws. */
@@ -225,6 +227,7 @@ export function use_row_loader(
     );
     const restore_saved_cells = useCallback(() => loader.restore_saved_cells(), [loader]);
     const saved_cells_active = useCallback(() => loader.saved_cells_active, [loader]);
+    const shown_saved_cells = useCallback(() => loader.shown_saved_cells, [loader]);
     const loaded_generation = useCallback(() => loader.generation, [loader]);
 
     return {
@@ -252,6 +255,7 @@ export function use_row_loader(
         present_saved_cells,
         restore_saved_cells,
         saved_cells_active,
+        shown_saved_cells,
         loaded_generation,
         get_page_size,
         get_max_resident_pages,

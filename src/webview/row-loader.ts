@@ -505,7 +505,7 @@ export class RowLoader {
             this.pending.delete(start);
             if (this.anchor_requests.has(msg.requestId)) this.anchors.abandon(start);
             this.unavailable_generation = this._generation;
-            // Bulk loads (Copy, Find, Auto-fit) end unsuccessfully rather than
+            // Bulk loads (Copy, Auto-fit) end unsuccessfully rather than
             // finish over pages that hold none of their rows.
             const waiters = this.load_waiters;
             this.load_waiters = [];
@@ -569,7 +569,7 @@ export class RowLoader {
      * Tell the grid that page `start` changed, now or with a later page.
      *
      * Every `on_change` re-renders the grid and repaints its whole viewport. A
-     * bulk load (Find, Auto-fit Rows, Copy) lands hundreds of pages the grid
+     * bulk load (Auto-fit Rows, Copy) lands hundreds of pages the grid
      * is not showing, so those wait for the page that completes a load, and
      * are announced together. A page in view, or one no load asked for, is
      * announced at once.
@@ -818,6 +818,11 @@ export class RowLoader {
         this.saved_cells = patches;
         for (const page of this.pages.values()) this.patch_page(page, patches);
         this.notify();
+    }
+
+    /** The saved cells shown, if any; see {@link present_saved_cells}. */
+    get shown_saved_cells(): SavedCellPatches | undefined {
+        return this.saved_cells;
     }
 
     /** Whether saved cells are shown. */

@@ -51,6 +51,9 @@ import {
     type CsvSaveLifecycle,
     type CsvSaveOperation,
     type DisplayRowInterval,
+    type FindCellsAnswer,
+    type FindCellsRequest,
+    type FoundCell,
     MAX_PERSISTED_ROW_HEIGHTS,
     type MovedCellFormat,
     type HostMessage,
@@ -331,11 +334,11 @@ import {
     find_matcher,
     MAX_REPAGE_RETRIES,
     scan_for_match,
-    type FindChunk,
     type FindDirection,
     type FindPosition,
     type FindScanResult,
 } from './find-model';
+import { candidates_between, ChangedFindCells, find_row_runs } from './find-request';
 import {
     grid_selection_contains_cell,
     highlight_selection_may_have_renderable_highlight,
@@ -447,17 +450,18 @@ const custom_renderers = [rich_text_cell_renderer];
  *  on huge sheets; we only ever measure already-loaded text, never force a
  *  fetch). */
 const AUTO_FIT_SAMPLE_ROWS = 2000;
-/** Find loads at most this many loader pages per chunk; the loader's own page
- *  caps (64 Ki cells, 8 MiB) keep eight pages inside its cache budget. */
-const FIND_CHUNK_PAGES = 8;
-/** Once a match is not near the start, chunks grow to this many pages (within
- *  half the loader's own cap): each chunk costs the grid one re-render. Larger
- *  ones were little faster and raised the peak heap. */
-const FIND_LATER_CHUNK_PAGES = 16;
 /** Pages a Parquet or .dta Copy Sheet loads before it weighs what they copy. */
 const COPY_SHEET_CHUNK_PAGES = 4;
 /** Bounds one chunk's planning walk across rows that need no page. */
-const FIND_CHUNK_MAX_ROWS = 100_000;
+const ROW_CHUNK_MAX_ROWS = 100_000;
+/** Names each question Find asks the host, across every grid of the window. */
+let find_request_sequence = 0;
+
+/** Inclusive grid-row range loaded together. */
+interface RowChunk {
+    readonly start: number;
+    readonly end: number;
+}
 /** Glide exposes its ref before the internal scroller is always ready. Retry a
  * queued preview restore briefly, then leave it pending for the first visible
  * region callback to finish. */
@@ -865,6 +869,7 @@ import {
 import {
     column_identities_equal,
     column_identity_key,
+    fixed_row_identity_key,
     header_body_start,
     index_column_layout,
     index_row_layout,
@@ -879,6 +884,7 @@ import { scroll_preview_to_row } from './preview-scroll';
 import {
     formula_anchor_context,
     prospective_column_of,
+    workbook_has_live_layout_change,
     type FormulaAnchorWorkbook,
     type ReferencedPendingIds,
 } from '../formula-anchor-layout';
@@ -2666,6 +2672,7 @@ export function GridShell({
         present_saved_cells,
         restore_saved_cells,
         saved_cells_active,
+        shown_saved_cells,
         loaded_generation,
         version,
     } = loader;
@@ -2720,7 +2727,7 @@ export function GridShell({
         if (!restore_saved_cells()) return false;
         // Cells changed text: a Find scan under way is stale, and a tooltip
         // measured over a saved cell would go on showing it.
-        find_epoch_ref.current += 1;
+        stop_find();
         hide_cell_tooltip_ref.current();
         return true;
     }, [restore_saved_cells]);
@@ -2786,7 +2793,7 @@ export function GridShell({
         }
         present_saved_cells(patches);
         saved_presentation_revision_ref.current = facts.revision;
-        find_epoch_ref.current += 1;
+        stop_find();
         hide_cell_tooltip_ref.current();
         return true;
     }, [
@@ -3836,6 +3843,12 @@ export function GridShell({
     }, [pending_column_width_drafts, pending_columns_by_id]);
     const pending_columns_by_id_ref = useRef(pending_columns_by_id);
     pending_columns_by_id_ref.current = pending_columns_by_id;
+    /** The Pending Column cell key of a source row. */
+    const pending_column_source_row_key = useCallback((source_row: number): string => (
+        source_row < body_start
+            ? fixed_row_identity_key(source_row)
+            : row_identity_key({ kind: 'source', sourceRow: source_row })
+    ), [body_start]);
     /**
      * The Pending Column cell key a display row's cells use (`s:<row>`,
      * `p:<id>`, or `f:<row>` at or above the Header Row), and whether the row
@@ -3856,13 +3869,12 @@ export function GridShell({
             }
             const source_row = projected.identity?.sourceRow ?? get_source_row(projected.sourceDisplayRow);
             if (source_row === undefined) return undefined;
-            if (source_row < body_start) return { key: `f:${source_row}`, live: true };
             return {
-                key: row_identity_key({ kind: 'source', sourceRow: source_row }),
-                live: !is_removed_source_row(source_row),
+                key: pending_column_source_row_key(source_row),
+                live: source_row < body_start || !is_removed_source_row(source_row),
             };
         },
-        [body_start, get_source_row, is_removed_source_row, pending_projection],
+        [body_start, get_source_row, is_removed_source_row, pending_column_source_row_key, pending_projection],
     );
     /**
      * The number format a Pending Column cell has once saved. Save gives each
@@ -5421,8 +5433,21 @@ export function GridShell({
     // `paste_topology_key` stands in for the projection: `pending_projection`
     // itself is rebuilt whenever a page lands, which the scan's own loads cause.
     const find_epoch_ref = useRef(0);
-    useEffect(() => {
+    /** The question the host has not answered yet. */
+    const find_request_ref = useRef<{
+        readonly requestId: string;
+        readonly settle: (answer: FindCellsAnswer | undefined) => void;
+    }>();
+    const stop_find = useCallback(() => {
         find_epoch_ref.current += 1;
+        const waiting = find_request_ref.current;
+        if (waiting === undefined) return;
+        find_request_ref.current = undefined;
+        host_bridge.postMessage({ type: 'cancelFindCells', requestId: waiting.requestId });
+        waiting.settle(undefined);
+    }, []);
+    useEffect(() => {
+        stop_find();
     }, [
         diff_mode,
         dirty_cells,
@@ -5436,9 +5461,27 @@ export function GridShell({
         removal_rendered_rows,
         show_formatting,
         source_formula_results,
+        stop_find,
     ]);
-    useEffect(() => () => {
-        find_epoch_ref.current += 1;
+    // A sort, filter or hide under way is about to move the rows.
+    useEffect(() => {
+        if (view_request_in_flight) stop_find();
+    }, [stop_find, view_request_in_flight]);
+    useEffect(() => stop_find, [stop_find]);
+    useEffect(() => {
+        const handler = (event: MessageEvent) => {
+            const message = event.data as HostMessage;
+            const waiting = find_request_ref.current;
+            if (message?.type !== 'findCells' || message.requestId !== waiting?.requestId) return;
+            find_request_ref.current = undefined;
+            // The host loads the changed file again without a word.
+            if (message.answer === 'unavailable') {
+                host_bridge.postMessage({ type: 'showWarning', message: FILE_CHANGED_WHILE_LOADING_MESSAGE });
+            }
+            waiting.settle(typeof message.answer === 'object' ? message.answer : undefined);
+        };
+        window.addEventListener('message', handler);
+        return () => window.removeEventListener('message', handler);
     }, []);
     const find_in_flight_ref = useRef<Promise<unknown>>(Promise.resolve());
     /**
@@ -5476,16 +5519,14 @@ export function GridShell({
         sheet_index,
         show_formatting,
     ]);
-    /** The text a Pending Column cell paints, by its display position. */
-    const pending_column_painted_text = useCallback((display_column: number, row: number): string => {
+    /** The text a Pending Column cell paints, by its display column and row key. */
+    const pending_column_painted_text = useCallback((display_column: number, row_key: string | undefined): string => {
         const identity = projected_columns[display_column]?.identity;
         if (identity?.kind !== 'pending') return '';
         const column = pending_columns_by_id.get(identity.pendingColumnId);
-        const target = pending_column_row_target(row);
-        return column === undefined || target === undefined ? '' : pending_column_cell_painted_text(column, target.key);
+        return column === undefined || row_key === undefined ? '' : pending_column_cell_painted_text(column, row_key);
     }, [
         pending_column_cell_painted_text,
-        pending_column_row_target,
         pending_columns_by_id,
         projected_columns,
     ]);
@@ -5538,39 +5579,18 @@ export function GridShell({
                     : { editable: false, formula_result: formula.result },
         );
     }, [pending_row_formula, show_formatting]);
-    /** The text a cell paints, from the same inputs `get_cell_content` uses. */
     /** Whether a display row shows the blank stand-in for a row too heavy to post. */
     const display_row_withheld = useCallback((row: number): boolean => {
         const projected = pending_projection_ref.current.row_at(row);
         if (projected !== undefined && projected.kind !== 'source') return false;
         return is_row_withheld(projected?.kind === 'source' ? projected.sourceDisplayRow : row);
     }, [is_row_withheld]);
-    const find_text_at = useCallback((position: FindPosition): string => {
-        const source_column = visible_source_columns[position.column];
-        if (source_column === undefined) return pending_column_painted_text(position.column, position.row);
-        const projected_row = pending_projection_ref.current.row_at(position.row);
-        if (projected_row !== undefined && projected_row.kind !== 'source') {
-            return projected_row.kind === 'removal'
-                ? pending_row_painted_text(
-                    removal_rendered_rows.get(projected_row.removal.sourceRow)?.[source_column],
-                    undefined,
-                    projected_row.intendedPhysicalRow,
-                    source_column,
-                )
-                : pending_row_painted_text(
-                    pending_rendered_rows.get(projected_row.row.id)?.[source_column],
-                    projected_row.row.cells[source_column],
-                    projected_row.intendedPhysicalRow,
-                    source_column,
-                );
-        }
-        const source_display_row = projected_row?.kind === 'source'
-            ? projected_row.sourceDisplayRow
-            : position.row;
-        const source_row = projected_row?.kind === 'source'
-            ? projected_row.identity?.sourceRow ?? get_source_row(source_display_row)
-            : get_source_row(source_display_row);
-        const loaded_cell = get_row(source_display_row)?.cell(source_column);
+    /** The text a source row's cell paints, from the same inputs `get_cell_content` uses. */
+    const source_cell_painted_text = useCallback((
+        source_row: number | undefined,
+        source_column: number,
+        loaded_cell: RenderedCell | null | undefined,
+    ): string => {
         if (source_row === undefined) return displayed_text(loaded_cell, show_formatting, undefined);
         const key = cell_key(source_row, source_column);
         const overlay = value_overlay_for_cell(
@@ -5585,38 +5605,75 @@ export function GridShell({
             show_formatting,
             overlay === undefined ? undefined : { editable: false, ...overlay },
         );
+    }, [show_formatting, store, value_overlay_for_cell]);
+    /** The text a cell the host found paints. Its row need not be loaded. */
+    const found_cell_painted_text = useCallback((found: FoundCell): string => {
+        const projected_row = pending_projection_ref.current.row_at(found.row);
+        const source_row = projected_row?.kind === 'source'
+            ? projected_row.identity?.sourceRow ?? found.sourceRow
+            : found.sourceRow;
+        const source_column = visible_source_columns[found.column];
+        if (source_column === undefined) {
+            return pending_column_painted_text(
+                found.column,
+                source_row === undefined ? undefined : pending_column_source_row_key(source_row),
+            );
+        }
+        const saved = source_row === undefined
+            ? undefined
+            : shown_saved_cells()?.get(source_row)?.get(source_column);
+        return source_cell_painted_text(
+            source_row,
+            source_column,
+            saved === undefined ? found.cell : saved(found.cell),
+        );
     }, [
-        get_row,
-        get_source_row,
         pending_column_painted_text,
+        pending_column_source_row_key,
+        shown_saved_cells,
+        source_cell_painted_text,
+        visible_source_columns,
+    ]);
+    /** The text a cell of a row only the window holds paints: a Pending Row's, or a tail removal's. */
+    const own_row_painted_text = useCallback((position: FindPosition): string => {
+        const source_column = visible_source_columns[position.column];
+        if (source_column === undefined) {
+            return pending_column_painted_text(position.column, pending_column_row_target(position.row)?.key);
+        }
+        const projected_row = pending_projection_ref.current.row_at(position.row);
+        if (projected_row === undefined || projected_row.kind === 'source') return '';
+        return projected_row.kind === 'removal'
+            ? pending_row_painted_text(
+                removal_rendered_rows.get(projected_row.removal.sourceRow)?.[source_column],
+                undefined,
+                projected_row.intendedPhysicalRow,
+                source_column,
+            )
+            : pending_row_painted_text(
+                pending_rendered_rows.get(projected_row.row.id)?.[source_column],
+                projected_row.row.cells[source_column],
+                projected_row.intendedPhysicalRow,
+                source_column,
+            );
+    }, [
+        pending_column_painted_text,
+        pending_column_row_target,
         pending_rendered_rows,
         pending_row_painted_text,
         removal_rendered_rows,
-        show_formatting,
-        store,
-        value_overlay_for_cell,
         visible_source_columns,
     ]);
     /**
-     * Grid rows from `row` in `direction` whose loader rows touch at most
-     * FIND_CHUNK_PAGES distinct pages. Rows that are not source-backed need no
-     * page; FIND_CHUNK_MAX_ROWS bounds the planning walk over long runs of them.
+     * Grid rows from `row` on whose loader rows touch at most `max_pages`
+     * distinct pages. Rows that are not source-backed need no page;
+     * ROW_CHUNK_MAX_ROWS bounds the planning walk over long runs of them.
      */
-    const plan_find_chunk = useCallback((
-        row: number,
-        direction: FindDirection,
-        max_pages = FIND_CHUNK_PAGES,
-    ): FindChunk => {
+    const plan_row_chunk = useCallback((row: number, max_pages: number): RowChunk => {
         const projection = pending_projection_ref.current;
         const page_size = get_page_size();
         const pages = new Set<number>();
-        let start = row;
         let end = row;
-        for (
-            let next = row, walked = 0;
-            next >= 0 && next < projection.rowCount && walked < FIND_CHUNK_MAX_ROWS;
-            next += direction, walked += 1
-        ) {
+        for (let next = row; next < projection.rowCount && next - row < ROW_CHUNK_MAX_ROWS; next += 1) {
             const projected = projection.row_at(next);
             const source_display_row = projected === undefined
                 ? next
@@ -5626,10 +5683,9 @@ export function GridShell({
                 if (!pages.has(page) && pages.size === max_pages) break;
                 pages.add(page);
             }
-            if (direction === 1) end = next;
-            else start = next;
+            end = next;
         }
-        return { start, end };
+        return { start: row, end };
     }, [get_page_size]);
     /**
      * Tell the user that the operation whose rows did not load stopped because
@@ -5642,8 +5698,8 @@ export function GridShell({
         return true;
     }, [rows_unavailable]);
     /** Pin and load each page the chunk's source-backed rows sit on. */
-    const load_find_chunk = useCallback(async (
-        chunk: FindChunk,
+    const load_row_chunk = useCallback(async (
+        chunk: RowChunk,
     ): Promise<(() => void) | false | 'repaged'> => {
         const revision = repage_count();
         const projection = pending_projection_ref.current;
@@ -5681,7 +5737,7 @@ export function GridShell({
             );
             if (loaded.every(Boolean)) return release;
         } catch (error) {
-            console.error('Find could not load rows', error);
+            console.error('Could not load rows', error);
         }
         release();
         return repage_count() !== revision ? 'repaged' : false;
@@ -5711,79 +5767,183 @@ export function GridShell({
             grid_ref.current?.scrollTo(cell[0], cell[1]);
         }
     }, [merges, write_grid_selection]);
+    /**
+     * The cells of source rows whose painted text can differ from the file's:
+     * every way `value_overlay_for_cell` gives one, a Save's cells, and what
+     * Pending Columns hold.
+     */
+    const changed_find_cells = useCallback((): number[] => {
+        const changed = new ChangedFindCells(visible_source_columns);
+        changed.add_keys(store.snapshot().keys());
+        changed.add_keys(moved_away_ref.current.keys());
+        const impact = pending_formula_impact_ref.current;
+        if (impact !== undefined) {
+            for (const { row, column } of impact.cells()) changed.add(row, column);
+            for (const box of impact.outputs ?? []) {
+                for (let column = box.firstColumn; column <= box.lastColumn; column += 1) {
+                    changed.add(box.firstRow, column, box.lastRow);
+                }
+            }
+        }
+        changed.add_keys(source_formula_results_ref.current?.keys() ?? []);
+        if (formula_results_prospective
+            || (formula_workbook !== undefined && workbook_has_live_layout_change(formula_workbook))) {
+            // Moved rows or columns: any formula can render anew, or have a
+            // result under the address it moves to.
+            const formulas = sheet_meta.formulaCells ?? [];
+            for (let i = 0; i < formulas.length; i += 2) changed.add(formulas[i], formulas[i + 1]);
+        } else {
+            changed.add_keys(formula_results_ref.current?.keys() ?? []);
+        }
+        for (const [source_row, columns] of shown_saved_cells() ?? []) {
+            for (const column of columns.keys()) changed.add(source_row, column);
+        }
+        projected_columns.forEach(({ identity }, display_column) => {
+            if (identity.kind !== 'pending') return;
+            for (const key of Object.keys(pending_columns_by_id.get(identity.pendingColumnId)?.cells ?? {})) {
+                // `s:<row>` and `f:<row>` name a source row, `p:<id>` a Pending Row.
+                if (!key.startsWith('p:')) changed.add_displayed(display_column, Number(key.slice(2)));
+            }
+        });
+        return changed.packed();
+    }, [
+        formula_results_prospective,
+        formula_workbook,
+        pending_columns_by_id,
+        projected_columns,
+        sheet_meta.formulaCells,
+        shown_saved_cells,
+        store,
+        visible_source_columns,
+    ]);
+    /** Ask the host one span of a search; undefined when it is stopped or cannot be answered. */
+    const find_on_host = useCallback((request: FindCellsRequest) => (
+        new Promise<FindCellsAnswer | undefined>((settle) => {
+            const requestId = `find-cells:${++find_request_sequence}`;
+            find_request_ref.current = { requestId, settle };
+            host_bridge.postMessage({ type: 'requestFindCells', requestId, generation, ...request });
+        })
+    ), [generation]);
     const find = useCallback((
         query: string,
         direction: FindDirection,
         inclusive: boolean,
     ): Promise<FindScanResult> => {
-        const epoch = ++find_epoch_ref.current;
+        stop_find();
+        const epoch = find_epoch_ref.current;
         const is_stale = () => find_epoch_ref.current !== epoch;
-        const matches = find_matcher(query);
-        // One scan at a time: wait for the previous scan's in-flight load (which
-        // cannot be cancelled) to settle before loading anything. A search
-        // superseded while it waits never starts.
+        const { locale } = Intl.DateTimeFormat().resolvedOptions();
+        const matches = find_matcher(query, locale);
+        // One search at a time: wait for the previous one to load the row it
+        // found, which cannot be cancelled. A search superseded while it waits
+        // never starts.
         const previous = find_in_flight_ref.current;
         const run = (async (): Promise<FindScanResult> => {
             await previous.catch(() => undefined);
             if (is_stale()) return { kind: 'stopped' };
             if (matches === undefined) return { kind: 'none' };
             const active = grid_selection_ref.current.current?.cell;
+            const column_count = visible_source_columns.length;
+            const { packed, own_rows } = find_row_runs(pending_projection_ref.current);
+            const request = {
+                sheetIndex: sheet_index,
+                query,
+                locale,
+                formatted: show_formatting,
+                columns: visible_source_columns.map((column) => column ?? -1),
+                rowRuns: packed,
+                changed: changed_find_cells(),
+                pageRows: get_page_size(),
+                direction,
+                ...(own_rows.length > 0 ? { inParts: true as const } : {}),
+            };
             // A withheld row reads as empty: a pass that saw one says so
             // rather than report a plain no-match.
             let skipped = false;
-            let chunks_loaded = 0;
+            /** Load a row, at the new size when the pages shrink mid-load. */
+            const load_row = async (row: number): ReturnType<typeof load_row_chunk> => {
+                for (let repages = 0; ; repages += 1) {
+                    const release = await load_row_chunk({ start: row, end: row });
+                    if (release !== 'repaged' || repages === MAX_REPAGE_RETRIES || is_stale()) return release;
+                }
+            };
+            // The host read the row, but its page of the grid is empty when
+            // another row of that cannot be read, as in a damaged Parquet file.
+            const shown_empty = async ({ row }: FindPosition): Promise<boolean> => {
+                const release = await load_row(row);
+                if (typeof release !== 'function') return false;
+                const empty = display_row_withheld(row);
+                release();
+                if (empty) skipped = true;
+                return empty;
+            };
             const result = await scan_for_match({
                 start: active === undefined ? undefined : { column: active[0], row: active[1] },
                 direction,
                 inclusive,
                 row_count: pending_projection_ref.current.rowCount,
-                column_count: visible_source_columns.length,
+                column_count,
                 matches,
-                plan_chunk: (row, toward) => plan_find_chunk(row, toward, chunks_loaded === 0
-                    ? FIND_CHUNK_PAGES
-                    : Math.max(FIND_CHUNK_PAGES, Math.min(
-                        FIND_LATER_CHUNK_PAGES,
-                        Math.floor(get_max_resident_pages() / 2),
-                    ))),
-                load_chunk: (chunk) => {
-                    chunks_loaded += 1;
-                    return load_find_chunk(chunk);
-                },
-                paging_revision: repage_count,
-                text_at: (position) => {
-                    const text = find_text_at(position);
-                    if (text === '' && !skipped && display_row_withheld(position.row)) skipped = true;
-                    return text;
+                read_span: async (from, to) => {
+                    const answer = packed.length === 0
+                        ? { cells: [], reached: to }
+                        : await find_on_host({ ...request, from, to });
+                    if (answer === undefined) return undefined;
+                    if (answer.skipped) skipped = true;
+                    return {
+                        reached: answer.reached,
+                        candidates: candidates_between({
+                            from,
+                            reached: answer.reached,
+                            direction,
+                            column_count,
+                            found: answer.cells.map((found) => (
+                                {
+                                    position: found,
+                                    text: () => found_cell_painted_text(found),
+                                    ...(sheet_meta.readsFileOnDemand === true ? { shown_empty: () => shown_empty(found) } : {}),
+                                }
+                            )),
+                            own_rows,
+                            own_text: own_row_painted_text,
+                        }),
+                    };
                 },
                 is_stale,
-                is_unavailable: rows_unavailable,
                 yield_to_ui: () => new Promise((resolve) => setTimeout(resolve, 0)),
             });
+            if (result.kind === 'none' && skipped) return { kind: 'none', skipped: true };
+            if (result.kind !== 'match') return result;
+            // The match is selected once its row is loaded, as every selection
+            // the grid makes by itself is.
+            const { row, column } = result.position;
+            const release = await load_row(row);
+            if (typeof release === 'function' && !is_stale()) select_find_match([column, row]);
+            if (typeof release === 'function') release();
+            if (is_stale()) return { kind: 'stopped' };
+            if (typeof release === 'function') return { kind: 'match', position: { row, column } };
             // Said once, at the search's end; not for one cancelled or superseded.
-            if (result.kind === 'stopped' && !is_stale()) report_rows_unavailable();
-            if (result.kind === 'match') {
-                if (is_stale()) return { kind: 'stopped' };
-                select_find_match([result.position.column, result.position.row]);
-            }
-            return result.kind === 'none' && skipped ? { kind: 'none', skipped: true } : result;
+            report_rows_unavailable();
+            return { kind: 'stopped' };
         })();
         find_in_flight_ref.current = run;
         return run;
     }, [
+        changed_find_cells,
         display_row_withheld,
-        find_text_at,
-        get_max_resident_pages,
-        load_find_chunk,
-        plan_find_chunk,
-        repage_count,
+        find_on_host,
+        found_cell_painted_text,
+        get_page_size,
+        load_row_chunk,
+        own_row_painted_text,
         report_rows_unavailable,
-        rows_unavailable,
         select_find_match,
-        visible_source_columns.length,
+        sheet_index,
+        sheet_meta.readsFileOnDemand,
+        show_formatting,
+        stop_find,
+        visible_source_columns,
     ]);
-    const cancel_find = useCallback(() => {
-        find_epoch_ref.current += 1;
-    }, []);
     const reveal_pending_row = useCallback((pending_row_id: string): boolean => {
         const display_row = pending_projection.display_row_for_identity({
             kind: 'pending',
@@ -12342,8 +12502,8 @@ export function GridShell({
             on_progress?.(0, total);
             let repages = 0;
             for (let row = 0; row < total;) {
-                const chunk = plan_find_chunk(row, 1, ROW_FIT_SCAN_CHUNK_PAGES);
-                const loading = load_find_chunk(chunk);
+                const chunk = plan_row_chunk(row, ROW_FIT_SCAN_CHUNK_PAGES);
+                const loading = load_row_chunk(chunk);
                 const release = await Promise.race([loading, cancel_signal]);
                 if (release === 'cancelled') {
                     // Its pins go once its pages have come or the loader gave up.
@@ -12407,7 +12567,7 @@ export function GridShell({
         } finally {
             if (row_fit_scan_ref.current === token) row_fit_scan_ref.current = null;
         }
-    }, [load_find_chunk, plan_find_chunk, rows_unavailable]);
+    }, [load_row_chunk, plan_row_chunk, rows_unavailable]);
     const cancel_row_fit_scan = useCallback(() => row_fit_scan_ref.current?.cancel(), []);
     useEffect(() => () => row_fit_scan_ref.current?.cancel(), []);
     // The strip sits where a border was when the pointer last moved. A scroll
@@ -13297,7 +13457,7 @@ export function GridShell({
             copy_sheet,
             copy_selection,
             find,
-            cancel_find,
+            cancel_find: stop_find,
             scan_row_fits,
             cancel_row_fit_scan,
         };
@@ -13306,7 +13466,7 @@ export function GridShell({
             if (grid_actions_ref.current === handle) grid_actions_ref.current = null;
         };
     }, [
-        cancel_find,
+        stop_find,
         cancel_row_fit_scan,
         copy_selection,
         copy_sheet,

@@ -4278,6 +4278,55 @@ export interface TransformSettledProjection {
     readonly mappingGeneration: number;
 }
 
+/**
+ * One span of a displayed sheet for the host to search (see find-cells.ts).
+ * Rows and columns are the grid's own, which the host cannot derive: the
+ * window composes them from its unsaved rows, columns and moves.
+ */
+export interface FindCellsRequest {
+    readonly sheetIndex: number;
+    readonly query: string;
+    /** The window's, because lower-casing depends on it. */
+    readonly locale: string;
+    /** Whether cells show their formatted text. */
+    readonly formatted: boolean;
+    /** The source column each grid column shows; -1 for an unsaved one. */
+    readonly columns: readonly number[];
+    /** Where the grid shows source rows, ascending, packed `[gridRow, sourceDisplayRow, count]`. */
+    readonly rowRuns: readonly number[];
+    /** Cells whose text only the window knows, packed `[gridColumn, firstSourceRow, lastSourceRow]`. */
+    readonly changed: readonly number[];
+    /** The grid's page size: a row is withheld as `requestRows` withholds it. */
+    readonly pageRows: number;
+    /** The first and last cell, both included, walking in `direction` without wrapping. */
+    readonly from: { readonly row: number; readonly column: number };
+    readonly to: { readonly row: number; readonly column: number };
+    readonly direction: 1 | -1;
+    /** Rows only the window has are among these too, for it to search each time the host has got some way. */
+    readonly inParts?: true;
+}
+
+/** A cell the window has to look at, as `requestRows` would send it. */
+export interface FoundCell {
+    readonly row: number;
+    readonly column: number;
+    /** Its canonical source row; absent for a row the grid would be sent nothing for. */
+    readonly sourceRow?: number;
+    readonly cell: RenderedCell | null;
+}
+
+export interface FindCellsAnswer {
+    /**
+     * In walking order: every changed cell up to `reached`, and at most one
+     * other, the last, whose stored text matches.
+     */
+    readonly cells: readonly FoundCell[];
+    /** The last cell answered for; the window asks again past it. */
+    readonly reached: { readonly row: number; readonly column: number };
+    /** Rows too large to show were passed, so their text was not searched. */
+    readonly skipped?: true;
+}
+
 /** Messages from extension host to webview. */
 export type HostMessage =
     | { type: 'cellVersionsCaptured'; requestId: string; cells: Readonly<Record<string, import('./stored-cell').CellVersion>> }
@@ -4320,6 +4369,10 @@ export type HostMessage =
     // smaller, the request it answers (`requestId`) gets no rowData and is asked
     // again at the new size.
     | { type: 'rowPageSize'; sheetIndex: number; estimatedRowBytes: number; requestId: string; generation: number }
+    // Answers `requestFindCells`. `unavailable` as in `rowData`; `stopped` when a
+    // sort or filter took over, the request does not describe this sheet, or the
+    // scan threw.
+    | { type: 'findCells'; requestId: string; generation: number; answer: FindCellsAnswer | 'unavailable' | 'stopped' }
     | {
         type: 'sourceDisplayRows';
         requestId: string;
@@ -4635,6 +4688,9 @@ export type WebviewMessage =
     | { type: 'resolveLfsObject'; requestId: string }
     | { type: 'snapshotApplied'; identity: WorkbookSnapshotIdentity; disposition: SnapshotDisposition }
     | { type: 'requestRows'; mergeAnchor?: true; sheetIndex: number; startRow: number; count: number; requestId: string; generation: number }
+    /** Find: the cells of a span the window has to look at. A new one ends the one before. */
+    | ({ type: 'requestFindCells'; requestId: string; generation: number } & FindCellsRequest)
+    | { type: 'cancelFindCells'; requestId: string }
     | {
         type: 'requestSourceDisplayRows';
         requestId: string;

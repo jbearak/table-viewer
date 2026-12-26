@@ -10,7 +10,11 @@ import type {
     WorkbookMeta,
 } from './interface';
 import { build_line_index, build_line_map, split_csv_rows, type LineIndex } from './line-index';
+import { text_screen_test, type TextBlock, type TextScreen } from './text-screen';
 import { MAX_CSV_COLUMNS, MAX_CSV_FIELD_BYTES } from '../spreadsheet-safety';
+
+/** Bytes of rows `screen_text` tests at a time: about 0.1 ms of work. */
+const SCREEN_BLOCK_BYTES = 256 * 1024;
 
 /**
  * DataSource backed by a UTF-8 CSV/TSV byte buffer.
@@ -234,6 +238,42 @@ export class CsvDataSource implements DataSource {
             }
         }
         return bytes;
+    }
+
+    /** A block is the rows that begin in one `SCREEN_BLOCK_BYTES` stretch of the file. */
+    screen_text(_sheet: number, query: string, locale: string): TextScreen {
+        const may_match = text_screen_test(query, locale, this.delimiter);
+        const blocks: (TextBlock | undefined)[] = [];
+        const offset_of = (row: number) => this.index.offsetOf(row + this._dataStart);
+        /** The first row that begins at or past `offset`. */
+        const first_row_at = (offset: number): number => {
+            let low = 0;
+            let high = this._rowCount;
+            while (low < high) {
+                const middle = (low + high) >>> 1;
+                if (offset_of(middle) < offset) low = middle + 1;
+                else high = middle;
+            }
+            return low;
+        };
+        return {
+            block_at: (row) => {
+                const at = Math.floor(offset_of(row) / SCREEN_BLOCK_BYTES);
+                let block = blocks[at];
+                if (block === undefined) {
+                    const first = first_row_at(at * SCREEN_BLOCK_BYTES);
+                    const last = first_row_at((at + 1) * SCREEN_BLOCK_BYTES) - 1;
+                    // Whole records, so the text decodes as `read_rows` decodes it.
+                    const text = this.decoder.decode(this.buf.subarray(
+                        offset_of(first),
+                        this.index.endOffsetOf(last + this._dataStart),
+                    ));
+                    block = { first, last, may_match: may_match(text) };
+                    blocks[at] = block;
+                }
+                return block;
+            },
+        };
     }
 
     /**
