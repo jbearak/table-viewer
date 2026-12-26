@@ -6,7 +6,7 @@ import {
     DEFERRED_FILTER_IDENTITY,
     type RenderedCell,
 } from '../data-source/interface';
-import { BuiltCells, open_row_page, pack_row_page, type PackedRowPage } from '../row-page-codec';
+import { open_row_page, pack_row_page, type PackedRowPage } from '../row-page-codec';
 import { page_cells } from './helpers/row-page';
 
 v8.setFlagsFromString('--expose-gc');
@@ -214,57 +214,34 @@ describe('open_row_page', () => {
         // The caches of laid-out rich and wrapped cells are keyed by it.
         const wide = Array.from({ length: 100 }, () => Array.from({ length: 200 }, (_, c) => cell(`c${c}`)));
         const rows = open_row_page(pack_row_page(wide))!;
+        for (const row of rows) row.keep_cells(true);
         const screen = () => rows.slice(0, 60).flatMap((row) => Array.from({ length: 80 }, (_, c) => row.cell(c)));
         const first = screen();
         expect(screen().every((read, i) => read === first[i])).toBe(true);
-        // Whichever columns are hidden between two of them.
-        const [row] = rows;
-        const ends = [row.cell(0), row.cell(128)];
-        expect([row.cell(0), row.cell(128)].every((read, i) => read === ends[i])).toBe(true);
     });
 
-    it('lets go of the columns a row on screen was scrolled past', () => {
-        const [row] = open_row_page(pack_row_page([Array.from({ length: 40_000 }, (_, c) => cell(`c${c}`))]))!;
+    it('keeps the cells read last of a row that is scrolled past, and none once told not to', () => {
+        const [row] = open_row_page(pack_row_page([Array.from({ length: 5_000 }, (_, c) => cell(`c${c}`))]))!;
+        const kept = () => {
+            const { kept: last, kept_before } = row as unknown as Record<string, Map<number, unknown> | undefined>;
+            return (last?.size ?? 0) + (kept_before?.size ?? 0);
+        };
+        expect(row.cell(0)).not.toBe(row.cell(0));
+        expect(kept()).toBe(0);
+        row.keep_cells(true);
         const first = row.cell(0);
-        for (let c = 1; c < 40_000; c++) row.cell(c);
-        const { cells, before } = (row as unknown as { kept: { cells: Map<number, unknown>; before: Map<number, unknown> } }).kept;
-        expect(cells.size + before.size).toBeLessThanOrEqual(2 * 8_192);
-        expect(row.cell(0)).toEqual(first);
+        // Two columns can be next to each other however many are hidden between them.
+        const far = row.cell(4_999);
+        expect([row.cell(0), row.cell(4_999)]).toEqual([first, far]);
+        expect(row.cell(0)).toBe(first);
+        expect(row.cell(4_999)).toBe(far);
+        for (let c = 0; c < 5_000; c++) row.cell(c);
+        expect(row.cell(4_900)).toBe(row.cell(4_900));
         expect(row.cell(0)).not.toBe(first);
-    });
-
-    it.each([
-        ['as many as a few screens show', '', 30_000, 8_192],
-        ['fewer when their texts are long', 'x'.repeat(2_000), 9_000, 2_048],
-    ])('keeps %s, whatever reads them', (_which, text, count, turn) => {
-        const built = new BuiltCells();
-        const pages = Array.from({ length: count / 1_000 }, () => open_row_page(
-            pack_row_page(Array.from({ length: 10 }, () => Array.from({ length: 100 }, (_, c) => cell(`${c} ${text}`)))), built)!);
-        const rows = pages.flat();
-        const screen = rows.splice(0, 10);
-        const painted = screen.map((row) => row.cell(0));
-        const read = rows.map((row) => {
-            // Painting goes on during a pass over every cell.
-            for (const shown of screen) shown.cell(0);
-            return Array.from({ length: 100 }, (_, c) => row.cell(c));
-        });
-        expect(screen.map((row) => row.cell(0)).every((shown, i) => shown === painted[i])).toBe(true);
-        const kept = rows.flatMap((row) => {
-            const { cells, before } = (row as unknown as { kept: { cells: Map<number, unknown>; before: Map<number, unknown> } }).kept;
-            return [...cells.values(), ...before.values()];
-        });
-        expect(kept.length).toBeGreaterThanOrEqual(turn - screen.length);
-        expect(kept.length).toBeLessThanOrEqual(2 * turn);
-        expect(kept.at(-1)).toBe(read.at(-1)![99]);
-    });
-
-    it('keeps no cell that is only looked at', () => {
-        const [row] = open_row_page(pack_row_page([Array.from({ length: 200 }, (_, c) => cell(`c${c}`))]))!;
-        const kept = row.cell(1);
-        expect(row.peek(129)).toEqual(cell('c129'));
-        expect(row.peek(129)).not.toBe(row.peek(129));
-        expect(row.cell(1)).toBe(kept);
-        expect([row.peek(-1), row.peek(200)]).toEqual([undefined, undefined]);
+        expect(row.cell(0)).toEqual(first);
+        expect(kept()).toBeLessThanOrEqual(512);
+        row.keep_cells(false);
+        expect(kept()).toBe(0);
     });
 
     it('builds only the cells that are read', () => {

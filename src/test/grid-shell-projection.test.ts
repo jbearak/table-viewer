@@ -132,8 +132,6 @@ const grid_mock = vi.hoisted(() => ({
     get_bounds: vi.fn((): { x: number; y: number; width: number; height: number } | undefined => ({
         x: 30, y: 10, width: 100, height: 36,
     })),
-    /** Cells read that a packed page then keeps built. */
-    kept_cells: 0,
     real_loader: undefined as typeof import('../webview/use-row-loader').use_row_loader | undefined,
     loader_enabled: [] as boolean[],
     loader_version: 0,
@@ -268,12 +266,7 @@ const mock_get_source_row = vi.hoisted(() => (display_row: number) => (
 ));
 function mock_loaded_row(row: number) {
     const cells = grid_mock.get_row(row);
-    if (!cells) return cells;
-    const loaded = row_of_cells(cells);
-    return { ...loaded, cell: (column: number) => {
-        grid_mock.kept_cells++;
-        return loaded.cell(column);
-    } };
+    return cells && row_of_cells(cells);
 }
 const mock_get_display_row_for_source = vi.hoisted(() => (source_row: number) => (
     additionally_loaded_source_rows.has(source_row)
@@ -4906,7 +4899,6 @@ describe('GridShell column projection', () => {
             localEventY: 10,
         }));
         grid_mock.get_row.mockClear();
-        grid_mock.kept_cells = 0;
         copy_rows_pulled.count = 0;
         // Collecting the rows one by one (into a set, then sorting them) is
         // the walk the copy no longer makes: count what goes into sets.
@@ -4923,7 +4915,6 @@ describe('GridShell column projection', () => {
         expect(lines).toHaveLength(cap);
         expect(grid_mock.get_row.mock.calls.length).toBeLessThanOrEqual(cap + 1);
         expect(copy_rows_pulled.count).toBeLessThanOrEqual(cap + 1);
-        expect(grid_mock.kept_cells).toBe(0);
         expect(grid_mock.post_message).toHaveBeenCalledWith({
             type: 'showWarning',
             message: expect.stringMatching(/copy limit/),
@@ -8638,31 +8629,6 @@ describe('GridShell source-row edit identity', () => {
         expect(grid_mock.unpin_rows).toHaveBeenCalledWith(token);
     });
 
-    it('reports the same edit map when only an open editor changed', async () => {
-        const statuses: { has_live_uncommitted: boolean; edits: Record<string, unknown> }[] = [];
-        const edit_session = create_edit_session_store({ session_id: 'session-1' });
-        edit_session.commit('session-1', '1:0', { value: 'held', base: 'source-a' });
-        await render_grid(props({
-            editing_session_held: true,
-            csv_editable: true,
-            edit_session_id: 'session-1',
-            edit_session,
-            on_editing_change: (status) => { statuses.push(status as never); },
-        }));
-        const before = statuses.at(-1)!;
-        expect(before.edits).toEqual({ '1:0': { value: 'held', base: 'source-a' } });
-
-        const close_overlay = await open_tracking_overlay([0, 0], 'typed');
-        expect(statuses.at(-1)!.has_live_uncommitted).toBe(true);
-        expect(statuses.at(-1)!.edits).toBe(before.edits);
-        await close_overlay();
-
-        await act(async () => {
-            edit_session.commit('session-1', '1:0', { value: 'again', base: 'source-a' });
-        });
-        expect(statuses.at(-1)!.edits).toEqual({ '1:0': { value: 'again', base: 'source-a' } });
-    });
-
     it('folds an evicted overlay into the save under the key it opened with', async () => {
         // The same drop on the read_live_edit path, which is what collect_save_payload
         // consumes: an overlay the user never closed before hitting Save.
@@ -11808,15 +11774,6 @@ describe('GridShell find', () => {
         const raw = await render_find({ show_formatting: false }, 1);
         expect(await find(raw, '1234.5')).toMatchObject({ kind: 'match' });
         expect(await find(raw, '$1,234')).toEqual({ kind: 'none' });
-    });
-
-    it('leaves no cell it read built', async () => {
-        rows_of([['alpha', 'x', 'beta'], ['gamma', 'y', 'delta']]);
-        const ref = await render_find({}, 2);
-        grid_mock.kept_cells = 0;
-        expect(await find(ref, 'absent')).toEqual({ kind: 'none' });
-        expect(await find(ref, 'delta')).toMatchObject({ kind: 'match' });
-        expect(grid_mock.kept_cells).toBe(0);
     });
 
     it('finds a pending edit by its new text, not its stored value', async () => {

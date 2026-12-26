@@ -302,7 +302,7 @@ export function format_selection_tsv(
                 cells.push('');
                 continue;
             }
-            const cell = row.peek(source_column) ?? null;
+            const cell = row.cell(source_column) ?? null;
             if (cell === null) {
                 cells.push('');
                 continue;

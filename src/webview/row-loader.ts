@@ -4,7 +4,7 @@ import type { HostMessage, WebviewMessage } from '../types';
 import type { CompareRowStatus } from '../diff-compare/compare-source';
 import { PAGE_SIZE, get_needed_page_starts } from './grid-model';
 import { page_rows_for_row_bytes } from '../data-source/row-text-weight';
-import { BuiltCells, open_row_page, type LoadedRow } from '../row-page-codec';
+import { open_row_page, type LoadedRow, type PackedRow } from '../row-page-codec';
 import { row_with_cells } from './loaded-row';
 
 type PostFn = (msg: WebviewMessage) => void;
@@ -39,7 +39,7 @@ export interface CompareRowDiff {
 }
 
 interface CachedPage {
-    readonly rows: readonly LoadedRow[];
+    readonly rows: readonly PackedRow[];
     /** The rows with the cells a Save wrote, by offset, shown in place of the
      *  page's own while saved cells are presented. */
     saved_rows?: Map<number, LoadedRow>;
@@ -105,7 +105,6 @@ function page_size_for(column_count: number, row_bytes: number): number {
  */
 export class RowLoader {
     private readonly pages = new Map<number, CachedPage>();
-    private built_cells = new BuiltCells();
     /**
      * Reverse index: canonical source row → the resident page (and offset within
      * it) that currently claims it. Durable CSV edit keys are source-keyed, so
@@ -145,6 +144,8 @@ export class RowLoader {
      */
     private viewport: readonly { readonly start: number; readonly end: number }[] = [{ start: 0, end: 0 }];
     private viewport_set = false;
+    /** The rows of `viewport` that are here, which keep the cells they build. */
+    private rows_in_view: ReadonlySet<PackedRow> = new Set();
     private enabled = true;
     private page_size = PAGE_SIZE;
     private column_count = 1;
@@ -305,6 +306,7 @@ export class RowLoader {
         this.anchors.set_view(anchors, this.page_size, this.row_count);
         this.viewport = intervals.map(({ start, end }) => ({ start, end }));
         this.viewport_set = true;
+        this.keep_cells_in_view();
         // The new view may show pages that landed unannounced.
         if (this.change_deferred) this.notify();
         if (!this.enabled || this.row_count <= 0) return;
@@ -506,7 +508,7 @@ export class RowLoader {
             this.notify();
             return true;
         }
-        const rows = open_row_page(msg.rows, this.built_cells);
+        const rows = open_row_page(msg.rows);
         if (rows === undefined || !Array.isArray(msg.sourceRows)) return false;
         if (rows.length !== msg.sourceRows.length) return false;
         for (let i = 0; i < rows.length; i++) {
@@ -549,6 +551,7 @@ export class RowLoader {
         this.pages.delete(start); // re-insert to mark most-recently-used
         this.pages.set(start, page);
         this.index_page(start, page);
+        this.keep_cells_in_view();
         // Index before evicting so `evict` (which retracts what it drops) sees a
         // map consistent with `pages`.
         this.evict();
@@ -614,6 +617,7 @@ export class RowLoader {
     private repage(): void {
         this.anchors.reset(this.page_size, this.row_count);
         this.pages.clear();
+        this.rows_in_view = new Set();
         this.source_to_page.clear();
         this.pending.clear();
         this._repage_count += 1;
@@ -846,7 +850,7 @@ export class RowLoader {
         this.saved_cells = undefined;
         this.anchors.reset(this.page_size, this.row_count);
         this.pages.clear();
-        this.built_cells = new BuiltCells();
+        this.rows_in_view = new Set();
         this.source_to_page.clear();
         this.pending.clear();
         // Drop every pin. The pages they protected are gone, so keeping them would
@@ -861,6 +865,21 @@ export class RowLoader {
         const waiters = this.load_waiters;
         this.load_waiters = [];
         for (const waiter of waiters) waiter.resolve(false);
+    }
+
+    /** Have the rows in view keep the cells they build, and the others let go of theirs. */
+    private keep_cells_in_view(): void {
+        const rows = new Set<PackedRow>();
+        for (const { start, end } of this.viewport) {
+            for (const page_start of get_needed_page_starts(start, end, this.page_size)) {
+                for (const row of this.pages.get(page_start)?.rows.slice(
+                    Math.max(0, start - page_start), Math.max(0, end + 1 - page_start),
+                ) ?? []) rows.add(row);
+            }
+        }
+        for (const row of this.rows_in_view) if (!rows.has(row)) row.keep_cells(false);
+        for (const row of rows) row.keep_cells(true);
+        this.rows_in_view = rows;
     }
 
     /** Claim every source row this page carries (last ingest wins). */

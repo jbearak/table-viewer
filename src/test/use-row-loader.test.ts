@@ -69,6 +69,21 @@ describe('RowLoader', () => {
         expect(post).not.toHaveBeenCalled();
     });
 
+    it('keeps the cells built of the rows in view, and of no others', () => {
+        const post = vi.fn();
+        const loader = new RowLoader(post, vi.fn());
+        loader.configure(0, 1000, 1);
+        /** The cell read last is painted again as the same object. */
+        const kept = (row: number) => loader.get_row(row)!.cell(1) === loader.get_row(row)!.cell(1);
+        loader.ensure_rows(0, 40);
+        loader.on_row_data(reply_for(post, 0, 0, 1));
+        expect([0, 40, 41, 99].map(kept)).toEqual([true, true, false, false]);
+        loader.ensure_row_intervals([{ start: 80, end: 120 }, { start: 10, end: 10 }]);
+        expect([0, 10, 79, 80, 99].map(kept)).toEqual([false, true, false, true, true]);
+        loader.on_row_data(reply_for(post, 0, 100, 1));
+        expect([100, 120, 121].map(kept)).toEqual([true, true, false]);
+    });
+
     it('requests the first page when the viewport opens', () => {
         const post = vi.fn();
         const loader = new RowLoader(post, () => {});

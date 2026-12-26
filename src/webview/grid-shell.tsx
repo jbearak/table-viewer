@@ -4719,20 +4719,17 @@ export function GridShell({
     const [live_uncommitted, set_live_uncommitted] = useState(false);
 
     // Surface editing state to App (toolbar dot, pending-edit persistence,
-    // conflict banner). The snapshot of the live Map is taken per change of the Map:
-    // opening an editor reports the same one again, so App's memos over it hold.
-    const dirty_edits = useMemo(() => Object.fromEntries(dirty_cells), [dirty_cells]);
+    // conflict banner). Object.fromEntries snapshots the live Map per change.
     useEffect(() => {
         on_editing_change?.({
             is_dirty: dirty_cells.size > 0 || has_pending_structural_changes(pending_rows),
             has_live_uncommitted: live_uncommitted,
             save_in_flight,
-            edits: dirty_edits,
+            edits: Object.fromEntries(dirty_cells),
             conflicted: [...conflicted_keys],
         });
     }, [
         dirty_cells,
-        dirty_edits,
         conflicted_keys,
         live_uncommitted,
         on_editing_change,
@@ -4794,11 +4791,10 @@ export function GridShell({
     useEffect(() => {
         if (!editing_session_held || !edit_session_id || save_in_flight_ref.current) return;
         post_pending_edits(
-            dirty_cells.size > 0 ? dirty_edits : null,
+            dirty_cells.size > 0 ? Object.fromEntries(dirty_cells) : null,
         );
     }, [
         dirty_cells,
-        dirty_edits,
         editing_session_held,
         edit_session_id,
         pending_rows,
@@ -5561,7 +5557,7 @@ export function GridShell({
         const source_row = projected_row?.kind === 'source'
             ? projected_row.identity?.sourceRow ?? get_source_row(source_display_row)
             : get_source_row(source_display_row);
-        const loaded_cell = get_row(source_display_row)?.peek(source_column);
+        const loaded_cell = get_row(source_display_row)?.cell(source_column);
         if (source_row === undefined) return displayed_text(loaded_cell, show_formatting, undefined);
         const key = cell_key(source_row, source_column);
         const overlay = value_overlay_for_cell(
@@ -9735,7 +9731,7 @@ export function GridShell({
         const cells = sample.map(({ cells: row, source_row }) => {
             const visible_cells: Partial<Record<number, MeasurableCell | null>> = {};
             for (const source_column of fit_columns) {
-                const loaded = row.peek(source_column) ?? null;
+                const loaded = row.cell(source_column) ?? null;
                 const measurable = measurable_from_rendered(loaded, show_formatting);
                 visible_cells[source_column] = measurable;
                 if (source_row === undefined) continue;
@@ -11605,7 +11601,7 @@ export function GridShell({
             );
         }
         if (unrenderable?.kind !== 'unrenderable') return;
-        refuse_formula(`Table Viewer ${unrenderable.reason} while rows or columns are being inserted, `
+        refuse_formula(`Frames ${unrenderable.reason} while rows or columns are being inserted, `
             + 'deleted, or moved, so this formula can\'t be edited.');
     }, [
         commit_source_row,
@@ -12772,7 +12768,7 @@ export function GridShell({
                         ? formula_text_for(entry.value, entry.formulaAnchors, entry.valueEditOrder ?? 0)
                         : entry?.value;
                 if (displayed_value === undefined) continue;
-                const source_cell = source_cells.peek(source_column);
+                const source_cell = source_cells.cell(source_column);
                 displayed ??= new Map();
                 displayed.set(source_column, {
                     raw: displayed_value,
@@ -12818,7 +12814,7 @@ export function GridShell({
             if (source_row === undefined || column >= sheet_meta.columnCount) return 0;
             const key = cell_key(source_row, column);
             if (live?.kind === 'source' && live.key === key) return 0;
-            return kind(copied_literal(row_cells?.peek(column), value_entry(dirty.get(key))));
+            return kind(copied_literal(row_cells?.cell(column), value_entry(dirty.get(key))));
         };
         // A shortened name is not the column's name: copy the cells alone.
         const header_left_out = include_header && sheet_meta.columnNamesShortened === true;
@@ -12868,7 +12864,7 @@ export function GridShell({
                 );
                 for (const [index, column] of selection.source_columns.entries()) {
                     const number = texts[index] !== ''
-                        && copied_number_text(row_cells_read?.peek(column), sheet_meta.copyRawNumbers) !== undefined;
+                        && copied_number_text(row_cells_read?.cell(column), sheet_meta.copyRawNumbers) !== undefined;
                     literal.push(number ? COPIED_NUMBER : literal_cell(display_row, projected, source_row, row_cells_read, column));
                 }
             },
@@ -13163,7 +13159,7 @@ export function GridShell({
         const projected = pending_projection.row_at(display_row);
         const cells = get_row(projected?.kind === 'source' ? projected.sourceDisplayRow : display_row);
         return tsv_line_bytes(copy_columns.map((column) => {
-            const cell = cells?.peek(column);
+            const cell = cells?.cell(column);
             return cell == null ? '' : copied_cell_text(cell, copy_formatting);
         }), has_previous);
     }, [copy_columns, copy_formatting, get_row, pending_projection]);
@@ -15451,7 +15447,7 @@ export function GridShell({
                 }}
                 // Do not expose Glide's drag-to-fill affordance. It is easy to
                 // trigger accidentally and duplicates values rather than helping
-                // with Table Viewer's viewing and lightweight editing workflow.
+                // with Frames' viewing and lightweight editing workflow.
                 fillHandle={false}
                 onCellClicked={on_cell_clicked}
                 customRenderers={custom_renderers}

@@ -259,8 +259,6 @@ export function pack_row_page(
 export interface LoadedRow {
     /** The cell in a source column: null when blank, undefined past the row's end. */
     cell(column: number): RenderedCell | null | undefined;
-    /** The same, not kept: for a pass over many cells, such as Find's. */
-    peek(column: number): RenderedCell | null | undefined;
 }
 
 /** One field's texts, each found by where it ends. */
@@ -332,84 +330,49 @@ function is_kind(value: unknown): value is CellKind | null {
 }
 
 /**
- * How many cells are read, over all rows, before those not read since the
- * same number of others were are let go, or fewer once their texts are this
- * long together. A visible cell is read several times a frame, and the caches
- * of laid-out rich and wrapped cells are keyed by the cell object, so it must
- * stay the same object while it is on screen: each is more than a screen
- * shows. A pass over all cells would hold their texts twice, packed and built,
- * without a limit.
+ * Cells a row on screen keeps, of those read last and again of those read
+ * before them. More columns than a screen shows, and far fewer than a wide row
+ * has.
  */
-const CELLS_PER_TURN = 8_192;
-const TEXT_PER_TURN = 4_000_000;
-const MIN_CELLS_PER_TURN = 2_048;
+const KEPT_CELLS_PER_ROW = 256;
 
-type CellsByColumn = ReadonlyMap<number, RenderedCell | null>;
-const NO_CELLS: CellsByColumn = new Map();
+type CellsByColumn = Map<number, RenderedCell | null>;
 
-/** The cells a row keeps: those read in the turn it was last read in, and in the one before that. */
-interface RowCells {
-    turn: number;
-    cells: CellsByColumn;
-    before: CellsByColumn;
-}
-
-/** What the rows of all pages opened with it keep of the cells they built. */
-export class BuiltCells {
-    private turn = 0;
-    /** The rows read in this turn, and those read in the one before, which may be the same. */
-    private rows: RowCells[] = [];
-    private rows_before: RowCells[] = [];
-    private count = 0;
-    private text = 0;
-
-    /** The cell of `row` in `column`: the same object as when it was last read, if that was in this turn or the one before. */
-    read(row: RowCells, column: number, build: () => RenderedCell | null): RenderedCell | null {
-        if (row.turn !== this.turn) {
-            row.before = row.cells;
-            row.cells = new Map();
-            row.turn = this.turn;
-            this.rows.push(row);
-        }
-        const read = row.cells.get(column);
-        if (read !== undefined) return read;
-        const before = row.before.get(column);
-        const cell = before === undefined ? build() : before;
-        (row.cells as Map<number, RenderedCell | null>).set(column, cell);
-        this.count += 1;
-        if (cell !== null) this.text += (cell.raw?.length ?? 0) + (cell.formatted === cell.raw ? 0 : cell.formatted.length);
-        if (this.count >= (this.text < TEXT_PER_TURN ? CELLS_PER_TURN : MIN_CELLS_PER_TURN)) this.end_turn();
-        return cell;
-    }
-
-    private end_turn(): void {
-        for (const row of this.rows_before) if (row.turn !== this.turn) row.cells = NO_CELLS;
-        for (const row of this.rows) row.before = NO_CELLS;
-        this.rows_before = this.rows;
-        this.rows = [];
-        this.turn += 1;
-        this.count = 0;
-        this.text = 0;
-    }
-}
-
-class PackedRow implements LoadedRow {
-    private readonly kept: RowCells = { turn: -1, cells: NO_CELLS, before: NO_CELLS };
+/** A row of a loaded page. */
+export class PackedRow implements LoadedRow {
+    private kept?: CellsByColumn;
+    private kept_before?: CellsByColumn;
 
     constructor(
         private readonly page: PageReader,
         private readonly first: number,
         private readonly width: number,
-        private readonly built: BuiltCells,
     ) {}
+
+    /**
+     * Whether to keep the cells it builds, as a row on screen has to: a visible
+     * cell is read several times a frame, and the caches of laid-out rich and
+     * wrapped cells are keyed by the cell object, so it must stay the same one.
+     * Elsewhere they would only hold the text of the page a second time.
+     */
+    keep_cells(keep: boolean): void {
+        this.kept = keep ? this.kept ?? new Map() : undefined;
+        if (!keep) this.kept_before = undefined;
+    }
 
     cell(column: number): RenderedCell | null | undefined {
         if (column < 0 || column >= this.width) return undefined;
-        return this.built.read(this.kept, column, () => this.page.cell(this.first + column));
-    }
-
-    peek(column: number): RenderedCell | null | undefined {
-        return column < 0 || column >= this.width ? undefined : this.page.cell(this.first + column);
+        if (this.kept === undefined) return this.page.cell(this.first + column);
+        const kept = this.kept.get(column);
+        if (kept !== undefined) return kept;
+        const before = this.kept_before?.get(column);
+        const cell = before === undefined ? this.page.cell(this.first + column) : before;
+        if (this.kept.size === KEPT_CELLS_PER_ROW) {
+            this.kept_before = this.kept;
+            this.kept = new Map();
+        }
+        this.kept.set(column, cell);
+        return cell;
     }
 }
 
@@ -442,10 +405,9 @@ class PageReader {
 
 /**
  * A posted page's rows, or undefined unless `value` is a whole page: every
- * array there, and each agreeing with the others. `built` limits the cells
- * kept by the rows of all pages opened with it.
+ * array there, and each agreeing with the others.
  */
-export function open_row_page(value: unknown, built = new BuiltCells()): LoadedRow[] | undefined {
+export function open_row_page(value: unknown): PackedRow[] | undefined {
     if (typeof value !== 'object' || value === null) return undefined;
     const page = value as Partial<PackedRowPage>;
     const { widths, cellKinds, kinds, numbers } = page;
@@ -473,10 +435,10 @@ export function open_row_page(value: unknown, built = new BuiltCells()): LoadedR
     if (formula === undefined && (has & HAS_FORMULA) !== 0) return undefined;
 
     const reader = new PageReader(cellKinds, kinds, raw, formatted, formula, numbers);
-    const rows: LoadedRow[] = [];
+    const rows: PackedRow[] = [];
     let first = 0;
     for (const width of widths) {
-        rows.push(new PackedRow(reader, first, width, built));
+        rows.push(new PackedRow(reader, first, width));
         first += width;
     }
     return first === count ? rows : undefined;
