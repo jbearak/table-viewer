@@ -305,7 +305,7 @@ class CellSearch {
                     test(this.rows.read_projected(start, shown.length), (offset) => shown[offset]);
                 }
                 if (this.slice_over()) await this.pause();
-                // The file has its rows in the order shown.
+                // The file has its rows in the order shown: such a source can't be edited, so none are moved.
                 if (best !== undefined && ascending) break;
             }
             read_few();
