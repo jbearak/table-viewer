@@ -324,15 +324,16 @@ describe('long chains of formulas', () => {
         // The chain enters the loop at B2, where B1 closes it. Without the chain it would be entered at B1.
         const rows = Array.from({ length: 3_000 }, (_, index): Cell[] => [
             index < 127 ? `=A${index + 2}+1` : index === 127 ? '=B2+1' : null,
-            ['=B2', '=D1+B1', '=SUM(C1:C3000)'][index] ?? null, 1, index === 0 ? '=#REF!' : null,
+            ['=B2', '=D1+B1', '=B1', '=SUM(C1:C2400)', '=B1', '=SUM(C1:C3000)'][index] ?? null, 1, index === 0 ? '=#REF!' : null,
         ]);
         const steps = calculate_workbook_formula_steps(workbook(rows).source, {
-            edits: [], targets: [target(0, 0), target(0, 1), target(1, 1), target(2, 1)],
+            edits: [], targets: [target(0, 0), ...Array.from({ length: 6 }, (_, row) => target(row, 1))],
         }, 2_500);
         let step = steps.next();
         while (!step.done) step = steps.next();
-        expect(step.value.map(({ row, column, error }) => [row, column, error])).toEqual([
-            [0, 0, 'invalid reference'], [0, 1, 'cycle'], [1, 1, 'invalid reference'],
+        // It ran out at the first sum, and in the second pass, without the chain, at the second one.
+        expect(step.value.map(({ row, column, value, error }) => [row, column, value ?? error])).toEqual([
+            [0, 0, 'invalid reference'], [0, 1, 'cycle'], [1, 1, 'invalid reference'], [2, 1, 'cycle'], [3, 1, '2400'], [4, 1, 'cycle'],
         ]);
     });
 

@@ -1461,13 +1461,12 @@ export function* calculate_workbook_formula_steps(
     /** Returns whether the budgets lasted. */
     const calculate_targets = function* (indexes: Iterable<number>): Generator<void, boolean, void> {
         for (const index of indexes) {
+            if (results[index] !== undefined) continue;
             const target = request.targets[index];
             resume_at = undefined;
             try {
                 const calculated = yield* evaluate_target(target);
-                // The first pass's stands: the error of a cell in a loop depends
-                // on where the loop was entered, and only that pass kept the order.
-                results[index] ??= calculated.kind === 'number'
+                results[index] = calculated.kind === 'number'
                     ? { ...target, value: result_text(calculated.value) }
                     : { ...target, error: calculated.kind === 'unknown'
                         ? calculated.error
@@ -1500,12 +1499,13 @@ export function* calculate_workbook_formula_steps(
         // So the others are calculated again without them, and then the deep
         // ones by themselves on a single stack, which skips the deepest. Each
         // time has the whole budget: a save takes at most three times its own.
+        // What is finished stays: the error of a cell in a loop depends on
+        // where the loop was entered, and only the first pass kept the order.
         const restore_budgets = (): void => {
             output_budget.remaining = outputs_remaining;
             work_remaining = max_work;
         };
         restore_budgets();
-        memo.clear();
         waited_for.clear();
         range_memo = new FormulaRangeMemo();
         nested_deep = 'put off';
