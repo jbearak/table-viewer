@@ -337,6 +337,21 @@ describe('long chains of formulas', () => {
         ]);
     });
 
+    it.each([['fits', 2_300], ['is too much', 2_700]])('keeps the other results when a deep formula uses up the budget, and alone %s', (alone, cells) => {
+        // The total reads a chain of 300 and then more cells than are left of the budget.
+        const rows = Array.from({ length: cells }, (_, index): Cell[] => [
+            index < 300 ? `=A${index + 2}+1` : null, index === 0 ? `=A1+SUM(C1:C${cells})` : index <= 200 ? '=C1*2' : null, 1,
+        ]);
+        const steps = calculate_workbook_formula_steps(workbook(rows).source, {
+            edits: [], targets: [...Array.from({ length: 201 }, (_, row) => target(row, 1)), ...Array.from({ length: 300 }, (_, row) => target(row, 0))],
+        }, 2_600);
+        let step = steps.next();
+        while (!step.done) step = steps.next();
+        const values = (column: number) => step.value!.filter((result) => result.column === column).map(({ value }) => value);
+        expect(values(1)).toEqual([...(alone === 'fits' ? ['2600'] : []), ...Array.from({ length: 200 }, () => '2')]);
+        expect(values(0)).toEqual(Array.from({ length: 300 }, (_, row) => String(300 - row)));
+    });
+
     it('calculates a chain through parentheses, which take stack too', () => {
         const rows = chain(3_000).map(([formula]) => [`=${'('.repeat(20)}${String(formula).slice(1)}${')'.repeat(20)}`]);
         const results = calculate_workbook_formulas(workbook(rows).source, { edits: [], targets: [target(0, 0)] });

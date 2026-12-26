@@ -740,7 +740,7 @@ export function* calculate_workbook_formula_steps(
     let nested_deep: 'stack' | 'put off' | 'recurse' = 'stack';
     /** Whether any formula has needed a stack of its own. */
     let outgrew_stack = false;
-    /** Targets put off, and the formulas on the way to where the first of them was too deep. */
+    /** Targets put off, and the formulas on the way to where one of them was too deep. */
     const put_off: number[] = [];
     const leads_deep = new Set<string>();
     /**
@@ -1304,13 +1304,13 @@ export function* calculate_workbook_formula_steps(
     evaluate_cell = function* (address, supplied): CalculationSteps<Scalar> {
         if (!valid_address(address)) return PARSE_ERROR;
         const key = address_key(address);
+        if (nested_deep === 'put off' && leads_deep.has(key)) throw NESTED_TOO_DEEP;
         const cached = memo.get(key);
         if (cached) {
             if (key === resume_at) resume_at = undefined;
             return cached;
         }
         if (visiting.has(key)) return CYCLE;
-        if (leads_deep.has(key)) throw NESTED_TOO_DEEP;
         const overflowed = waited_for.get(key);
         const tried_as = overflowed && address_key(overflowed);
         // Tried again before the formulas between: they can be many, and it can
@@ -1371,6 +1371,7 @@ export function* calculate_workbook_formula_steps(
             if (nesting >= MAX_NESTING_PER_STACK && nested_deep !== 'recurse') {
                 if (nested_deep === 'put off') throw NESTED_TOO_DEEP;
                 outgrew_stack = true;
+                for (const waiting of unfinished.slice(-MAX_NESTING_PER_STACK)) leads_deep.add(address_key(waiting));
                 yield address;
                 return memo.get(key)!;
             }
@@ -1458,19 +1459,21 @@ export function* calculate_workbook_formula_steps(
     };
 
     const results: (FormulaCalculationResult | undefined)[] = request.targets.map(() => undefined);
+    const keep_result = (index: number, calculated: Scalar): void => {
+        const target = request.targets[index];
+        results[index] = calculated.kind === 'number'
+            ? { ...target, value: result_text(calculated.value) }
+            : { ...target, error: calculated.kind === 'unknown'
+                ? calculated.error
+                : 'numeric error' };
+    };
     /** Returns whether the budgets lasted. */
     const calculate_targets = function* (indexes: Iterable<number>): Generator<void, boolean, void> {
         for (const index of indexes) {
             if (results[index] !== undefined) continue;
-            const target = request.targets[index];
             resume_at = undefined;
             try {
-                const calculated = yield* evaluate_target(target);
-                results[index] = calculated.kind === 'number'
-                    ? { ...target, value: result_text(calculated.value) }
-                    : { ...target, error: calculated.kind === 'unknown'
-                        ? calculated.error
-                        : 'numeric error' };
+                keep_result(index, yield* evaluate_target(request.targets[index]));
             } catch (error) {
                 const too_deep = error === NESTED_TOO_DEEP || is_stack_overflow(error);
                 if (too_deep && nested_deep === 'put off') {
@@ -1501,10 +1504,16 @@ export function* calculate_workbook_formula_steps(
         // time has the whole budget: a save takes at most three times its own.
         // What is finished stays: the error of a cell in a loop depends on
         // where the loop was entered, and only the first pass kept the order.
+        // Reading it costs nothing now. A formula that needed another stack for
+        // it is still put off, or it could use up this budget as well.
         const restore_budgets = (): void => {
             output_budget.remaining = outputs_remaining;
             work_remaining = max_work;
         };
+        request.targets.forEach((target, index) => {
+            const finished_value = memo.get(address_key(target));
+            if (finished_value !== undefined && results[index] === undefined) keep_result(index, finished_value);
+        });
         restore_budgets();
         waited_for.clear();
         range_memo = new FormulaRangeMemo();
