@@ -123,6 +123,11 @@ export class SourceFile {
         if (this.check_changed()) throw new SourceFileChangedError(this.format);
     }
 
+    /** The file's size when it opened: what every check compares. */
+    get size(): number {
+        return this.opened.size;
+    }
+
     get descriptor(): number {
         if (this.fd === null) throw new Error(`${this.format} source is closed`);
         return this.fd;
