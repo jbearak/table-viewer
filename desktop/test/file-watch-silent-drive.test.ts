@@ -314,6 +314,12 @@ describe('watching files on a drive that stops answering', () => {
         fs.writeFileSync(file, 'changed again');
         await slow_answer();
         await vi.waitFor(() => expect(events).toEqual(['change', 'change']), WAIT);
+
+        // The polls begun behind late answers have not added up: there is still one at a time.
+        answer();
+        const [since, before] = [Date.now(), share.calls.length];
+        await vi.waitFor(() => expect(share.calls.length - before).toBeGreaterThan(20), WAIT);
+        expect(share.calls.length - before).toBeLessThanOrEqual((Date.now() - since) / POLL_MS + 2);
     });
 
     it('starts no native watcher on a drive that answers fast with an error of its own', async () => {

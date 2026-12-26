@@ -136,7 +136,7 @@ export const CHANNEL_COMPARE_SUBMIT = 'compare:submit';
 export interface CompareSubmitResult {
     readonly accepted: boolean;
     /** Fresh verdicts for the paths that were re-checked, by side. A side
-     *  whose drive has yet to answer has none, and nothing was opened. */
+     *  whose drive did not answer in time has none. */
     readonly checks?: {
         readonly original?: ComparePathCheck;
         readonly modified?: ComparePathCheck;
