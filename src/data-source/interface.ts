@@ -304,6 +304,17 @@ export interface DataSource {
         sheet_index: number,
         row_indices: ArrayLike<number>,
     ): IndexedRows;
+    /**
+     * `read_rows_indexed` of rows wanted now with rows likely wanted next, by
+     * a source that reads many scattered rows in little more time than a few.
+     * Undefined when they could not all be read, or when their text passes
+     * `max_text_bytes`: the rows wanted now are then read by themselves.
+     */
+    read_rows_ahead?(
+        sheet_index: number,
+        row_indices: ArrayLike<number>,
+        max_text_bytes: number,
+    ): IndexedRows | undefined;
     /** Cancellable arbitrary-row rendered read for sources whose formatting may
      * lazily traverse large backing sections. Bounded sources may omit it. */
     read_rows_indexed_async?(
