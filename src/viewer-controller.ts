@@ -11170,6 +11170,8 @@ export function attach_viewer(
         disposables.push(file_coordinator.subscribe_cell_highlights((receipt) => {
             if (disposed) return;
             follow_other_windows();
+            // Those of the file the path names now, which is on its way here.
+            if (is_superseded()) return;
             const relation = compare_authority(receipt.authority, source_authority);
             if (relation === 'dominated') return;
             const source_coordinates_are_compatible = relation === 'equal' || (
@@ -16273,6 +16275,8 @@ export function attach_viewer(
                         }
                     }
                     if (disposed || session.current_receiver_epoch !== receiver_epoch) return;
+                    // Another window may have found another file here: those are its highlights.
+                    if (is_superseded()) state = undefined;
                     void post_to_receiver({
                         type: 'cellHighlightsChanged',
                         ...(message.type === 'applyCellHighlights'

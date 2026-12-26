@@ -870,6 +870,41 @@ describe('two windows on one file', () => {
         expect((await b.state()).cellHighlights).toBeUndefined();
     });
 
+    it.each(['the other marks', 'it is refused a mark on'])(
+        'shows no highlight on a file that the path stopped naming, of the file %s', async (how) => {
+            const store = await new_store();
+            const file = new_file(first);
+            const next = new_file(second);
+            const link = `${file}.link.dta`;
+            // The next file's digest is the one stored for the path.
+            fs.symlinkSync(next, link);
+            await open_once(link, store);
+            const name = (target: string) => {
+                fs.unlinkSync(link);
+                fs.symlinkSync(target, link);
+            };
+            name(file);
+            const held = hold_digests();
+            const a = await open(link, store);
+            expect(await a.id_of_row(0)).toBe('0');
+            name(next);
+            const b = await open(link, store);
+            expect(await b.id_of_row(0)).toBe('1000000');
+            const highlights = () => a.messages().flatMap((message) =>
+                message.type === 'cellHighlightsChanged' && message.sourceGeneration === 1 ? [message.state] : []);
+            expect((await b.highlight()).error).toBeUndefined();
+            if (how === 'it is refused a mark on') {
+                expect(await a.highlight()).toMatchObject({ error: expect.any(String), state: undefined });
+            }
+            await vi.waitFor(() => expect(a.latest().sourceGeneration).toBe(2), { timeout: 10_000 });
+            expect(highlights().filter((state) => state !== undefined)).toEqual([]);
+            await a.applied();
+            expect(await a.id_of_row(0)).toBe('1000000');
+            expect(a.latest().state.cellHighlights).toMatchObject(CHOICES['a highlight']![1].cellHighlights!);
+            void held[0]?.release();
+        }, 15_000,
+    );
+
     it('shows in one, still without its digest, what is highlighted in the other', async () => {
         const { a, b } = await open_two();
         const opens = vi.spyOn(FileDtaDataSource, 'open_observed');
