@@ -32,6 +32,7 @@ import {
 } from './xlsx-structural-support';
 import { index_row_elements, type RowElementIndex } from './ooxml-worksheet-scan';
 import { release_bytes } from './release-bytes';
+import type { XlsxSavedCells } from './xlsx-saved-cells';
 import { ZipPackage } from './zip-package';
 
 export const XLSX_WORKBOOK_PART = 'xl/workbook.xml';
@@ -116,5 +117,30 @@ export function observe_xlsx_structure(raw: Uint8Array): XlsxStructuralObservati
     return Object.freeze({
         ...(parts === undefined ? {} : { parts }),
         ...(support === undefined ? {} : { support, rowElements }),
+    });
+}
+
+/**
+ * What `observe_xlsx_structure` finds in the file a Save wrote over the one
+ * `before` describes, when it changed only the literal cells `saved` names.
+ * The scan reads formulas, references, ranges and the worksheet's elements,
+ * none of which a literal is, so only the digests of the written parts differ,
+ * and where their rows are.
+ * Undefined when `before` lacks an answer to carry over.
+ */
+export function structure_with_saved_cells(
+    before: XlsxStructuralObservation | undefined, saved: XlsxSavedCells,
+): XlsxStructuralObservation | undefined {
+    if (before?.parts === undefined || before.support === undefined) return undefined;
+    const worksheet_digests = [...before.parts.worksheetPartDigests];
+    const row_elements = before.rowElements?.slice();
+    for (const { sheetIndex, partDigest, rowElements } of saved.sheets) {
+        worksheet_digests[sheetIndex] = partDigest;
+        if (row_elements !== undefined) row_elements[sheetIndex] = rowElements;
+    }
+    return Object.freeze({
+        parts: Object.freeze({ ...before.parts, worksheetPartDigests: Object.freeze(worksheet_digests) }),
+        support: before.support,
+        ...(row_elements === undefined ? {} : { rowElements: row_elements }),
     });
 }

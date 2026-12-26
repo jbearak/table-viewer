@@ -1055,6 +1055,11 @@ export function index_row_elements(rows: ReadonlyMap<number, readonly Span[]>): 
     return index.subarray(0, length);
 }
 
+/** `index` once `by` bytes are inserted at `from`. */
+export function moved_row_elements(index: RowElementIndex, from: number, by: number): RowElementIndex {
+    return index.map((value, at) => at % 3 !== 0 && value > from ? value + by : value);
+}
+
 /** Where each of `rows` that the worksheet describes is, or undefined when several elements describe one. */
 export function indexed_row_elements(
     index: RowElementIndex,

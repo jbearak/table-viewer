@@ -98,6 +98,13 @@ export interface StreamingSheet {
     fill_present?(sink: SparseCellSink): void;
 }
 
+/** A cell that carries formatting, in worksheet coordinates. */
+export interface FormattedCell {
+    readonly sheetIndex: number;
+    readonly row: number;
+    readonly col: number;
+}
+
 /**
  * The result of a streaming parse: per-sheet fill seams plus the workbook-level
  * hasFormatting flag and any warnings. Shared by both format parsers.
@@ -105,6 +112,8 @@ export interface StreamingSheet {
 export interface StreamingWorkbook {
     sheets: StreamingSheet[];
     hasFormatting: boolean;
+    /** One cell that makes `hasFormatting` true, when the parser says which. */
+    formattedCell?: FormattedCell;
     warnings: string[];
 }
 
@@ -301,22 +310,29 @@ export function packed_has_formatting(
     row_limit?: number,
     col_limit?: number,
 ): boolean {
-    for (const { table, merged_cells, row_count, col_count } of sheets) {
-        let found = false;
-        let covered_row = -1;
-        let covered: (col: number) => boolean = () => false;
-        visit_live_records(table, row_limit ?? row_count, col_limit ?? col_count, (at, r, c) => {
-            if (!(table.has_formatting?.(at) ?? cell_has_formatting(table.cell(at)))) return false;
-            if (covered_row !== r) {
-                covered_row = r;
-                covered = coverage_of_row(merged_cells, r);
-            }
-            found = !covered(c);
-            return found;
-        });
-        if (found) return true;
-    }
-    return false;
+    return sheets.some((sheet) => first_formatted_cell(sheet, row_limit, col_limit) !== undefined);
+}
+
+/** The first cell of one worksheet that counts toward {@link packed_has_formatting}. */
+export function first_formatted_cell(
+    { table, merged_cells, row_count, col_count }: PackedSheet,
+    row_limit?: number,
+    col_limit?: number,
+): { readonly row: number; readonly col: number } | undefined {
+    let found: { readonly row: number; readonly col: number } | undefined;
+    let covered_row = -1;
+    let covered: (col: number) => boolean = () => false;
+    visit_live_records(table, row_limit ?? row_count, col_limit ?? col_count, (at, r, c) => {
+        if (!(table.has_formatting?.(at) ?? cell_has_formatting(table.cell(at)))) return false;
+        if (covered_row !== r) {
+            covered_row = r;
+            covered = coverage_of_row(merged_cells, r);
+        }
+        if (covered(c)) return false;
+        found = { row: r, col: c };
+        return true;
+    });
+    return found;
 }
 
 /**
