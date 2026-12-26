@@ -5914,6 +5914,8 @@ export function App(): React.JSX.Element {
                                 snapshot.meta,
                             )
                             : undefined;
+                    // One asked for on a sheet still loading was for the sheet that was there.
+                    if (sheets_moved) set_pending_sheet_action(null);
                     // The rest of a workbook follows its first rows. The host
                     // stores nothing for those, so the layout chosen on them is
                     // only here, and is sent again below. What was not chosen
@@ -10477,9 +10479,11 @@ export function App(): React.JSX.Element {
             return;
         }
         const handle = grid_actions_ref.current;
-        if (command === 'selectAll') handle?.select_all();
-        else handle?.copy_selection();
-    }, [hold_history_press_for_typing, open_find, press_history]);
+        if (command === 'copy') handle?.copy_selection();
+        else if (handle) handle.select_all();
+        // The sheet is still loading: once it is here, as from its tab's menu.
+        else if (first_rows_of_ref.current !== undefined) run_sheet_action(active_sheet_index, 'select_all');
+    }, [active_sheet_index, hold_history_press_for_typing, open_find, press_history, run_sheet_action]);
     run_edit_command_ref.current = run_edit_command;
 
     /**

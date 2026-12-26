@@ -371,12 +371,18 @@ describe('an .xlsx whose first rows are shown while it parses', () => {
         const viewer = await previewed({ bytes });
         const first = viewer.snapshots()[0]!;
         request(viewer, 'far', 600);
+        viewer.panel.__autoAckSnapshots = false;
+        viewer.opener.jobs[0]!.finish();
+        await vi.waitFor(() => expect(viewer.snapshots()).toHaveLength(2));
+        // Nor one asked for before the window has shown the whole workbook.
+        request(viewer, 'late', 600);
         const last = await whole(viewer);
         expect(first.meta.sheets[0]!.estimatedRowBytes).toBeUndefined();
         const page = page_rows_for_row_bytes(last.meta.sheets[0]!.estimatedRowBytes!);
         expect(page).toBeLessThan(100);
         await idle();
         expect(rows(viewer, 'far')).toBeUndefined();
+        expect(rows(viewer, 'late')).toBeUndefined();
         void viewer.send({ type: 'requestRows', sheetIndex: 0, startRow: 600, count: page, requestId: 'again', generation: last.generation });
         await vi.waitFor(() => expect(rows(viewer, 'again')?.rows).toHaveLength(page));
         expect(last.generation).toBe(first.generation);

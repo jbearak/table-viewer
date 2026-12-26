@@ -35030,6 +35030,25 @@ describe('the first rows of an .xlsx, shown while the rest is read', () => {
         expect(asked).toHaveBeenCalledOnce();
     });
 
+    it('selects all of another worksheet from the menu once it is here', async () => {
+        await show_first_rows();
+        await click_sheet_tab('Other');
+        grid_shell_mock.select_all.mockClear();
+        await dispatch_host_message({ type: 'editCommand', command: 'selectAll' });
+        expect(grid_shell_mock.select_all).not.toHaveBeenCalled();
+        await show_whole();
+        expect(grid_shell_mock.select_all).toHaveBeenCalledOnce();
+    });
+
+    it('copies no other worksheet that takes the place of the one asked for', async () => {
+        await show_first_rows();
+        grid_shell_mock.copy_sheet.mockClear();
+        await choose_on_tab('Other', 'Copy sheet');
+        await dispatch_host_message(refresh_snapshot_message({ ...meta, sheets: [...meta.sheets].reverse() }, { capabilities: caps }));
+        expect((grid_shell_mock.latest_props as unknown as GridShellProps).sheet_meta.name).toBe('Large');
+        expect(grid_shell_mock.copy_sheet).not.toHaveBeenCalled();
+    });
+
     it('copies no worksheet left before it was here', async () => {
         await show_first_rows();
         grid_shell_mock.copy_sheet.mockClear();
