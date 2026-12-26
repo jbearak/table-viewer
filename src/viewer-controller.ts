@@ -10816,6 +10816,9 @@ export function attach_viewer(
             }
             return committed;
         }
+        // Beginning ends every other commit of different bytes, so a load that
+        // was overtaken while it checked the file must not end the newer one's.
+        if (!load_is_current(seq, refresh_event)) return { type: 'stale' };
         const started = file_coordinator.begin_physical(
             expected_authority_revision,
             digest,
