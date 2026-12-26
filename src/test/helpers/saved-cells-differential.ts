@@ -8,11 +8,21 @@ import { ABSENT_CELL } from '../../xlsx-cell-versions';
 import { make_dirty_entry, type CsvDirtyEntry, type PerFileState } from '../../types';
 import { profile_for } from '../../viewer-controller';
 import type { StoredCell, StoredCellWrite } from '../../stored-cell';
-import { observe_xlsx_structure, structure_with_saved_cells } from '../../xlsx-structural-observation';
+import { observe_xlsx_structure, structure_with_saved_cells, type XlsxStructuralObservation } from '../../xlsx-structural-observation';
 import { build_fixture_xlsx } from './xlsx-structure-fixture';
 
 const FILE = '/tmp/saved-cells.xlsx';
 const PAGE = 2_000;
+
+/** With each worksheet's row elements listed by row: they are kept in no particular order. */
+function in_row_order(structure: XlsxStructuralObservation) {
+    return {
+        ...structure,
+        rowElements: structure.rowElements?.map((index) => index && Object.fromEntries(
+            Array.from({ length: index.length / 3 }, (_, at) => [index[3 * at], [...index.subarray(3 * at + 1, 3 * at + 3)]]),
+        )),
+    };
+}
 
 export interface NamedWorkbook {
     readonly name: string;
@@ -38,6 +48,9 @@ export function awkward_workbooks(): NamedWorkbook[] {
         book('every cell formatted', `<sheetData>${grid(2, 2, ' s="1"')}</sheetData>`),
         book('a cell stored twice', '<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="A1" s="1"><v>2</v></c><c r="B1"><v>3</v></c></row>'
             + '<row r="1"><c r="B1"><v>4</v></c></row><row r="3"><c r="A3"><v>5</v></c></row></sheetData>'),
+        book('rows out of order, one holding a cell of another', '<dimension ref="A1:B2"/><sheetData>'
+            + '<row r="4"><c r="A4"><v>1</v></c></row><row r="2" spans="1:1"><c r="A2"><v>2</v></c><c r="C6"><v>3</v></c></row>'
+            + '<row r="9" ht="20"/></sheetData>'),
         book('shared and rich strings', '<sheetData>'
             + '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s" s="1"><v>1</v></c><c r="C1" t="inlineStr"><is><r><rPr><b/></rPr><t>in</t></r><r><t>line</t></r></is></c></row>'
             + '<row r="2"><c r="A2" t="s"><v>1</v></c><c r="B2" t="str"><v>str</v></c><c r="C2" t="b"><v>1</v></c><c r="D2" t="e"><v>#N/A</v></c><c r="E2" t="d"><v>2024-01-15T00:00:00</v></c></row>'
@@ -214,7 +227,7 @@ export async function saved_cells_differential(
                 result.adopted_by_workbook.set(name, (result.adopted_by_workbook.get(name) ?? 0) + 1);
                 for (const difference of source_differences(adopted, opened, next)) report(difference);
                 const carried = structure_with_saved_cells(structure, outcome.saved!);
-                if (carried !== undefined && !isDeepStrictEqual(carried, observed)) report('its structure differs');
+                if (carried !== undefined && !isDeepStrictEqual(in_row_order(carried), in_row_order(observed))) report('its structure differs');
             }
             for (const write of stored) {
                 const key = `${write.sourceRow}:${write.sourceColumn}`;

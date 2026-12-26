@@ -4717,17 +4717,20 @@ export function GridShell({
     const [live_uncommitted, set_live_uncommitted] = useState(false);
 
     // Surface editing state to App (toolbar dot, pending-edit persistence,
-    // conflict banner). Object.fromEntries snapshots the live Map per change.
+    // conflict banner). The snapshot of the live Map is taken per change of the Map:
+    // opening an editor reports the same one again, so App's memos over it hold.
+    const dirty_edits = useMemo(() => Object.fromEntries(dirty_cells), [dirty_cells]);
     useEffect(() => {
         on_editing_change?.({
             is_dirty: dirty_cells.size > 0 || has_pending_structural_changes(pending_rows),
             has_live_uncommitted: live_uncommitted,
             save_in_flight,
-            edits: Object.fromEntries(dirty_cells),
+            edits: dirty_edits,
             conflicted: [...conflicted_keys],
         });
     }, [
         dirty_cells,
+        dirty_edits,
         conflicted_keys,
         live_uncommitted,
         on_editing_change,
@@ -4789,10 +4792,11 @@ export function GridShell({
     useEffect(() => {
         if (!editing_session_held || !edit_session_id || save_in_flight_ref.current) return;
         post_pending_edits(
-            dirty_cells.size > 0 ? Object.fromEntries(dirty_cells) : null,
+            dirty_cells.size > 0 ? dirty_edits : null,
         );
     }, [
         dirty_cells,
+        dirty_edits,
         editing_session_held,
         edit_session_id,
         pending_rows,
@@ -11607,7 +11611,7 @@ export function GridShell({
             );
         }
         if (unrenderable?.kind !== 'unrenderable') return;
-        refuse_formula(`Frames ${unrenderable.reason} while rows or columns are being inserted, `
+        refuse_formula(`Table Viewer ${unrenderable.reason} while rows or columns are being inserted, `
             + 'deleted, or moved, so this formula can\'t be edited.');
     }, [
         commit_source_row,
@@ -15455,7 +15459,7 @@ export function GridShell({
                 }}
                 // Do not expose Glide's drag-to-fill affordance. It is easy to
                 // trigger accidentally and duplicates values rather than helping
-                // with Frames' viewing and lightweight editing workflow.
+                // with Table Viewer's viewing and lightweight editing workflow.
                 fillHandle={false}
                 onCellClicked={on_cell_clicked}
                 customRenderers={custom_renderers}

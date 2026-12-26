@@ -376,7 +376,7 @@ describe('anchoring at commit time', () => {
         const before = [sheet('Sheet1', move_before(four, 4, 1)), sheet('Data', four)];
         expect(anchor_formula('=SUM(INDEX(A:A,1):B5)', anchor_context(before))).toEqual({
             kind: 'refused',
-            reason: "Frames can't adjust the reference `INDEX(A:A,1):B5` while rows on "
+            reason: "Table Viewer can't adjust the reference `INDEX(A:A,1):B5` while rows on "
                 + 'this sheet are being inserted, deleted, or moved.',
         });
         expect(anchor_formula('=Data!A1#+Data!R1C1+SUM(Data!A1:B2:Data!C3)', anchor_context(before)))
@@ -416,7 +416,7 @@ describe('anchoring at commit time', () => {
         const columns = [sheet('Sheet1', four), sheet('Data', four, insert_before(axis_model(0, 3), 1, ['c']))];
         expect(anchor_formula('=SUM(Sheet1:Data!A1)', anchor_context(columns))).toEqual({
             kind: 'refused',
-            reason: "Frames can't adjust the reference `Sheet1:Data!A1` while columns on "
+            reason: "Table Viewer can't adjust the reference `Sheet1:Data!A1` while columns on "
                 + 'Data are being inserted, deleted, or moved.',
         });
     });

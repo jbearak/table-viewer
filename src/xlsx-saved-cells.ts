@@ -8,6 +8,7 @@
 // formula names, and a row or column change each alter more than the cells
 // they name.
 import type { RenderedCell } from './data-source/interface';
+import type { RowElementIndex } from './ooxml-worksheet-scan';
 
 /** Survives structured clone. */
 export interface XlsxSavedCells {
@@ -18,6 +19,8 @@ export interface XlsxSavedSheetCells {
     readonly sheetIndex: number;
     /** The written worksheet part's own digest (`XlsxPartDigests.worksheetPartDigests`). */
     readonly partDigest: string;
+    /** Where the written part's rows are (`XlsxStructuralObservation.rowElements`). */
+    readonly rowElements: RowElementIndex | undefined;
     /** The rows and columns the written part's `<dimension>` declares; absent when it declares none. */
     readonly extent?: { readonly rows: number; readonly columns: number };
     readonly cells: readonly XlsxSavedCell[];

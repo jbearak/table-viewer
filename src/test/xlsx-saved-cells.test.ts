@@ -334,7 +334,7 @@ describe('a Save that changes more than literal cells is parsed', () => {
 });
 
 describe('XlsxDataSource.with_saved_cells', () => {
-    const saved = (cells: readonly XlsxSavedCell[], sheetIndex = 0) => ({ sheets: [{ sheetIndex, partDigest: '', cells }] });
+    const saved = (cells: readonly XlsxSavedCell[], sheetIndex = 0) => ({ sheets: [{ sheetIndex, partDigest: '', rowElements: undefined, cells }] });
     const literal = (row_index: number, col: number, raw: string): XlsxSavedCell => ({
         row: row_index, col, formatted: false, cell: { raw, formatted: raw, bold: false, italic: false, rawType: 'string' },
     });
