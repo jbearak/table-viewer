@@ -42,7 +42,8 @@ test('a large XLSX workbook opens and saves on worker threads', async () => {
             + `<c r="D${r}"><v>${r * 0.5}</v></c><c r="E${r}" t="inlineStr"><is><t>note ${r % 997}</t></is></c></row>`);
     }
     const workbook = () => build_fixture_xlsx({
-        sheets: [{ name: 'Sheet1', body: `<sheetData>${rows.join('')}</sheetData>` }],
+        // With its size stated, its first rows are shown while the rest is read.
+        sheets: [{ name: 'Sheet1', body: `<dimension ref="A1:E${ROWS}"/><sheetData>${rows.join('')}</sheetData>` }],
     });
     fs.writeFileSync(file, workbook());
 
@@ -54,6 +55,8 @@ test('a large XLSX workbook opens and saves on worker threads', async () => {
         { timeout: 60_000 },
     ).toBe(1);
     page = app.windows().find((candidate) => candidate.url().startsWith(VIEWER_URL_PREFIX))!;
+    // Short of the test's own limit, so that a click that hangs says which one.
+    page.setDefaultTimeout(60_000);
     await page.locator(GRID_CANVAS).first().waitFor({ state: 'visible', timeout: 120_000 });
     await expect(cell(1, 0)).toHaveText('n1', { timeout: 120_000 });
     await expect(cell(1, 0)).toHaveAttribute('aria-readonly', 'false', { timeout: 120_000 });
