@@ -547,6 +547,8 @@ function read_every_row(database: DatabaseSync, paged: boolean): void {
     row(database, `SELECT max(copy_source_revision) FROM entries
         INDEXED BY entries_with_pending_edits WHERE has_pending_edits = 1`);
     row(database, 'SELECT sum(length(next_state_json)), max(created_at_ms) FROM authority_stages');
+    row(database, `SELECT max(ordinal) FROM authority_stages
+        INDEXED BY authority_stages_by_age WHERE created_at_ms > -1`);
     if (paged) row(database, 'SELECT sum(length(payload)) FROM draft_pages');
 }
 

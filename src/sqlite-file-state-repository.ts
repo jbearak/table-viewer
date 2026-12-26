@@ -415,17 +415,17 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
 
     // A sheet name or filter can also contain "pendingEdits". Only the app's
     // decoder can prove that a candidate is actually an ordinary view.
-    protect_draft(path: string): boolean {
+    draft_in(path: string): 'none' | 'readable' | 'damaged' {
         try {
-            return this.read_entry(path)?.entry.hasPendingEdits !== false;
+            return this.read_entry(path)?.entry.hasPendingEdits === false ? 'none' : 'readable';
         } catch (error) {
-            if (error instanceof DamagedDraftError) return true;
+            if (error instanceof DamagedDraftError) return 'damaged';
             throw error;
         }
     }
 
     can_evict(path: string): boolean {
-        return !this.#possible_draft(path) || !this.protect_draft(path);
+        return !this.#possible_draft(path) || this.draft_in(path) === 'none';
     }
 
     read_entry_metadata(path: string): PersistedKeyedStateEntryMetadata | undefined {
@@ -470,25 +470,27 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
             };
         } catch (error) {
             if (!row_damage(error) || error instanceof DamagedDraftError) throw error;
-            if (this.#possible_draft(path, active)) throw new DamagedDraftError(error, this.#tx);
-            if (row.authority_stage_count === 0n) damaged_views.set(error, path);
+            // A staged change can hold unsaved edits too, readable or not.
+            if (row.authority_stage_count !== 0n || this.#possible_draft(path, active)) {
+                throw new DamagedDraftError(error, this.#tx);
+            }
+            damaged_views.set(error, path);
             throw error;
         }
     }
 
-    stage_rows(path: string): readonly SqliteRow[] {
-        return this.#tx.prepare(`SELECT stage_id, kind, ordinal, expected_state_revision,
+    read_authority_stages(path: string): readonly PersistedAuthorityStageRecord[] {
+        // A stage expects what its entry held at the time, and both only count up.
+        // The store's next revision would be no limit: other files' writes raise it.
+        const rows = this.#tx.prepare(`SELECT stage_id, kind, ordinal, expected_state_revision,
             expected_commit_sequence, next_state_json, physical_digest, created_at_ms,
-            expected_state_revision >= (SELECT next_revision FROM state_meta)
-                OR expected_commit_sequence > (SELECT authority_commit_sequence FROM entries WHERE path = entry_path)
-                AS out_of_range
+            EXISTS (SELECT 1 FROM entries WHERE path = entry_path
+                AND (expected_state_revision > state_revision
+                    OR expected_commit_sequence > authority_commit_sequence)) AS out_of_range
             FROM authority_stages WHERE entry_path = ?
             ORDER BY created_at_ms, ordinal, stage_id`).all(path);
-    }
-
-    read_authority_stages(path: string): readonly PersistedAuthorityStageRecord[] {
         try {
-            return this.stage_rows(path).map((row) => stage_from_row(this.#tx, row));
+            return rows.map((row) => stage_from_row(this.#tx, row));
         } catch (error) {
             if (!row_damage(error)) throw error;
             throw new DamagedDraftError(error, this.#tx);
@@ -1082,18 +1084,13 @@ export function scan_sqlite_file_state_inspection(
             const updatedAtMs = optional_integer(tx, row.updated_at_ms, 'updated at');
             const touchedAtMs = optional_integer(tx, row.touched_at_ms, 'touched at');
             const path = text(row.path);
-            let hasPendingEdits = row.has_pending_edits !== 0n || (row.possible === 1n && repository.protect_draft(path));
-            // A readable stage can still be in flight. An unreadable one
-            // needs the same confirmation as unreadable edits.
-            let hasAuthorityStages = false;
-            for (const stage of row.has_stages === 1n ? repository.stage_rows(path) : []) {
-                try {
-                    stage_from_row(tx, stage);
-                    hasAuthorityStages = true;
-                } catch (error) {
-                    if (!row_damage(error)) throw error;
-                    hasPendingEdits = true;
-                }
+            let hasPendingEdits = row.has_pending_edits !== 0n;
+            let hasAuthorityStages = row.has_stages === 1n;
+            if (hasAuthorityStages || (!hasPendingEdits && row.possible === 1n)) {
+                const draft = repository.draft_in(path);
+                hasPendingEdits ||= draft !== 'none';
+                // A commit reads the whole entry first, so none can be in flight here.
+                if (draft === 'damaged') hasAuthorityStages = false;
             }
             return {
                 path,

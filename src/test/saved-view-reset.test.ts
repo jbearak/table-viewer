@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { open_sqlite_file_state_store, type OpenedSqliteFileStateStore } from '../sqlite-file-state-persistence';
 import { recognize_sqlite_initialization_candidate } from '../sqlite-open-recovery';
 import { SqliteFileStateError } from '../sqlite-file-state-errors';
+import { stringify_stored_per_file_state } from '../types';
 import { attach_viewer, profile_for } from '../viewer-controller';
 import { SqliteTestDatabase } from './helpers/sqlite-test-database';
 import { fake_viewer_host } from './mocks/host-ports';
@@ -248,27 +249,44 @@ it.each([
     peer.prepare(`UPDATE entries SET state_json = (SELECT state_json FROM entries WHERE path = '/draft.csv'),
         has_pending_edits = 1 WHERE path = ?`).run(file);
     peer.prepare(`UPDATE entries SET ${damaged} WHERE path = ?`).run(file);
+    expect_strict_refusal();
     await check_damaged_draft();
 });
 
+const stage = (id: string, next: string | null = null) => peer.prepare(`INSERT INTO authority_stages
+    VALUES (?, ?, 'physical', 0, 1, 5, ?, NULL, 0)`).run(file, id, next);
+const set_stage = (values: string) => peer.exec(`UPDATE authority_stages SET ${values} WHERE stage_id = 'old'`);
+
 it.each([
-    ['payload', "next_state_json = '{'"],
-    ['expected revision', 'expected_state_revision = 1000'],
-    ['expected commit', 'expected_commit_sequence = 6'],
-])('preserves an unreadable stale stage (%s) until confirmed', async (_, damaged) => {
+    ['payload', () => set_stage("next_state_json = '{'")],
+    // Within the store's own count, so only the entry shows that it's wrong.
+    ['expected revision', () => set_stage('expected_state_revision = 2')],
+    ['expected commit', () => set_stage('expected_commit_sequence = 6')],
+    ['time', () => set_stage('created_at_ms = -1')],
+    ['payload beside a readable stage', () => { set_stage("next_state_json = '{'"); stage('good'); }],
+    ['payload on an unreadable view', () => {
+        set_stage("next_state_json = '{'");
+        peer.prepare('UPDATE entries SET state_json = ? WHERE path = ?').run(damage, file);
+    }],
+    ['nothing, but on unreadable edits', () => peer.prepare(`UPDATE entries SET has_pending_edits = 1,
+        state_json = '{"pendingEdits":{}}' WHERE path = ?`).run(file)],
+])('keeps unsaved edits in a stale stage until confirmed (%s)', async (_, damage_stage) => {
     await opened.close();
     peer.exec('PRAGMA ignore_check_constraints = ON');
-    peer.prepare(`UPDATE entries SET state_json = (SELECT state_json FROM entries WHERE path = '/draft.csv'),
-        has_pending_edits = 1 WHERE path = ?`).run(file);
-    peer.prepare(`INSERT INTO authority_stages VALUES (?, 'old', 'physical', 0, 1, 5, NULL, NULL, 0)`).run(file);
-    peer.exec(`UPDATE authority_stages SET ${damaged}`);
+    // The stage holds the only edits. The entry itself is an ordinary view.
+    peer.prepare("UPDATE entries SET state_json = '{}' WHERE path = ?").run(file);
+    stage('old', stringify_stored_per_file_state(draft));
+    damage_stage();
     await check_damaged_draft();
 });
+
+function expect_strict_refusal() {
+    expect(recognize_sqlite_initialization_candidate(database.databasePath, database.options.identity).recognized).toBe(false);
+}
 
 async function check_damaged_draft() {
     const stored = () => [row(), peer.prepare('SELECT * FROM authority_stages WHERE entry_path = ?').all(file)];
     const before = stored();
-    expect(recognize_sqlite_initialization_candidate(database.databasePath, database.options.identity).recognized).toBe(false);
     opened = await open_sqlite_file_state_store(database.databasePath, database.options, () => 1);
     const other = '/draft.csv';
     const lease = await opened.store.lease_entry!(other, key => key);
