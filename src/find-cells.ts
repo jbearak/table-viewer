@@ -77,6 +77,19 @@ export async function find_cells(
 
 class SearchCancelled extends Error {}
 
+/** Each source's last text screen: a search answered in parts tests no block again for the next. */
+const last_screens = new WeakMap<DataSource, { readonly search: string; readonly screen: TextScreen | undefined }>();
+
+function screen_of(source: DataSource, { sheetIndex, query, locale }: FindCellsRequest): TextScreen | undefined {
+    const search = JSON.stringify([sheetIndex, query, locale]);
+    let last = last_screens.get(source);
+    if (last?.search !== search) {
+        last = { search, screen: source.screen_text?.(sheetIndex, query, locale) };
+        last_screens.set(source, last);
+    }
+    return last.screen;
+}
+
 class CellSearch {
     private readonly sheet: SheetMeta;
     private readonly on_demand: boolean;
@@ -105,7 +118,7 @@ class CellSearch {
         this.on_demand_rows = request.pageRows < GRID_PAGE_ROWS ? request.pageRows : ON_DEMAND_READ_ROWS;
         this.matches = find_matcher(request.query, request.locale)!;
         this.changed = new ChangedCells(request.changed);
-        this.screen = source.screen_text?.(request.sheetIndex, request.query, request.locale);
+        this.screen = screen_of(source, request);
         this.rows = new RowReader(source, indices, request);
     }
 

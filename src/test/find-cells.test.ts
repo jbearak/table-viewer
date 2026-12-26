@@ -381,6 +381,12 @@ describe('find_cells', () => {
             const reversed = Uint32Array.from({ length: 1_000 }, (_, row) => 999 - row);
             expect(await search(source, {}, reversed)).toMatchObject({ cells: [{ row: 0, sourceRow: 999 }] });
             expect(tested.size).toBeLessThan(5);
+            // The search goes on past it with the blocks tested before, and another tests its own.
+            const screened = vi.spyOn(source, 'screen_text');
+            await search(source, { from: { row: 1, column: 0 } }, reversed);
+            expect(screened).not.toHaveBeenCalled();
+            await search(source, { query: 'need' }, reversed);
+            expect(screened).toHaveBeenCalledOnce();
         } finally {
             clock.mockRestore();
         }
