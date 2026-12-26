@@ -574,6 +574,12 @@ function validate_snapshot(
     if (paged !== requiresPages || (paged && !row(database, 'SELECT 1 FROM draft_pages LIMIT 1'))) {
         throw sqlite_file_state_schema_error();
     }
+    // The filter relies on this flag, so a damaged one must not hide a draft.
+    // NOT INDEXED reads the rows themselves, not the index on the same flag.
+    if (row(database, `SELECT 1 FROM entries NOT INDEXED
+        WHERE has_pending_edits IS NOT 0 AND has_pending_edits IS NOT 1 LIMIT 1`)) {
+        throw sqlite_file_state_malformed_error();
+    }
     // A detached draft must not disappear behind the ordinary-view filter.
     if (paged && row(database, `SELECT 1 FROM draft_pages p JOIN entries e ON e.path = p.entry_path
         WHERE e.has_pending_edits = 0 LIMIT 1`)) throw sqlite_file_state_malformed_error();

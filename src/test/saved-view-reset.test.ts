@@ -157,6 +157,32 @@ it('lets two viewers reset the same file without dropping the first new view', a
     expect(second.dialog).toHaveBeenCalledOnce();
 });
 
+it('keeps a damaged entry that another open view is using', async () => {
+    const set_state = (json: string) => peer.prepare('UPDATE entries SET state_json = ? WHERE path = ?').run(json, file);
+    set_state('{}');
+    await vi.waitFor(viewer().loaded);
+    set_state(damage);
+    const second = viewer();
+    await vi.waitFor(() => expect(second.close).toHaveBeenCalledOnce(), { timeout: 5000 });
+    expect(second.dialog).not.toHaveBeenCalled();
+    expect(second.error).toHaveBeenCalledOnce();
+    expect(row()?.state_json).toBe(damage);
+});
+
+it('ignores reset once another view has started using the entry', async () => {
+    const set_state = (json: string) => peer.prepare('UPDATE entries SET state_json = ? WHERE path = ?').run(json, file);
+    let answer!: (choice: 'reset') => void;
+    const first = viewer(vi.fn(() => new Promise<'reset'>(resolve => { answer = resolve; })));
+    await vi.waitFor(() => expect(first.dialog).toHaveBeenCalledOnce());
+    set_state('{}');
+    await vi.waitFor(viewer().loaded);
+    set_state(damage);
+    answer('reset');
+    await vi.waitFor(() => expect(first.close).toHaveBeenCalledOnce(), { timeout: 5000 });
+    expect(first.error).toHaveBeenCalledOnce();
+    expect(row()?.state_json).toBe(damage);
+});
+
 it('ignores an answer superseded by a watcher reload', async () => {
     const answers: ((choice: 'reset' | 'cancel') => void)[] = [];
     const view = viewer(() => new Promise(resolve => answers.push(resolve)));
@@ -201,6 +227,14 @@ it('keeps retention and copying independent of damaged views', async () => {
     await opened.store.touch('/other.csv');
     expect(row()).toBeUndefined();
     expect((await opened.store.read('/draft.csv')).state).toEqual(draft);
+});
+
+it('still refuses to launch when a damaged flag could hide a draft', async () => {
+    await opened.close();
+    peer.exec('PRAGMA ignore_check_constraints = ON');
+    peer.exec("UPDATE entries SET has_pending_edits = 2 WHERE path = '/draft.csv'");
+    await expect(open_sqlite_file_state_store(database.databasePath, database.options))
+        .rejects.toMatchObject({ category: 'malformed-state' });
 });
 
 it('does not offer to reset a damaged draft', async () => {

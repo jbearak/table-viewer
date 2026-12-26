@@ -250,9 +250,16 @@ export async function open_sqlite_file_state_store(
                 throw failure;
             }
         };
-        if (!await persistence.read_transaction(still_damaged)) return 'retry';
+        // Another view of this file in this process holds the entry's authority,
+        // and may be editing it. The entry must stay until that view closes.
+        const in_use = (tx: KeyedStateReadTransaction): boolean => tx.paths_leased_here().includes(path);
+        const found = await persistence.read_transaction((tx) => (
+            still_damaged(tx) ? in_use(tx) ? 'in-use' : 'damaged' : 'repaired'
+        ));
+        if (found === 'repaired') return 'retry';
+        if (found === 'in-use') return undefined;
         return (is_current) => persistence.write_transaction('resetSavedView', (tx) => {
-            if (!is_current() || !still_damaged(tx)) return;
+            if (!is_current() || !still_damaged(tx) || in_use(tx)) return;
             tx.delete_entry(path);
             tx.set_absence_revision(tx.allocate_revision());
             tx.set_updated_at((options.now ?? Date.now)());
