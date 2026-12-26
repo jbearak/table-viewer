@@ -20,12 +20,12 @@ import {
     GRID_PAGE_ROWS,
     MAX_ROW_TEXT_BYTES,
     rendered_cell_weight,
-    rows_with_own_text,
     TextUnitMemo,
 } from './data-source/row-text-weight';
 import { is_source_file_changed, SourceFileChangedError } from './data-source/source-file';
 import type { TextScreen } from './data-source/text-screen';
 import { persisted_displayed_text } from './displayed-cell-text';
+import { own_text } from './row-page-codec';
 import { transformed_window } from './table-transform';
 import type { FindCellsAnswer, FindCellsRequest, FoundCell } from './types';
 import { find_matcher, type FindDirection } from './webview/find-model';
@@ -369,7 +369,7 @@ class CellSearch {
     private found(position: Position, row: ReadRow, cell: RenderedCell | null): boolean {
         // Its text can be a slice of all that was read with it, and keep it
         // until the answer is posted: so can the memo, which holds long texts.
-        const own = rows_with_own_text([[cell]])[0]![0]!;
+        const own = cell && with_own_text(cell);
         if (this.cells.length === 0 && this.request.inParts !== true) this.held_since = performance.now();
         this.cells.push({
             ...position,
@@ -400,6 +400,11 @@ class CellSearch {
     private assert_file_unchanged(): void {
         if (this.source.file_changed?.() === true) throw new SourceFileChangedError('source');
     }
+}
+
+function with_own_text(cell: RenderedCell): RenderedCell {
+    const raw = cell.raw === null ? null : own_text(cell.raw);
+    return { ...cell, raw, formatted: raw !== null && cell.formatted === cell.raw ? raw : own_text(cell.formatted) };
 }
 
 /** Consecutive grid rows showing consecutive source-display rows. */

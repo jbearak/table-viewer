@@ -1,4 +1,4 @@
-# Frames
+# Table Viewer
 
 ## Tests
 

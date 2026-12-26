@@ -89,22 +89,22 @@ describe.skipIf(process.platform === 'win32')('Homebrew tap release preparation'
 
     it('updates the app name and install test in the same bump as the version', () => {
         const tap = makeTap('README.md');
-        expect(prepare(tap, '0.22.0', makeDmg(tap, '0.22.0', 'old dmg')).status).toBe(0);
+        expect(prepare(tap, '1.0.0', makeDmg(tap, '1.0.0', 'old dmg')).status).toBe(0);
         const caskFile = path.join(tap, 'Casks', 'table-viewer.rb');
         const testsFile = path.join(tap, '.github', 'workflows', 'tests.yml');
         for (const file of [caskFile, testsFile]) {
-            fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replaceAll('Frames', 'Table Viewer'));
+            fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replaceAll('Table Viewer', 'Frames'));
         }
         commitSeededTap(tap);
 
-        const result = prepare(tap, '1.0.0', makeDmg(tap, '1.0.0', 'new dmg'));
+        const result = prepare(tap, '1.0.1', makeDmg(tap, '1.0.1', 'new dmg'));
 
         expect(result.status, result.stderr).toBe(0);
         const cask = fs.readFileSync(caskFile, 'utf8');
-        expect(cask).toContain('app "Frames.app"');
-        expect(cask).toContain('version "1.0.0"');
+        expect(cask).toContain('app "Table Viewer.app"');
+        expect(cask).toContain('version "1.0.1"');
         expect(cask).toContain(createHash('sha256').update('new dmg').digest('hex'));
-        expect(fs.readFileSync(testsFile, 'utf8')).toContain('/Applications/Frames.app');
+        expect(fs.readFileSync(testsFile, 'utf8')).toContain('/Applications/Table Viewer.app');
     });
 
     it('refuses to downgrade an initialized tap', () => {

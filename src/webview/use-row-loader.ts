@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useReducer, useRef } from 'react';
 import type { RenderedCell } from '../data-source/interface';
+import type { LoadedRow } from '../row-page-codec';
 import type { HostMessage } from '../types';
 import { AnchorRequests } from './merge-anchor-cache';
 import { host_bridge } from './host-bridge';
@@ -52,7 +53,7 @@ export interface UseRowLoader {
     pin_rows(start_row: number, end_row: number): symbol;
     /** Release a {@link pin_rows} hold. Unknown/stale tokens are ignored. */
     unpin_rows(token: symbol): void;
-    get_row(row: number): (RenderedCell | null)[] | undefined;
+    get_row(row: number): LoadedRow | undefined;
     /** Canonical source-row identity for a resident display row. */
     get_source_row(row: number): number | undefined;
     /**

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { readFileSync } from 'node:fs';
+import { row_of_cells } from '../webview/loaded-row';
 import { parse_xlsx } from '../parse-xlsx';
 import { write_xlsx_cell_edits } from '../xlsx-package';
 import React, { act } from 'react';
@@ -195,8 +196,8 @@ vi.mock('../webview/use-row-loader', () => ({
             // Page not resident: the real loader returns undefined, which
             // get_cell_raw must forward as "unknown", never as a blank cell.
             if (source_row === undefined) return undefined;
-            return source_row_text(source_row).map((raw, column) =>
-                loaded_cell(source_row, column, raw));
+            return row_of_cells(source_row_text(source_row).map((raw, column) =>
+                loaded_cell(source_row, column, raw)) as never);
         },
         get_source_row: (display_row: number) => (
             grid_mock.source_row_for_display

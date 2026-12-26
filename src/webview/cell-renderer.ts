@@ -536,8 +536,7 @@ function text_cell(
  * taller than the default, which turns on soft wrapping for its cells.
  */
 export function build_grid_cell(
-    col: number,
-    cells: (RenderedCell | null)[] | undefined,
+    loaded: RenderedCell | null | undefined,
     show_formatting: boolean,
     overlay?: CellEditOverlay,
     font_size_px: number = DEFAULT_CELL_FONT_SIZE_PX,
@@ -545,7 +544,6 @@ export function build_grid_cell(
     link_modifier_held = false,
     diff_colors: DiffColors = DIFF_FALLBACK_COLORS,
 ): GridCell {
-    const loaded = cells?.[col];
     const c = overlay?.hyperlink === undefined || overlay.hyperlink === (loaded?.hyperlink ?? null)
         ? loaded
         : { ...(loaded ?? EMPTY_CELL), hyperlink: overlay.hyperlink ?? undefined };
@@ -663,5 +661,5 @@ export function build_merge_anchor_cell(
             ...(paint.bg ? { themeOverride: { bgCell: paint.bg } } : {}),
         };
     }
-    return build_grid_cell(0, [{ ...(cell ?? EMPTY_CELL) }], formatting, paint, font_size, true, false, colors);
+    return build_grid_cell({ ...(cell ?? EMPTY_CELL) }, formatting, paint, font_size, true, false, colors);
 }

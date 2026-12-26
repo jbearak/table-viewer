@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { pack_row_page } from '../row-page-codec';
 import { MAX_PENDING_PAGE_REQUESTS, RowLoader } from '../webview/row-loader';
 import { PAGE_SIZE } from '../webview/grid-model';
 import type { RenderedCell } from '../data-source/interface';
@@ -27,7 +28,7 @@ function row_data(
         type: 'rowData',
         sheetIndex,
         startRow,
-        rows: make_page(startRow, count),
+        rows: pack_row_page(make_page(startRow, count)),
         sourceRows,
         requestId,
         generation,
@@ -66,6 +67,45 @@ describe('RowLoader', () => {
         loader.configure(0, 0, 1);
         loader.ensure_rows(0, 40);
         expect(post).not.toHaveBeenCalled();
+    });
+
+    it('keeps the cells built of the rows in view, and of no others', () => {
+        const post = vi.fn();
+        const loader = new RowLoader(post, vi.fn());
+        loader.configure(0, 1000, 1);
+        /** The cell read last is painted again as the same object. */
+        const kept = (row: number) => loader.get_row(row)!.cell(1) === loader.get_row(row)!.cell(1);
+        loader.ensure_rows(0, 40);
+        loader.on_row_data(reply_for(post, 0, 0, 1));
+        expect([0, 40, 41, 99].map(kept)).toEqual([true, true, false, false]);
+        loader.ensure_row_intervals([{ start: 80, end: 120 }, { start: 10, end: 10 }]);
+        expect([0, 10, 79, 80, 99].map(kept)).toEqual([false, true, false, true, true]);
+        loader.on_row_data(reply_for(post, 0, 100, 1));
+        expect([100, 120, 121].map(kept)).toEqual([true, true, false]);
+        // The anchor of a merged block that is not kept here for the view.
+        loader.ensure_row_intervals([{ start: 100, end: 120 }], [{ row: 7, column: 1 }]);
+        expect([6, 7, 80, 100].map(kept)).toEqual([false, true, false, true]);
+        // Only rows of its own on screen.
+        loader.ensure_row_intervals([]);
+        expect([7, 100].map(kept)).toEqual([false, false]);
+    });
+
+    it('lets go of the cells of a merge anchor whose page is evicted', () => {
+        const post = vi.fn();
+        const loader = new RowLoader(post, vi.fn(), 1);
+        loader.configure(0, 1000, 1);
+        loader.ensure_row_intervals([{ start: 100, end: 120 }], [{ row: 7, column: 1 }]);
+        loader.on_row_data(reply_for(post, 0, 100, 1));
+        const pin = loader.pin_rows(0, 99);
+        void loader.ensure_rows_loaded(0, 99);
+        loader.on_row_data(reply_for(post, 0, 0, 1));
+        const anchor = loader.get_row(7)!;
+        expect(anchor.cell(1)).toBe(anchor.cell(1));
+        loader.unpin_rows(pin);
+        loader.trim();
+        expect(loader.get_row(7)).toBeUndefined();
+        expect(loader.get_merge_anchor(7, 1)?.cell?.raw).toBe('r7c1');
+        expect(anchor.cell(1)).not.toBe(anchor.cell(1));
     });
 
     it('requests the first page when the viewport opens', () => {
@@ -148,7 +188,7 @@ describe('RowLoader', () => {
         loader.ensure_rows(0, 10);
         expect(loader.on_row_data(reply_for(post, 0, 0, 1))).toBe(true);
         expect(on_change).toHaveBeenCalledTimes(1);
-        expect(loader.get_row(5)?.[1]?.raw).toBe('r5c1');
+        expect(loader.get_row(5)?.cell(1)?.raw).toBe('r5c1');
         // Already cached: a repeat ensure must not post again.
         loader.ensure_rows(0, 10);
         expect(post).toHaveBeenCalledTimes(1);
@@ -169,7 +209,7 @@ describe('RowLoader', () => {
             [42, 7, 99],
         );
         expect(loader.on_row_data(reply)).toBe(true);
-        expect(loader.get_row(1)?.[0]?.raw).toBe('r1c0');
+        expect(loader.get_row(1)?.cell(0)?.raw).toBe('r1c0');
         expect(loader.get_source_row(0)).toBe(42);
         expect(loader.get_source_row(1)).toBe(7);
         expect(loader.get_source_row(2)).toBe(99);
@@ -209,7 +249,7 @@ describe('RowLoader', () => {
             // A blank cell and an absent cell must both read as '' when resident:
             // that is exactly get_cell_raw's contract, which the source reader
             // mirrors so `undefined` keeps meaning "unknown, never a conflict".
-            reply.rows = [[cell(''), null], [cell('x'), cell('y')]];
+            reply.rows = pack_row_page([[cell(''), null], [cell('x'), cell('y')]]);
             expect(loader.on_row_data(reply)).toBe(true);
 
             expect(loader.get_cell_raw_for_source(42, 0)).toBe('');
@@ -372,6 +412,28 @@ describe('RowLoader', () => {
         expect(loader.get_row(0)).toBeDefined();
         expect(loader.get_source_row(0)).toBe(10);
         expect(on_change).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects a damaged page without consuming the request', () => {
+        const post = vi.fn();
+        const on_change = vi.fn();
+        const loader = new RowLoader(post, on_change);
+        loader.configure(0, 1000, 1);
+        loader.ensure_rows(0, 10);
+        const whole = row_data(0, 0, 1, last_request(post).requestId, 3);
+        const { raw } = whole.rows;
+
+        // Text cut short would shift every later cell's.
+        const cut = { ...whole, rows: { ...whole.rows, raw: { ...raw, texts: [raw.texts[0].slice(0, -1)] } } };
+        expect(loader.on_row_data(cut)).toBe(false);
+        expect(loader.on_row_data({ ...whole, rows: undefined } as never)).toBe(false);
+        expect(loader.on_row_data({ ...whole, rows: make_page(0, 3) } as never)).toBe(false);
+        expect(loader.get_row(0)).toBeUndefined();
+        expect(loader.has_source_row(0)).toBe(false);
+        expect(on_change).not.toHaveBeenCalled();
+
+        expect(loader.on_row_data(whole)).toBe(true);
+        expect(loader.get_row(2)?.cell(1)?.raw).toBe('r2c1');
     });
 
     it('rejects malformed source-row identities without consuming the request', () => {
@@ -638,7 +700,7 @@ describe('RowLoader', () => {
             loader.on_row_data(reply_for(post, 0, 0, 1));
             const sample = loader.sample_loaded_rows(5);
             expect(sample.length).toBe(5);
-            expect(sample[0]?.cells[0]?.raw).toBe('r0c0');
+            expect(sample[0]?.cells.cell(0)?.raw).toBe('r0c0');
             // Each row carries the source row it shows, for measuring its edits.
             expect(sample.map((row) => row.source_row)).toEqual([0, 1, 2, 3, 4]);
         });

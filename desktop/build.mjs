@@ -46,10 +46,11 @@ await mkdir(out_dir, { recursive: true });
 await build({
     ...node_common,
     entryNames: '[name]',
-    // The XLSX write worker is loaded by path from main.js's directory
-    // (desktop/main/xlsx-workbook-writer.ts), so it must land beside it.
+    // The XLSX workers are loaded by path from main.js's directory
+    // (desktop/main/viewer-windows.ts), so they must land beside it.
     entryPoints: [
         join(desktop_dir, 'main', 'main.ts'),
+        join(repo_dir, 'src', 'xlsx-workbook-open-worker.ts'),
         join(repo_dir, 'src', 'xlsx-workbook-write-worker.ts'),
     ],
     define: {

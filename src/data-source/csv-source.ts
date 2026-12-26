@@ -1,10 +1,12 @@
 // src/data-source/csv-source.ts
+import { isUtf8 } from 'node:buffer';
 import type {
     ColumnWindow,
     DataSource,
     IndexedRows,
     RenderedCell,
     RowWindow,
+    StoredRows,
     WorkbookMeta,
 } from './interface';
 import { build_line_index, build_line_map, split_csv_rows, type LineIndex } from './line-index';
@@ -271,6 +273,22 @@ export class CsvDataSource implements DataSource {
                 }
                 return block;
             },
+        };
+    }
+
+    /**
+     * Undefined where equal bytes might not mean equal cells, or different
+     * ones different cells: bytes that are not UTF-8 all read as U+FFFD, and
+     * a quoted field that never closes holds the text's last line end.
+     */
+    stored_rows(sheet_index: number): StoredRows | undefined {
+        if (sheet_index !== 0 || this.endsInsideQuotedField || !isUtf8(this.buf)) return undefined;
+        return {
+            kind: 'text',
+            delimiter: this.delimiter,
+            bytes: this.buf,
+            row_start: (row) => this.index.offsetOf(row + this._dataStart),
+            row_end: (row) => this.index.endOffsetOf(row + this._dataStart),
         };
     }
 

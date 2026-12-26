@@ -236,7 +236,7 @@ describe('VS Code state database open failure', () => {
 
     it('leaves an unreadable database exactly where the user left it', async () => {
         const databasePath = vscode_state_database_path(storageDirectory);
-        // A file that is not a Frames database at all: the open must fail and
+        // A file that is not a Table Viewer database at all: the open must fail and
         // the bytes must still be exactly where the user left them afterwards.
         await fs.promises.writeFile(databasePath, 'not a database');
 

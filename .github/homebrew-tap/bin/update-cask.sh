@@ -81,4 +81,4 @@ grep -q "^  sha256 \"$SHA256\"$" "$WORK" \
   || { echo "ERROR: placeholder checksum remains" >&2; exit 1; }
 
 mv "$WORK" "$CASK"
-echo "Updated $CASK to Frames $VERSION ($SHA256)."
+echo "Updated $CASK to Table Viewer $VERSION ($SHA256)."

@@ -1,6 +1,7 @@
 // The desktop host hashes a file without holding it (`read_digest`); the shared
 // fake host has only `read_file`, so these open a file the desktop's way.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { page_cells } from './helpers/row-page';
 import { content_digest } from '../content-digest';
 import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
 import { disk, open_xlsx, type OpenXlsx } from './helpers/xlsx-viewer';
@@ -34,14 +35,14 @@ async function open(before_digest: (file: ReturnType<typeof disk>, call: number)
     return { file, read_file, read_digest, viewer };
 }
 
-async function first_cell(): Promise<string | undefined> {
+async function first_cell(): Promise<string | null | undefined> {
     await vi.waitFor(() => expect(viewer!.messages().some((message) => message.type === 'workbookSnapshot')).toBe(true));
     const requestId = `rows-${viewer!.messages().length}`;
     await viewer!.receive({
         type: 'requestRows', sheetIndex: 0, startRow: 0, count: 1, requestId, generation: viewer!.generation(),
     } as never);
     const reply = viewer!.messages().find((message) => message.type === 'rowData' && message.requestId === requestId);
-    return (reply as unknown as { rows: ({ raw: string } | null)[][] }).rows[0][0]?.raw;
+    return page_cells(reply!.rows)[0][0]?.raw;
 }
 
 describe('a host that can hash a file without reading it whole', () => {

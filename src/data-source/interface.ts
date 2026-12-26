@@ -41,7 +41,7 @@ export interface RenderedCell extends
     formatted: string;        // display text (== raw for CSV)
     /** Effective A1 formula, including the leading `=` used by the editor. */
     formula?: string;
-    /** The formula has no cached result that Frames can display. */
+    /** The formula has no cached result that Table Viewer can display. */
     formulaResultPending?: true;
     /** Underlying finite numeric scalar when display-safe `raw` is text. */
     numericRaw?: number;
@@ -77,6 +77,12 @@ export interface ColumnFilterMetadata {
 }
 
 /**
+ * Numbers in one flat list. A reader builds an array; a snapshot carries the
+ * same numbers as an `Int32Array` (see `with_packed_formula_lists`). Code that takes
+ * a worksheet's formula facts must work with both.
+ */
+export type PackedNumbers = readonly number[] | Int32Array;
+/**
  * Formula references packed seven numbers at a time on the worksheet that owns
  * the formula:
  * `[formulaRow, formulaColumn, sourceSheetIndex,
@@ -84,7 +90,7 @@ export interface ColumnFilterMetadata {
  * Coordinates use canonical physical source space. One flat array per sheet
  * avoids an object or inner-array allocation for every reference.
  */
-export type PackedFormulaDependencies = readonly number[];
+export type PackedFormulaDependencies = PackedNumbers;
 /**
  * Header Row references use an interned name table plus records packed five
  * numbers at a time: `[formulaRow, formulaColumn, sourceSheetIndex,
@@ -92,15 +98,15 @@ export type PackedFormulaDependencies = readonly number[];
  */
 export interface PackedStructuredFormulaReferences {
     readonly names: readonly string[];
-    readonly references: readonly number[];
+    readonly references: PackedNumbers;
 }
 /**
  * All formula coordinates, packed `[row, column]` in strictly increasing
  * row-major order. Pairs are unique; graph compilation validates this seam.
  */
-export type PackedFormulaCells = readonly number[];
+export type PackedFormulaCells = PackedNumbers;
 /** Formula cells with no trustworthy cached result, packed `[row, column]`. */
-export type PackedPendingFormulaCells = readonly number[];
+export type PackedPendingFormulaCells = PackedNumbers;
 
 export interface RowWindow {
     startRow: number;                 // 0-based, absolute
@@ -211,7 +217,7 @@ export interface SheetMeta {
      * ordinary record, so they never refuse a workbook or a save.
      */
     optionalFormulaDependencies?: PackedFormulaDependencies;
-    formulaCache?: import('../xlsx-formula-cache').FormulaCacheDependencies;
+    formulaCache?: import('../xlsx-formula-cache').FormulaCacheFacts;
     structuredFormulaReferences?: PackedStructuredFormulaReferences;
     /** Every formula coordinate, including formulas with no references. */
     formulaCells?: PackedFormulaCells;
@@ -246,6 +252,61 @@ export interface WorkbookMeta {
     sheets: SheetMeta[];
     hasFormatting: boolean;
 }
+
+/**
+ * A sheet's rows as its source stores them, which Compare hashes and compares
+ * without an object for every cell. They say what the raw cells say: two cells
+ * are equal here exactly when `cells_exactly_equal` finds their raw cells equal.
+ */
+export type StoredRows = StoredTextRows | StoredTableRows;
+
+/** Rows of a delimited text: valid UTF-8, with every quoted field closed. */
+export interface StoredTextRows {
+    readonly kind: 'text';
+    readonly delimiter: string;
+    readonly bytes: Uint8Array;
+    /** Where a row's bytes begin and end, its line end included. */
+    row_start(row: number): number;
+    row_end(row: number): number;
+}
+
+/** Rows of a table whose columns each hold one kind of value. */
+export interface StoredTableRows {
+    readonly kind: 'table';
+    readonly column_kinds: readonly StoredColumn['kind'][];
+    /**
+     * Every column of rows [start, start + count), in parts and in no set
+     * order. The caller may wait between parts; a source closed meanwhile
+     * throws an `AbortError`. A value a raw read would refuse fails here too.
+     */
+    parts(start: number, count: number): Generator<StoredColumnPart, void>;
+}
+
+export interface StoredColumnPart {
+    /** The column's index in the sheet. */
+    readonly column: number;
+    readonly values: StoredColumn;
+    /** The row of the first value, counted from the first row asked for. */
+    readonly at: number;
+    readonly count: number;
+}
+
+/** `missing[i]` is a missing value's code (1 for `.`, 2 to 27 for `.a` to `.z`), or 0. */
+export type StoredColumn =
+    | { readonly kind: 'number'; readonly values: Float64Array; readonly missing: Uint8Array }
+    | {
+        readonly kind: 'bigint';
+        readonly values: BigInt64Array | BigUint64Array;
+        readonly missing: Uint8Array;
+    }
+    | {
+        readonly kind: 'text';
+        /** Row `i` holds `values[i]`, or `values[codes[i]]` when there are codes. */
+        readonly values: readonly (string | Uint8Array)[];
+        readonly codes?: Uint32Array;
+        /** 1 where the value is null, which is not an empty string. */
+        readonly nulls?: Uint8Array;
+    };
 
 export interface DataSource {
     /** Workbook structure only — no cell data. Cheap; safe to call repeatedly. */
@@ -303,6 +364,17 @@ export interface DataSource {
         sheet_index: number,
         row_indices: ArrayLike<number>,
     ): IndexedRows;
+    /**
+     * `read_rows_indexed` of rows wanted now with rows likely wanted next, by
+     * a source that reads many scattered rows in little more time than a few.
+     * Undefined when they could not all be read, or when their text passes
+     * `max_text_bytes`: the rows wanted now are then read by themselves.
+     */
+    read_rows_ahead?(
+        sheet_index: number,
+        row_indices: ArrayLike<number>,
+        max_text_bytes: number,
+    ): IndexedRows | undefined;
     /** Cancellable arbitrary-row rendered read for sources whose formatting may
      * lazily traverse large backing sections. Bounded sources may omit it. */
     read_rows_indexed_async?(
@@ -364,6 +436,9 @@ export interface DataSource {
         column_indices: readonly number[],
         is_cancelled: () => boolean,
     ): Promise<IndexedRawColumns>;
+    /** The sheet's rows as they are stored (see `StoredRows`). Undefined, or
+     * absent, for a sheet that Compare must read as raw cells. */
+    stored_rows?(sheet_index: number): StoredRows | undefined;
     /** Optional source semantics used by filter analysis. This must not change
      * raw identity: labels are display-only and category codes remain raw keys. */
     column_filter_metadata?(
