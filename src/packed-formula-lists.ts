@@ -5,41 +5,53 @@ type ListFields<Facts> = {
     [Field in keyof Facts]-?: Exclude<Facts[Field], undefined> extends PackedNumbers ? Field : never;
 }[keyof Facts];
 
-const packed_copies = new WeakMap<readonly number[], Int32Array>();
+/** What to put in place of each list. */
+type Convert = (list: PackedNumbers) => PackedNumbers;
 
-function packed(list: PackedNumbers): PackedNumbers {
-    if (list instanceof Int32Array) return list;
-    const known = packed_copies.get(list);
-    if (known !== undefined) return known;
-    const copy = Int32Array.from(list);
-    // Every number is a row, a column, an index or a flag. A list that holds
-    // anything else goes as it is, for its reader to refuse.
-    if (copy.some((value, index) => value !== list[index])) return list;
-    packed_copies.set(list, copy);
-    return copy;
+/** Each list's copy, or null for one that has to stay as it is. */
+const packed_copies = new WeakMap<readonly number[], Int32Array | null>();
+
+/**
+ * Pack `lists` into one buffer. VS Code sends each buffer of a message on its
+ * own, and a message with more than about 250 does not arrive whole: with a
+ * buffer for each list, that was a workbook of 64 worksheets with formulas.
+ */
+function pack(lists: readonly (readonly number[])[]): void {
+    const copies = lists.map((list) => packed_copies.get(list));
+    const buffers = new Set(copies.flatMap((copy) => copy ? [copy.buffer] : []));
+    if (buffers.size <= 1 && !copies.includes(undefined)) return;
+    const all = new Int32Array(lists.reduce((total, { length }) => total + length, 0));
+    let end = 0;
+    for (const list of lists) {
+        const copy = all.subarray(end, end += list.length);
+        copy.set(list);
+        // Every number is a row, a column, an index or a flag. A list that holds
+        // anything else goes as it is, for its reader to refuse.
+        packed_copies.set(list, copy.some((value, index) => value !== list[index]) ? null : copy);
+    }
 }
 
-function with_packed<Facts extends object>(facts: Facts, ...fields: ListFields<Facts>[]): Facts {
+function with_packed<Facts extends object>(convert: Convert, facts: Facts, ...fields: ListFields<Facts>[]): Facts {
     const copy = { ...facts };
     for (const field of fields) {
         const list = facts[field] as PackedNumbers | undefined;
-        if (list !== undefined) copy[field] = packed(list) as Facts[typeof field];
+        if (list !== undefined) copy[field] = convert(list) as Facts[typeof field];
     }
     return copy;
 }
 
-function sheet_with_packed_lists(sheet: SheetMeta): SheetMeta {
+function sheet_with_lists(convert: Convert, sheet: SheetMeta): SheetMeta {
     const { structuredFormulaReferences: structured, formulaCache: cache } = sheet;
     return {
-        ...with_packed(sheet, 'formulaCells', 'pendingFormulaCells', 'formulaDependencies', 'optionalFormulaDependencies'),
-        ...(structured === undefined ? {} : { structuredFormulaReferences: with_packed(structured, 'references') }),
+        ...with_packed(convert, sheet, 'formulaCells', 'pendingFormulaCells', 'formulaDependencies', 'optionalFormulaDependencies'),
+        ...(structured === undefined ? {} : { structuredFormulaReferences: with_packed(convert, structured, 'references') }),
         ...(cache === undefined ? {} : {
             formulaCache: {
-                ...with_packed(cache, 'onEdit', 'superseded', 'ranges', 'groupInputs'),
+                ...with_packed(convert, cache, 'onEdit', 'superseded', 'ranges', 'groupInputs'),
                 ...(cache.names === undefined ? {} : {
-                    names: with_packed(cache.names, 'sources', 'aliases', 'readers', 'onEdit'),
+                    names: with_packed(convert, cache.names, 'sources', 'aliases', 'readers', 'onEdit'),
                 }),
-                ...(cache.layout === undefined ? {} : { layout: with_packed(cache.layout, 'readers') }),
+                ...(cache.layout === undefined ? {} : { layout: with_packed(convert, cache.layout, 'readers') }),
             },
         }),
     };
@@ -53,5 +65,15 @@ function sheet_with_packed_lists(sheet: SheetMeta): SheetMeta {
  * of memory.
  */
 export function with_packed_formula_lists(meta: WorkbookMeta): WorkbookMeta {
-    return { ...meta, sheets: meta.sheets.map(sheet_with_packed_lists) };
+    const with_lists = (convert: Convert) => meta.sheets.map((sheet) => sheet_with_lists(convert, sheet));
+    const lists = new Set<readonly number[]>();
+    with_lists((list) => {
+        if (!(list instanceof Int32Array)) lists.add(list);
+        return list;
+    });
+    pack([...lists]);
+    return {
+        ...meta,
+        sheets: with_lists((list) => list instanceof Int32Array ? list : packed_copies.get(list) ?? list),
+    };
 }

@@ -105,6 +105,31 @@ describe('formula lists in a snapshot', () => {
         expect(visits(20_000)).toBe(visits(20));
     });
 
+    it('converts the lists of a source once', () => {
+        const source = many_formulas(3);
+        source.meta().sheets[0].pendingFormulaCells = [0, 0.5];
+        const [first] = with_packed_formula_lists(source.meta()).sheets;
+        const [again] = with_packed_formula_lists({ ...source.meta() }).sheets;
+        expect(first.formulaCells).toBeInstanceOf(Int32Array);
+        expect(again.formulaCells).toBe(first.formulaCells);
+        expect(again.formulaDependencies).toBe(first.formulaDependencies);
+    });
+
+    it('sends one buffer however many worksheets there are, some of them new', () => {
+        const buffers = (value: unknown, found = new Set<unknown>()): Set<unknown> => {
+            if (ArrayBuffer.isView(value)) found.add(value.buffer);
+            else if (value !== null && typeof value === 'object') for (const entry of Object.values(value)) buffers(entry, found);
+            return found;
+        };
+        const sheets = Array.from({ length: 64 }, (_, index) => many_formulas(index + 1).meta().sheets[0]);
+        // Two of them were delivered before, each in a buffer of its own.
+        for (const sheet of sheets.slice(0, 2)) with_packed_formula_lists({ hasFormatting: false, sheets: [sheet] });
+        const meta: WorkbookMeta = { hasFormatting: false, sheets };
+        const core = core_of({ meta: () => meta, read_rows: (_sheet, startRow) => ({ startRow, rows: [] }), close: () => {} });
+        expect(buffers(core.snapshot_material()).size).toBe(1);
+        expect(unpacked(delivered(core))).toEqual(sheets);
+    });
+
     it('gives each delivery lists of its own', () => {
         const source = many_formulas(3);
         const core = core_of(source);
