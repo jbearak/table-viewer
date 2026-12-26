@@ -97,7 +97,9 @@ export class ParquetFileReads {
         this.spare = 0;
         if (this.map === undefined) return;
         const needed: ByteRange[] = [];
+        let column_count = 0;
         for (const { columns, rows } of reads) {
+            column_count += columns.length;
             for (const column of columns) {
                 for (const range of this.map.ranges(column, rows)) {
                     // A larger page is read for the reader alone (see `read`).
@@ -107,7 +109,12 @@ export class ParquetFileReads {
             }
         }
         needed.sort((a, b) => a.start - b.start);
-        this.planned = joined(needed);
+        const bytes = needed.reduce((sum, { start, end }) => sum + end - start, 0);
+        // The reader goes from column to column for each run of rows. When not
+        // all of it can be kept until used, what each column has read ahead must.
+        this.planned = joined(needed, bytes <= PARQUET_READ_BYTES
+            ? PARQUET_READ_BYTES
+            : Math.min(PARQUET_READ_BYTES, PARQUET_HELD_BYTES / (2 * column_count)));
     }
 
     /** Fill `into` from `offset` of the file: what the reader calls for every byte it uses. */
@@ -191,10 +198,10 @@ export class ParquetFileReads {
 
 /**
  * `ranges` (by start) joined into reads: the next one is joined while the
- * read stays within `PARQUET_READ_BYTES` and wastes at most `MAX_WASTE` of
- * what it needs.
+ * read stays within `most` bytes and wastes at most `MAX_WASTE` of what it
+ * needs.
  */
-function joined(ranges: readonly ByteRange[]): ByteRange[] {
+function joined(ranges: readonly ByteRange[], most: number): ByteRange[] {
     const reads: { start: number; end: number }[] = [];
     let needed = 0;
     for (const { start, end } of ranges) {
@@ -203,7 +210,7 @@ function joined(ranges: readonly ByteRange[]): ByteRange[] {
         if (last !== undefined && end <= last.end) continue;
         const more = end - Math.max(start, last?.end ?? start);
         if (
-            last !== undefined && end - last.start <= PARQUET_READ_BYTES
+            last !== undefined && end - last.start <= most
             && end - last.start <= (needed + more) * (1 + MAX_WASTE)
         ) {
             last.end = end;

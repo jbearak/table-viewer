@@ -104,6 +104,14 @@ class CompactReader {
     }
 }
 
+/**
+ * Pages kept in memory once read from the index, counting each chunk as
+ * `CHUNK_COST` more. Past this all are read again as they are asked for: a
+ * file can have tens of thousands of chunks.
+ */
+const MAX_KEPT_PAGES = 1 << 16;
+const CHUNK_COST = 16;
+
 /** One column chunk's data pages: page `p` is bytes `starts[p]` to `ends[p]`, from row `rows[p]` of its row group. */
 interface ChunkPages {
     readonly starts: readonly number[];
@@ -118,7 +126,7 @@ interface Chunk {
     /** Whether every data page needs the dictionary page, as far as the footer says. */
     readonly all_dictionary: boolean;
     readonly index: ByteRange;
-    /** Its page index, once read; null when it has none. */
+    /** Its page index, while kept; null when it has none. */
     pages?: ChunkPages | null;
 }
 
@@ -211,7 +219,9 @@ function read_offset_index(bytes: Uint8Array): ChunkPages | null {
         });
         return true;
     });
-    return in_order && pages.starts.length > 0 ? pages : null;
+    if (!in_order || pages.starts.length === 0) return null;
+    // Copied to their own length: a pushed array keeps room to grow.
+    return { starts: pages.starts.slice(), ends: pages.ends.slice(), rows: pages.rows.slice() };
 }
 
 /** Each top-level column's first leaf column, from the child counts of the schema's depth-first list. */
@@ -232,6 +242,10 @@ function first_leaves(children: readonly number[]): number[] {
 }
 
 export class ParquetPageMap {
+    /** The chunks with pages kept, and what they count (see `MAX_KEPT_PAGES`). */
+    private kept: Chunk[] = [];
+    private kept_pages = 0;
+
     private constructor(
         /** The first leaf column of each of the file's columns, as the reader counts them. */
         private readonly leaves: readonly number[],
@@ -296,7 +310,16 @@ export class ParquetPageMap {
         } catch (error) {
             if (!(error instanceof RangeError)) throw error;
         }
-        return chunk.pages;
+        const { pages } = chunk;
+        if (pages === null) return null;
+        this.kept_pages += pages.starts.length + CHUNK_COST;
+        if (this.kept_pages > MAX_KEPT_PAGES) {
+            for (const other of this.kept) other.pages = undefined;
+            this.kept = [];
+            this.kept_pages = pages.starts.length + CHUNK_COST;
+        }
+        this.kept.push(chunk);
+        return pages;
     }
 
     /**

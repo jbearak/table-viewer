@@ -851,7 +851,10 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         const labels = columns.map((column) => this.labels_of(column));
         const block_start = Math.floor(start / this.block_rows) * this.block_rows;
         this.checked_once(() => {
-            for (const { first, part } of this.parts(columns, block_start, this.block_rows)) {
+            const [from_row, row_count] = this.reads === undefined || this.keeps_block(columns, block_start)
+                ? [block_start, this.block_rows]
+                : [start, count];
+            for (const { first, part } of this.parts(columns, from_row, row_count)) {
                 this.read_window(start, count, part, (k, column, from, at, n) => {
                     bytes += this.render_column(
                         rows, first + k, part[k], labels[first + k], column, from, at, n, start,
@@ -896,6 +899,25 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
             }
         }
         yield { first, part: columns.slice(first) };
+    }
+
+    /**
+     * Whether the block from `block_start` can be kept with all of `columns`,
+     * remembering when it cannot. Asked before they are read in parts: a part
+     * that fits alone would be read for the whole block, not only the window.
+     */
+    private keeps_block(columns: readonly number[], block_start: number): boolean {
+        if (this.oversized_block === block_start) return false;
+        const block = this.block?.start === block_start ? this.block : undefined;
+        const count = Math.min(this.block_rows, this.nobs - block_start);
+        const plan = this.plan_reads(
+            columns.filter((column) => block?.columns.has(column) !== true && block?.alone.has(column) !== true),
+            block_start, block_start + count, PARQUET_BLOCK_BUDGET - (block?.bytes ?? 0), true,
+        );
+        if (!plan.overflow && !plan.batches.some((batch) => this.any_unreadable(batch, block_start, count))) return true;
+        this.block = undefined;
+        this.oversized_block = block_start;
+        return false;
     }
 
     /** Tell `reads` which rows of which columns are read next. */
