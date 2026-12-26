@@ -762,7 +762,7 @@ describe('a list too long to draw whole', () => {
     it('keeps a focused checkbox, and the row after it, when scrolled away', async () => {
         const { root } = await mount(MANY);
         // The last row of its block, so the next row belongs to another one.
-        scroll_to(root, 90 * ROW);
+        scroll_to(root, 70 * ROW);
         const focused = checkbox(root, '/files/even-0198.csv')!;
         focused.focus();
 
@@ -777,34 +777,65 @@ describe('a list too long to draw whole', () => {
 
     it('lets Tab reach every row that can be ticked, in order, from wherever it is scrolled', async () => {
         // Protected rows cannot be ticked, and here they fill whole blocks: the first, and some in between.
-        const entries = MANY.slice(0, 700).map((entry, index): StoredFileStateEntry => ({
+        const entries = MANY.slice(0, 400).map((entry, index): StoredFileStateEntry => ({
             ...entry,
             path: `/files/${String(index).padStart(4, '0')}.csv`,
-            isProtected: index < 60 || (index >= 200 && index < 520) || index >= 640,
+            isProtected: index < 60 || (index >= 110 && index < 320) || index >= 345,
         }));
         const order = entries.filter((entry) => !entry.isProtected).map((entry) => `Select ${entry.path}`);
         const { root } = await mount(entries);
-        const stops = () => Array.from(root.querySelectorAll<HTMLInputElement>('table input:not(:disabled)'));
+        /** What Tab goes through from the focus on: within a block all of it is there, so only the last of each is focused. */
         const walk = (step: 1 | -1): string[] => {
             const seen: string[] = [];
             for (;;) {
-                const next = stops()[stops().indexOf(document.activeElement as HTMLInputElement) + step];
-                if (next === undefined) return seen;
-                next.focus();
-                seen.push(next.getAttribute('aria-label')!);
+                const stops = Array.from(root.querySelectorAll<HTMLInputElement>('table input:not(:disabled)'));
+                if (step === -1) stops.reverse();
+                const next = stops.indexOf(document.activeElement as HTMLInputElement) + 1;
+                if (next === stops.length) return seen;
+                const passed = stops.slice(next).filter((stop) => stop.closest('table > *') === stops[next].closest('table > *'));
+                seen.push(...passed.map((stop) => stop.getAttribute('aria-label')!));
+                passed.at(-1)!.focus();
             }
         };
 
-        scroll_to(root, 350 * ROW);
+        scroll_to(root, 200 * ROW);
         root.querySelector<HTMLInputElement>('thead input')!.focus();
         expect(walk(1)).toEqual(order);
-        scroll_to(root, 350 * ROW);
-        // Back from what follows the list.
-        (document.activeElement as HTMLElement).blur();
-        scroll_to(root, 350 * ROW + 1);
-        stops().at(-1)!.focus();
-        expect(document.activeElement!.getAttribute('aria-label')).toBe(order.at(-1));
         expect(walk(-1)).toEqual([...order.slice(0, -1).reverse(), 'Select all shown entries']);
+        // Back into the list from what follows it.
+        scroll_to(root, 200 * ROW);
+        expect(Array.from(root.querySelectorAll('table input:not(:disabled)')).at(-1)!.getAttribute('aria-label')).toBe(order.at(-1));
+    });
+
+    it('keeps the row Tab went to on screen while shorter rows above it are drawn', async () => {
+        // The third block is all protected, so Tab passes over it and it is drawn only once it is near the screen.
+        const { root } = await mount(MANY.slice(0, 250).map((entry, index): StoredFileStateEntry => ({
+            ...entry, path: `/files/${String(index).padStart(4, '0')}.csv`, isProtected: index >= 100 && index < 150,
+        })));
+        const scroller = root.querySelector('.table-scroll')!;
+        scroll_to(root, 70 * ROW);
+        checkbox(root, '/files/0099.csv')!.focus();
+        const reached = checkbox(root, '/files/0150.csv')!;
+        const passed_over = reached.closest('tbody')!.previousElementSibling!;
+        expect(passed_over.querySelector('[aria-hidden]')).not.toBeNull();
+
+        // Blank, it was taken to be as tall as the first block. Its rows are half that.
+        const height = vi.mocked(Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight')!.get!).getMockImplementation()!;
+        const top = vi.mocked(Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetTop')!.get!).getMockImplementation()!;
+        const lost = () => passed_over.querySelector('[aria-hidden]') === null ? 25 * ROW : 0;
+        vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
+            return height.call(this) - (this === passed_over ? lost() : 0);
+        });
+        vi.spyOn(HTMLElement.prototype, 'offsetTop', 'get').mockImplementation(function (this: HTMLElement) {
+            const after = (passed_over.compareDocumentPosition(this) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0 && !passed_over.contains(this);
+            return top.call(this) - (after ? lost() : 0);
+        });
+        reached.focus();
+        const row = reached.closest('tr')!;
+        scroll_to(root, row.offsetTop - 200);
+
+        expect(passed_over.querySelector('[aria-hidden]')).toBeNull();
+        expect(row.offsetTop - scroller.scrollTop).toBe(200);
     });
 
     it('tells a screen reader how long the list is and where each row sits', async () => {

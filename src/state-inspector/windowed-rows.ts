@@ -98,9 +98,33 @@ export function windowed_rows(
         }));
     }
 
+    /**
+     * What is on screen now and is to stay where it is there: the row with the
+     * focus, else the first row drawn, else the blank block at the top.
+     */
+    function held_in_place(): HTMLElement | undefined {
+        const bottom = scroller.scrollTop + scroller.clientHeight;
+        const shown = (part: HTMLElement): boolean =>
+            part.offsetTop < bottom && part.offsetTop + part.offsetHeight > scroller.scrollTop;
+        const focused = document.activeElement?.closest('tr');
+        if (focused && blocks.some(({ body }) => body.contains(focused)) && shown(focused)) return focused;
+        const visible = blocks.filter(({ body }) => shown(body));
+        const first_drawn = visible.find((block) => block.drawn);
+        return first_drawn === undefined ? visible[0]?.body : Array.from(first_drawn.body.rows).find(shown);
+    }
+
     function draw(): void {
         const at_end = scroller.scrollTop > 0
             && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1;
+        const held = held_in_place();
+        const held_at = held === undefined ? 0 : held.offsetTop - scroller.scrollTop;
+        const hold = (): void => {
+            if (held === undefined) return;
+            // Rows taller than their estimate would otherwise push the last one
+            // out of view for someone who pressed End.
+            const top = at_end ? scroller.scrollHeight - scroller.clientHeight : held.offsetTop - held_at;
+            if (Math.abs(scroller.scrollTop - top) >= 1) scroller.scrollTop = top;
+        };
         let near = near_blocks();
         // Repeated because rows shorter than their estimate leave room for the
         // next block. It ends because it only ever adds rows.
@@ -108,9 +132,7 @@ export function windowed_rows(
             const missing = [...near].filter((block) => !block.drawn);
             if (missing.length === 0) break;
             missing.forEach(draw_block);
-            // Rows taller than their estimate would otherwise push the last one
-            // out of view for someone who pressed End.
-            if (at_end) scroller.scrollTop = scroller.scrollHeight;
+            hold();
             near = near_blocks();
         }
         // Every height is read before any is written, so this costs one layout.

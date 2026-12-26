@@ -159,7 +159,8 @@ button.chip[aria-pressed="true"] {
 .review-bar[hidden] { display: none; }
 .review-summary { font-variant-numeric: tabular-nums; }
 
-.table-scroll { flex: 1 1 auto; overflow: auto; }
+/* windowed-rows.ts keeps the rows in place itself: the browser would hold on to a blank block. */
+.table-scroll { flex: 1 1 auto; overflow: auto; overflow-anchor: none; }
 table { border-collapse: collapse; width: 100%; }
 th, td {
   text-align: left;
