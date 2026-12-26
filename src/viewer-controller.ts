@@ -15611,30 +15611,6 @@ export function attach_viewer(
     }
 
     const receive_webview_message = (msg: WebviewMessage): Promise<void> =>
-        digest_read !== undefined && (msg.type === 'applyCellHighlights' || msg.type === 'clearAllCellHighlights')
-            ? take_highlight_message(msg, digest_read.done)
-            : take_webview_message(msg);
-
-    /**
-     * A highlight is stored with the digest of the file whose rows it was made
-     * on, so it waits until that is known. If the window shows the same rows
-     * then, it does not matter that it was sent another snapshot of them.
-     */
-    async function take_highlight_message(
-        msg: Extract<WebviewMessage, { type: 'applyCellHighlights' | 'clearAllCellHighlights' }>,
-        digested: Promise<void>,
-    ): Promise<void> {
-        const shown = session.acknowledged_identity();
-        const was_current = shown !== undefined && same_snapshot_identity(msg.snapshotIdentity, shown);
-        const made_on = core;
-        await digested;
-        const now = session.acknowledged_identity();
-        await take_webview_message(
-            was_current && now !== undefined && core === made_on ? { ...msg, snapshotIdentity: now } : msg,
-        );
-    }
-
-    const take_webview_message = (msg: WebviewMessage): Promise<void> =>
         STATE_WRITE_MESSAGES.has(msg.type) && (is_undigested() || file_coordinator.digest_commit() !== undefined)
             ? file_coordinator.write_undigested(() => {
                 follow_other_windows();
@@ -16312,7 +16288,7 @@ export function attach_viewer(
                     await reject_highlight_command(
                         profile.previewMode === true
                             ? 'Cell highlights cannot be changed from a preview.'
-                            // It waited for the digest, which could not be read.
+                            // Stored with the digest of the file it is made on, which is not known yet.
                             : is_undigested()
                             ? 'Cells can be highlighted once Table Viewer has read the whole file, which can take minutes on a slow drive.'
                             : 'The workbook changed before the highlight request arrived.',

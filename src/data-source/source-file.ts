@@ -13,6 +13,8 @@ const QUIET_MS = 250;
 const FIRST_ROWS_MS = 5_000;
 /** How long a call of a digest is out before a drive that answers others since is taken to have lost it. */
 const LOST_CALL_MS = 30_000;
+/** A read this long after the call shows that the drive answers others. */
+const ANSWERS_OTHERS_MS = 1_000;
 
 const fstat = promisify(fs.fstat);
 
@@ -79,9 +81,22 @@ function name_revision({ dev, ino, size, mtimeMs, ctimeMs }: fs.Stats): string {
     return [dev, ino, size, mtimeMs, ctimeMs].join(':');
 }
 
-/** Rejects with a {@link SourceFileChangedError} unless the path still names the file opened at `revision`, unchanged. */
+/**
+ * Rejects with a {@link SourceFileChangedError} unless the path still names the
+ * file opened at `revision`, unchanged, and with another error when the drive
+ * does not say within `LOST_CALL_MS`.
+ */
 export async function assert_file_revision(file_path: string, revision: string, format: string): Promise<void> {
-    if (name_revision(await fs.promises.stat(file_path)) !== revision) throw new SourceFileChangedError(format);
+    const answered = new AbortController();
+    const late = sleep(LOST_CALL_MS, undefined, { signal: answered.signal, ref: false })
+        .then((): never => { throw new Error(`The drive of the ${format} file does not answer.`); });
+    late.catch(() => {});
+    try {
+        const stat = await Promise.race([fs.promises.stat(file_path), late]);
+        if (name_revision(stat) !== revision) throw new SourceFileChangedError(format);
+    } finally {
+        answered.abort();
+    }
 }
 
 /** Whether `error`, or an error it was raised for, is a {@link SourceFileChangedError}. */
@@ -269,8 +284,8 @@ export class SourceFile {
 
     /**
      * The answer of `call`, which uses the descriptor. Throws when the call is
-     * lost: still out after `LOST_CALL_MS` on a drive that since answered a
-     * read of rows, so that the digest ends and the next gets its turn. On a
+     * lost: still out after `LOST_CALL_MS` on a drive that answered a read of
+     * rows since, so that the digest ends and the next gets its turn. On a
      * drive that answers nothing it keeps its turn: another digest's call
      * would only hold one more of the few threads the process has for files.
      */
@@ -285,7 +300,10 @@ export class SourceFile {
         let watch: ReturnType<typeof setInterval> | undefined;
         const lost = new Promise<never>((_resolve, reject) => {
             watch = setInterval(() => {
-                if (this.drive.last_read - made_at < LOST_CALL_MS) return;
+                if (
+                    performance.now() - made_at < LOST_CALL_MS
+                    || this.drive.last_read - made_at < ANSWERS_OTHERS_MS
+                ) return;
                 reject(new Error(`A read of the ${this.format} file never came back.`));
             }, QUIET_MS);
         });

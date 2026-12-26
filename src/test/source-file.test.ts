@@ -232,6 +232,30 @@ describe('a digest read behind the rows', () => {
         expect(io.reads.some(({ fd }) => fd === b.fd)).toBe(false);
     });
 
+    it('gives up a read that never comes back also when the drive answered others soon after', async () => {
+        const [a, b] = [await open('a', content(1)), await open('b', content(2))];
+        vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+        const now = performance.now.bind(performance);
+        let later = 0;
+        vi.spyOn(performance, 'now').mockImplementation(() => now() + later);
+        const release = hold_reads();
+        const first = outcome(a.file.read_digest(never));
+        read_rows(a.file);
+        await vi.waitFor(() => expect(io.reads).toHaveLength(1), { timeout: 5_000 });
+        a.file.close();
+        io.hold = undefined;
+        // Nobody scrolls after that.
+        later = 5_000;
+        read_rows(b.file);
+        const second = b.file.read_digest(never);
+        later = 60_000;
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(await first).toBeInstanceOf(Error);
+        expect(await second).toBe(sha256(content(2)));
+        release();
+        await vi.waitFor(() => expect(io.closed).toContain(a.fd), { timeout: 5_000 });
+    });
+
     it('gives up a read that never comes back once the drive answers others, and only then', async () => {
         const [a, b] = [await open('a', content(1)), await open('b', content(2))];
         // The clock and what watches a read by it are the test's; the waits for the drive are not.

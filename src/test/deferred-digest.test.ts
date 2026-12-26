@@ -391,13 +391,12 @@ describe('a large file shown before its digest is read', () => {
         overwrite(file, second);
         const held = hold_digests();
         const viewer = await open(file, store);
-        const highlighted = choose(viewer, 'a highlight');
+        await choose(viewer, 'the place of its tabs');
         await viewer.read_digest(held[0]!);
-        await highlighted;
+        await viewer.digest_stored();
         await choose(viewer, 'a hidden column');
         expect(await viewer.state()).toMatchObject({
-            ...CHOICES['a column width']![1], ...CHOICES['a hidden column']![1],
-            cellHighlights: { sourceDigest: sha256(second), sheets: [{ cells: { '0:0': 'yellow' } }] },
+            ...CHOICES['a column width']![1], ...CHOICES['the place of its tabs']![1], ...CHOICES['a hidden column']![1],
         });
     });
 
@@ -491,36 +490,23 @@ describe('state written while the digest is read', () => {
     it.each([
         ['never seen before', false],
         ['opened before', true],
-    ])('keeps a highlight on a file %s waiting for its digest', async (_when, seen) => {
+    ])('says that a highlight on a file %s has to wait for its digest', async (_when, seen) => {
         const store = await new_store();
         const file = new_file(first);
         if (seen) await open_once(file, store);
         const held = hold_digests();
         const viewer = await open(file, store);
-        const highlighted = viewer.highlight();
-        // Rows and widths do not wait with it.
-        await choose(viewer, 'a column width');
-        expect(await viewer.id_of_row(3)).toBe('3');
-        expect(viewer.messages().filter(({ type }) => type === 'cellHighlightsChanged')).toEqual([]);
-        await viewer.read_digest(held[0]!);
-        const set = await highlighted;
-        expect(set.error).toBeUndefined();
-        expect(await viewer.state()).toMatchObject({ ...CHOICES['a highlight']![1], ...CHOICES['a column width']![1] });
-        // The window drops an answer that names another revision than its rows'.
-        expect(set.physicalRevision).toBe(viewer.shown().identity.sourceBasis.physicalRevision);
-    });
-
-    it('refuses a highlight when the digest it waited for cannot be read', async () => {
-        const store = await new_store();
-        const file = new_file(first);
-        await open_once(file, store);
-        const held = hold_digests();
-        const viewer = await open(file, store);
-        const highlighted = viewer.highlight();
-        vi.spyOn(SourceFile.prototype, 'read_digest').mockRejectedValue(new Error('drive gone'));
-        void held[0]!.release();
-        expect((await highlighted).error).toContain('once Table Viewer has read the whole file');
+        const refused = await viewer.highlight();
+        expect(refused.error).toContain('once Table Viewer has read the whole file');
         expect((await viewer.state()).cellHighlights).toBeUndefined();
+        await viewer.read_digest(held[0]!);
+        await viewer.digest_stored();
+        await vi.waitFor(async () => expect((await viewer.highlight()).error).toBeUndefined(), { timeout: 10_000 });
+        expect(await viewer.state()).toMatchObject(CHOICES['a highlight']![1]);
+        // The window drops an answer that names another revision than its rows'.
+        const { physicalRevision } = viewer.shown().identity.sourceBasis;
+        expect([refused.physicalRevision, (await viewer.highlight()).physicalRevision])
+            .toEqual([physicalRevision, physicalRevision]);
     });
 });
 
@@ -672,7 +658,7 @@ describe('two windows on one file', () => {
         const file = path.join(fs.mkdtempSync(path.join(directory, 'folder-')), 'rows', 'rows.dta');
         fs.mkdirSync(path.dirname(file));
         fs.symlinkSync(new_file(first), file);
-        const held = digested ? [] : hold_digests();
+        if (!digested) hold_digests();
         const a = await open(file, store);
         if (digested) {
             await a.id_of_row(0);
@@ -683,10 +669,8 @@ describe('two windows on one file', () => {
         const b = await open(file, store);
         expect(await b.id_of_row(0)).toBe('1000000');
         // The first window has not heard of the change, and shows the rows it had.
-        const highlighted = a.highlight();
+        expect((await a.highlight()).error).toBeDefined();
         await choose(a, 'a row height');
-        void held[0]?.release();
-        expect((await highlighted).error).toBeDefined();
         const { cellHighlights, rowHeights } = await a.state();
         expect({ cellHighlights, rowHeights }).toEqual({ cellHighlights: undefined, rowHeights: undefined });
     }));
@@ -784,9 +768,9 @@ describe('two windows on one file', () => {
         expect(await a.id_of_row(0)).toBe('0');
         name(second);
         const b = await open(file, store);
-        const highlighted = a.highlight();
-        void held[0]!.release();
-        expect((await highlighted).error).toBeDefined();
+        expect((await a.highlight()).error).toBeDefined();
+        await a.read_digest(held[0]!);
+        await vi.waitFor(() => expect(a.latest().sourceGeneration).toBe(2), { timeout: 10_000 });
         expect((await b.state()).cellHighlights).toBeUndefined();
     });
 
@@ -814,9 +798,8 @@ describe('two windows on one file', () => {
         expect(await b.id_of_row(0)).toBe('1000000');
         gate.resolve();
         const a = await opening;
-        const highlighted = a.highlight();
+        expect((await a.highlight()).error).toBeDefined();
         void held[0]!.release();
-        expect((await highlighted).error).toBeDefined();
         await vi.waitFor(() => expect(a.latest().sourceGeneration).toBe(2), { timeout: 10_000 });
         expect(await a.id_of_row(0)).toBe('1000000');
         expect((await b.state()).cellHighlights).toBeUndefined();
