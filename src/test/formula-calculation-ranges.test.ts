@@ -331,6 +331,25 @@ describe('formulas too deep for the native stack', () => {
         expect(cells_read()).toBeLessThan(length * 3);
     });
 
+    it('calculates a formula that fits a stack of its own, though it overflowed one it shared', () => {
+        let shown = 0;
+        for (const levels of [500, 550, 600, 650, 700]) {
+            const deep = `=${'('.repeat(levels)}1${')'.repeat(levels)}`;
+            const readers = Array.from({ length: 300 }, (_, index) => target(index, 1));
+            const calculated = (first: readonly FormulaCalculationAddress[], chain: (index: number) => Cell) => {
+                const rows = readers.map((_, index): Cell[] => [index === 127 ? deep : index < 127 ? chain(index) : null, '=A128+1']);
+                return values(calculate_workbook_formulas_bounded(workbook(rows).source, { edits: [], targets: [...first, ...readers] }));
+            };
+            const alone = calculated([], () => null);
+            // How deep fits depends on the machine; past that there is nothing to compare.
+            if (alone.length === 0) continue;
+            shown += 1;
+            // 127 formulas before it leave it less stack.
+            expect(calculated([target(0, 0)], (index) => `=A${index + 2}+1`)).toEqual(['128', ...alone]);
+        }
+        expect(shown).toBeGreaterThan(0);
+    });
+
     it("leaves what a deep chain used of a caller's budget used", async () => {
         const remaining = async (length: number): Promise<number> => {
             // Reading the amounts asks which array formulas write beside them, which the budget pays for.

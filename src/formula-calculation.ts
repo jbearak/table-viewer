@@ -726,7 +726,7 @@ export function* calculate_workbook_formula_steps(
     const visiting = new Set<string>();
     /** The cells of `visiting`, outermost first. */
     const unfinished: FormulaCalculationAddress[] = [];
-    /** Formulas that overflowed the native stack, and those that waited for them. */
+    /** Formulas that overflow the native stack even on a stack of their own, and those that read them. */
     const too_deep = new Set<string>();
     /** What is being evaluated inside one another on the current stack, and the cells read for it. */
     let nesting = 0;
@@ -1381,16 +1381,38 @@ export function* calculate_workbook_formula_steps(
      * innermost first, once the one it was waiting for has a value. A stack is
      * dropped only when many more have piled up on it, so a long chain costs
      * about twice its work, and wide rows cost theirs once.
+     *
+     * A formula that overflows the native stack runs again on one of its own:
+     * those before it on the stack may have left it too little. If it overflows
+     * that too, it and all that wait for it are noted, and no other target
+     * follows them again.
      */
     const evaluate_target = function* (target: FormulaCalculationAddress): Generator<void, Scalar, void> {
         const stacks = [{ root: target, steps: evaluate_cell(target), nesting: 0, cells: 0 }];
         while (true) {
             const stack = stacks[stacks.length - 1];
             ({ nesting, cells: held_cells } = stack);
-            const step = stack.steps.next();
+            let next: FormulaCalculationAddress;
+            let step: ReturnType<typeof stack.steps.next>;
+            try {
+                step = stack.steps.next();
+            } catch (error) {
+                const deepest = unfinished.pop();
+                if (max_nesting === Infinity || deepest === undefined || !is_stack_overflow(error)) throw error;
+                if (error === FORMULA_TOO_DEEP || address_key(deepest) === address_key(stack.root)) {
+                    for (const waiting of [...unfinished, deepest]) too_deep.add(address_key(waiting));
+                    throw FORMULA_TOO_DEEP;
+                }
+                outgrew_stack = true;
+                // Rebuilt, because the overflow can have come between the two.
+                visiting.clear();
+                for (const waiting of unfinished) visiting.add(address_key(waiting));
+                resume_at = address_key(deepest);
+                stacks.splice(0, stacks.length, { root: deepest, steps: evaluate_cell(deepest), nesting: 0, cells: 0 });
+                continue;
+            }
             stack.nesting = nesting;
             stack.cells = held_cells;
-            let next: FormulaCalculationAddress;
             if (!step.done) {
                 if (!step.value) {
                     yield;
@@ -1427,18 +1449,15 @@ export function* calculate_workbook_formula_steps(
                         ? calculated.error
                         : 'numeric error' };
             } catch (error) {
-                const waiting = unfinished.splice(0);
                 visiting.clear();
+                unfinished.length = 0;
                 resume_at = undefined;
                 if (error === CALCULATION_WORK_EXHAUSTED) return false;
                 if (!is_stack_overflow(error)) throw error;
                 // Overflowed the native stack, in one formula's parentheses or
                 // in a chain on a single stack: this target gets no result, so
                 // Save leaves its cache for Excel to recalculate, and the rest
-                // still calculate. Only finished cells were memoized. A chain on
-                // many stacks can be long, and every formula of it would follow
-                // it to the same end; on a single stack, a later one may fit.
-                if (max_nesting !== Infinity) for (const cell of waiting) too_deep.add(address_key(cell));
+                // still calculate. Only finished cells were memoized.
             }
             yield;
         }
