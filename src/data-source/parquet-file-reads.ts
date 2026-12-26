@@ -14,6 +14,13 @@ const STRETCH_BYTES = 8 * 1024;
  * the drive, as a share of those asked for.
  */
 const MAX_WASTE = 1 / 8;
+/**
+ * Bytes used from the first page of a read to its last, at most, when not all
+ * that is expected can be kept. The other reads made meanwhile bring in as
+ * many early, so this is under a quarter of `PARQUET_HELD_BYTES`: a page read
+ * early is still kept when it is used.
+ */
+const MAX_EARLY_BYTES = 3 * 1024 * 1024;
 /** How far one read goes past what was asked for in a file that does not say where its pages are. */
 const MAX_AHEAD_BYTES = 256 * 1024;
 /** Read first when a file opens: most footers and page indexes fit, as Arrow's readers assume. */
@@ -31,8 +38,15 @@ interface HeldRead extends ByteRange {
 }
 
 /** Bytes to read from the file at once. */
-interface PlannedRead extends ByteRange {
+interface PlannedRead {
+    readonly start: number;
+    end: number;
     made?: true;
+}
+
+/** A page to be read, used after `used_at` bytes of others. */
+interface PlannedPage extends ByteRange {
+    used_at: number;
 }
 
 /**
@@ -108,46 +122,28 @@ export class ParquetFileReads {
         this.planned = [];
         this.spare = 0;
         if (this.map === undefined) return;
-        const needed: (ByteRange & { readonly column: number })[] = [];
-        let column_count = 0;
+        const steps: PlannedPage[][] = [];
+        let bytes = 0;
+        let first_step = 0;
         for (const { columns, rows } of reads) {
-            column_count += columns.length;
             for (const column of columns) {
-                for (const range of this.map.ranges(column, rows)) {
+                for (const { start, end, step } of this.map.ranges(column, rows)) {
                     // A larger page is read for the reader alone (see `read`).
-                    if (range.end - range.start > PARQUET_READ_BYTES || range.end > this.size) continue;
-                    if (!this.holds(range)) needed.push({ ...range, column });
+                    if (end - start > PARQUET_READ_BYTES || end > this.size || this.holds({ start, end })) continue;
+                    (steps[first_step + step] ??= []).push({ start, end, used_at: 0 });
+                    bytes += end - start;
                 }
             }
+            first_step = steps.length;
+        }
+        const needed = steps.flat();
+        let used_at = 0;
+        for (const page of needed) {
+            page.used_at = used_at;
+            used_at += page.end - page.start;
         }
         needed.sort((a, b) => a.start - b.start);
-        const bytes = needed.reduce((sum, { start, end }) => sum + end - start, 0);
-        if (bytes <= PARQUET_READ_BYTES) {
-            this.planned = joined(needed, PARQUET_READ_BYTES);
-            return;
-        }
-        // The reader goes from column to column for each run of rows. When not
-        // all of it can be kept until used, what each column has read ahead must.
-        const most = Math.min(PARQUET_READ_BYTES, PARQUET_HELD_BYTES / (2 * column_count));
-        // Nor may a column's first pages, used with the first rows, come with
-        // the last ones of the column before it, used with the last.
-        const by_column = new Map<number, ByteRange[]>();
-        for (const range of needed) {
-            const ranges = by_column.get(range.column);
-            if (ranges === undefined) by_column.set(range.column, [range]);
-            else ranges.push(range);
-        }
-        const split = new Set<number>();
-        for (const [column, ranges] of by_column) if (joined(ranges, most).length > 1) split.add(column);
-        const together: ByteRange[][] = [];
-        let before: number | undefined;
-        for (const range of needed) {
-            if (range.column === before || (before !== undefined && !split.has(before) && !split.has(range.column))) {
-                together.at(-1)!.push(range);
-            } else together.push([range]);
-            before = range.column;
-        }
-        this.planned = together.flatMap((ranges) => joined(ranges, most));
+        this.planned = joined(needed, bytes <= PARQUET_READ_BYTES ? PARQUET_READ_BYTES : MAX_EARLY_BYTES);
     }
 
     /** Fill `into` from `offset` of the file: what the reader calls for every byte it uses. */
@@ -278,27 +274,34 @@ function last_before(ranges: readonly ByteRange[], offset: number): number {
 }
 
 /**
- * `ranges` (by start) joined into reads: the next one is joined while the
- * read stays within `most` bytes and wastes at most `MAX_WASTE` of what it
- * needs.
+ * `pages` (by start) joined into reads: the next one is joined while the read
+ * stays within `PARQUET_READ_BYTES`, wastes at most `MAX_WASTE` of what it
+ * needs, and at most `most_early` bytes are used from its first page to its last.
  */
-function joined(ranges: readonly ByteRange[], most: number): ByteRange[] {
-    const reads: { start: number; end: number }[] = [];
+function joined(pages: readonly PlannedPage[], most_early: number): PlannedRead[] {
+    const reads: PlannedRead[] = [];
     let needed = 0;
-    for (const { start, end } of ranges) {
+    // When the first and the last of the read's pages are used.
+    let from = 0;
+    let to = 0;
+    for (const { start, end, used_at } of pages) {
         const last = reads.at(-1);
         // One already in the read (a page two expected reads share).
         if (last !== undefined && end <= last.end) continue;
         const more = end - Math.max(start, last?.end ?? start);
         if (
-            last !== undefined && end - last.start <= most
+            last !== undefined && end - last.start <= PARQUET_READ_BYTES
             && end - last.start <= (needed + more) * (1 + MAX_WASTE)
+            && Math.max(to, used_at) - Math.min(from, used_at) <= most_early
         ) {
             last.end = end;
             needed += more;
+            from = Math.min(from, used_at);
+            to = Math.max(to, used_at);
         } else {
             reads.push({ start: Math.max(start, last?.end ?? start), end });
             needed = more;
+            from = to = used_at;
         }
     }
     return reads;

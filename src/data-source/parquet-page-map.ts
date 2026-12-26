@@ -13,6 +13,16 @@ export interface ByteRange {
     readonly end: number;
 }
 
+/** A page, or a chunk's dictionary. */
+export interface PageRange extends ByteRange {
+    /**
+     * When the reader first uses it: the reader takes one row group after
+     * another, in each one range of rows after another, and for each of those
+     * all of one column after another.
+     */
+    readonly step: number;
+}
+
 /** Rows [start, start + count) of the file. */
 export type RowRange = readonly [start: number, count: number];
 
@@ -328,10 +338,10 @@ export class ParquetPageMap {
      * surely use it. A chunk whose writer gave up on its dictionary part way
      * does not say from which page, so there only its first page counts on it.
      */
-    ranges(column: number, rows: readonly RowRange[]): ByteRange[] {
-        const ranges: ByteRange[] = [];
+    ranges(column: number, rows: readonly RowRange[]): PageRange[] {
+        const ranges: PageRange[] = [];
         let r = 0;
-        for (const group of this.groups) {
+        for (const [g, group] of this.groups.entries()) {
             while (r < rows.length && rows[r][0] + rows[r][1] <= group.first_row) r++;
             if (r === rows.length) break;
             if (rows[r][0] >= group.end_row) continue;
@@ -348,9 +358,9 @@ export class ParquetPageMap {
                     ranges.length === first && chunk.start > 0 && chunk.start < pages.starts[0]
                     && (p === 0 || chunk.all_dictionary)
                 ) {
-                    ranges.push({ start: chunk.start, end: pages.starts[0] });
+                    ranges.push({ start: chunk.start, end: pages.starts[0], step: g + k });
                 }
-                ranges.push({ start: pages.starts[p], end: pages.ends[p] });
+                ranges.push({ start: pages.starts[p], end: pages.ends[p], step: g + k });
             }
         }
         return ranges;

@@ -412,34 +412,58 @@ describe('ParquetFileReads', () => {
         }
     });
 
-    it('joins pages of two columns only when it reads all that either needs at once', () => {
+    describe('planning reads of pages used at different times', () => {
         const [kb, mb] = [1024, 1024 * 1024];
-        /** The planned reads for columns one after another in the file, each of these pages. */
-        const planned = (columns: readonly (readonly number[])[]) => {
-            const { reads, close } = without_index(64 * mb);
-            let at = 0;
-            const ranges = columns.map((pages) => pages.map((length) => ({ start: at, end: at += length })));
-            const inside = reads as unknown as { map: unknown; planned: { start: number; end: number }[] };
-            inside.map = { ranges: (column: number) => ranges[column] };
-            reads.expect([{ columns: columns.map((_pages, column) => column), rows: [[0, 1]] }]);
-            close();
-            // Every page is in one read, and none has a gap.
-            expect(inside.planned.reduce((sum, { start, end }) => sum + end - start, 0)).toBe(at);
-            return inside.planned.map(({ start, end }) => ranges.flatMap((of, column) => (
-                of.some((page) => page.start < end && page.end > start) ? [column] : []
-            )));
-        };
-        // A dictionary, used with the first rows, and pages, the last with the last rows.
-        const large = [128 * kb, mb, mb, 700 * kb];
-        const alone = planned(Array.from({ length: 8 }, () => large));
-        expect(alone.every((columns) => columns.length === 1)).toBe(true);
-        // Small columns between large ones still come together.
-        const small = [10 * kb, 20 * kb];
-        expect(planned([large, small, small, small, large, large, large])).toEqual(
-            expect.arrayContaining([[1, 2, 3]]),
-        );
-        // And all do when everything is kept.
-        expect(planned([small, small, [mb]])).toEqual([[0, 1, 2]]);
+        interface Column {
+            readonly page: number;
+            readonly pages: number;
+        }
+        /** One row group of these columns, of whose rows `runs` even ones are read: what is read of the file for it. */
+        function read_runs(columns: readonly Column[], runs: number) {
+            let at = 4;
+            const ranges = columns.map(({ page, pages }) => {
+                const start = at;
+                at += page * pages;
+                return Array.from({ length: Math.min(runs, pages) }, (_, i) => {
+                    const step = Math.ceil((i * runs) / Math.min(runs, pages));
+                    const first = start + page * Math.floor((step * pages) / runs);
+                    return { start: first, end: first + page, step };
+                });
+            });
+            const reads = new ParquetFileReads(-1, at + 64);
+            const read_file = vi.fn((_into: Uint8Array, _offset: number) => {});
+            Object.assign(reads, { read_file, map: { ranges: (column: number) => ranges[column] } });
+            reads.expect([{ columns: columns.map((_, column) => column), rows: [[0, 1]] }]);
+            for (let step = 0; step < runs; step++) {
+                for (const pages of ranges) {
+                    for (const page of pages) {
+                        // Only its length is read: the bytes are not looked at.
+                        if (page.step === step) reads.read(new Uint8Array(page.end - page.start), page.start);
+                    }
+                }
+            }
+            const sum = (lengths: number[]) => lengths.reduce((a, b) => a + b, 0);
+            return {
+                bytes: sum(read_file.mock.calls.map(([into]) => into.length)) / sum(ranges.flat().map(({ start, end }) => end - start)),
+                trips: read_file.mock.calls.length / ranges.flat().length,
+            };
+        }
+        const of = (count: number, column: Column) => Array.from({ length: count }, () => column);
+
+        it('does not read a page so early that it is gone when it is used', () => {
+            // The second pages of the first four are used after 24 MB of the others.
+            expect(read_runs([...of(4, { page: 450 * kb, pages: 2 }), ...of(4, { page: 770 * kb, pages: 16 })], 16).bytes).toBe(1);
+            // A column's last page lies next to the first of the column after it.
+            expect(read_runs(of(8, { page: mb, pages: 4 }), 4).bytes).toBe(1);
+        });
+
+        it('reads pages that lie together and are used one after another in one trip', () => {
+            // Small columns between large ones.
+            const mixed = [...of(8, { page: 20 * kb, pages: 1 }), { page: 2 * mb, pages: 12 }];
+            expect(read_runs([...mixed, ...mixed], 12)).toEqual({ bytes: 1, trips: 24 / 40 });
+            // Everything a screen needs.
+            expect(read_runs(of(8, { page: 700 * kb, pages: 1 }), 1)).toEqual({ bytes: 1, trips: 1 / 8 });
+        });
     });
 
     it('gives the bytes of the file for any mix of reads, planned or not', () => {
@@ -522,7 +546,7 @@ describe('ParquetPageMap', () => {
                     const asked = asked_for(content, [column], rows);
                     // All of it asked for; what it may leave out of a row group is a
                     // dictionary not every page needs.
-                    expect(asked, `${name} ${column}`).toEqual(expect.arrayContaining(planned));
+                    expect(asked, `${name} ${column}`).toEqual(expect.arrayContaining(planned.map(({ start, end }) => ({ start, end }))));
                     expect(asked.length - planned.length, `${name} ${column}`).toBeLessThanOrEqual(rowGroups.length);
                 }
             }
