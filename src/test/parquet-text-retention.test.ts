@@ -1,6 +1,6 @@
 import * as v8 from 'node:v8';
 import * as vm from 'node:vm';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { writeParquet } from 'dta-parser-1.1';
 import { CsvDataSource } from '../data-source/csv-source';
 import { ParquetDataSource } from '../data-source/parquet-source';
@@ -80,12 +80,15 @@ describe('a Parquet sheet paged down for heavy rows', () => {
         const row = Buffer.from(`first-column-text,needle,${'x'.repeat(50_000)}\n`);
         const source = new CsvDataSource(Buffer.alloc(count * row.length).fill(row), ',', count);
         const before = used();
+        // Answered at once, however long it takes.
+        const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
         const answer = await find_cells(source, undefined, {
             sheetIndex: 0, query: 'zz', locale: 'en-US', formatted: true, columns: [0, 1, 2], rowRuns: [0, 0, count],
             // The first cell of every row has an unsaved edit.
             changed: [0, 0, count - 1], pageRows: 20,
             from: { row: 0, column: 0 }, to: { row: count - 1, column: 2 }, direction: 1,
         }, () => false);
+        clock.mockRestore();
         expect(answer!.cells).toHaveLength(count);
         expect(used() - before).toBeLessThan(3_000_000);
         source.close();
@@ -102,11 +105,14 @@ describe('a Parquet sheet paged down for heavy rows', () => {
             kept.push(used());
             return read_rows(sheet, start, rows);
         };
+        // Answered at once, however long it takes.
+        const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
         const answer = await find_cells(source, undefined, {
             sheetIndex: 0, query: 'zz', locale: 'en-US', formatted: true, columns: [0, 1], rowRuns: [0, 0, count],
             changed: [0, 0, count - 1], pageRows: 20,
             from: { row: 0, column: 0 }, to: { row: count - 1, column: 1 }, direction: 1,
         }, () => false);
+        clock.mockRestore();
         expect(answer!.cells).toHaveLength(count);
         expect(kept.length).toBeGreaterThan(5);
         // The rows hold 50 MB of text; the last read before this one, 10 at most.
