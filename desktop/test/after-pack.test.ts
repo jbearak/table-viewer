@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
+const WORKERS = ['xlsx-workbook-open-worker.js', 'xlsx-workbook-write-worker.js'];
 const cleanup: string[] = [];
 afterEach(async () => {
     await Promise.all(cleanup.splice(0).map((path) => fs.rm(path, { recursive: true, force: true })));
@@ -31,7 +32,7 @@ async function fixture(machine: number) {
     helper.writeUInt32LE(512, 64 + 24 + 240 + 20);
     await fs.writeFile(join(resources, 'windows-portable-update-helper.exe'), helper);
     await fs.mkdir(join(resources, 'app', 'dist', 'desktop'), { recursive: true });
-    await fs.writeFile(join(resources, 'app', 'dist', 'desktop', 'xlsx-workbook-write-worker.js'), 'worker');
+    for (const worker of WORKERS) await fs.writeFile(join(resources, 'app', 'dist', 'desktop', worker), 'worker');
     return root;
 }
 
@@ -52,31 +53,33 @@ describe('desktop after-pack validation', () => {
         })).resolves.toBeUndefined();
     });
 
-    it('rejects an app without the XLSX write worker', async () => {
+    it.each(WORKERS)('rejects an app without %s', async (worker) => {
         const root = await fixture(0x8664);
-        await fs.rm(join(root, 'resources', 'app', 'dist', 'desktop', 'xlsx-workbook-write-worker.js'));
+        await fs.rm(join(root, 'resources', 'app', 'dist', 'desktop', worker));
         const { default: after_pack } = await load_after_pack();
         await expect(after_pack({
             electronPlatformName: 'win32', appOutDir: root, arch: 1,
             packager: { appInfo: { productFilename: 'Table Viewer' } },
-        })).rejects.toThrow('xlsx-workbook-write-worker.js');
+        })).rejects.toThrow(worker);
     });
 
-    it.each([
-        ['accepts', 'worker', undefined],
-        ['rejects an empty', '', 'xlsx-workbook-write-worker.js'],
-        ['rejects a missing', undefined, 'xlsx-workbook-write-worker.js'],
-    ] as const)('%s XLSX write worker inside app.asar', async (_name, worker, error) => {
+    it.each(WORKERS.flatMap((name) => [
+        ['accepts', name, 'worker', undefined],
+        ['rejects an empty', name, '', name],
+        ['rejects a missing', name, undefined, name],
+    ] as const))('%s %s inside app.asar', async (_name, name, worker, error) => {
         const root = await fixture(0x8664);
         const resources = join(root, 'resources');
         const app = join(resources, 'app');
         const files = [join(app, 'main.js')];
         await fs.writeFile(files[0]!, 'main');
-        const worker_path = join(app, 'dist', 'desktop', 'xlsx-workbook-write-worker.js');
-        if (worker === undefined) await fs.rm(worker_path);
-        else {
-            await fs.writeFile(worker_path, worker);
-            files.push(join(app, 'dist'), join(app, 'dist', 'desktop'), worker_path);
+        files.push(join(app, 'dist'), join(app, 'dist', 'desktop'));
+        for (const each of WORKERS) {
+            const worker_path = join(app, 'dist', 'desktop', each);
+            const contents = each === name ? worker : 'worker';
+            if (contents === undefined) continue;
+            await fs.writeFile(worker_path, contents);
+            files.push(worker_path);
         }
         const { createPackageFromFiles } = await import('@electron/asar');
         await createPackageFromFiles(app, join(resources, 'app.asar'), files);

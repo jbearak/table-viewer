@@ -271,6 +271,11 @@ export type FormulaAnchorabilityCheck = (formula: string) => StructuralRefusal |
 export interface XlsxStructuralSupportOptions {
     /** Defaults to treating every formula as anchorable. */
     readonly formula_is_anchorable?: FormulaAnchorabilityCheck;
+    /**
+     * Told the row elements of each worksheet the cell writer accepts, by
+     * worksheet in reader order: the scan has to find them all anyway.
+     */
+    readonly on_rows?: (sheet_index: number, rows: ReadonlyMap<number, readonly Span[]>) => void;
 }
 
 /** Which structure operation a refusal message introduces. */
@@ -1051,13 +1056,14 @@ function scan_worksheet(
     zip: ZipPackage,
     name: string,
     path: string,
+    on_rows: (rows: ReadonlyMap<number, readonly Span[]>) => void,
 ): ScannedWorksheet {
     const raw = read_bytes(zip, path);
     if (raw === null) {
         return unreadable_worksheet(name, path);
     }
     try {
-        return scan_worksheet_xml(zip, name, path, worksheet_scan_input(raw));
+        return scan_worksheet_xml(zip, name, path, worksheet_scan_input(raw), on_rows);
     } finally {
         // The scan keeps only text it decoded, never a view of the part.
         release_bytes(raw);
@@ -1069,6 +1075,7 @@ function scan_worksheet_xml(
     name: string,
     path: string,
     xml: Uint8Array,
+    on_rows: (rows: ReadonlyMap<number, readonly Span[]>) => void,
 ): ScannedWorksheet {
     let own: StructuralRefusalReason | undefined;
     const consider = (reason: StructuralRefusalReason | undefined): void => {
@@ -1076,7 +1083,7 @@ function scan_worksheet_xml(
     };
 
     try {
-        writable_worksheet_sheet_data(xml);
+        on_rows(writable_worksheet_sheet_data(xml).rows);
     } catch (error) {
         consider({
             code: 'unwritable-worksheet',
@@ -2156,7 +2163,9 @@ export function scan_xlsx_structural_support(
         throw new Error('Not a valid .xlsx file');
     }
     const entries = worksheet_part_entries_from_package(zip);
-    const worksheets = entries.map((entry) => scan_worksheet(zip, entry.name, entry.path));
+    const worksheets = entries.map((entry, sheet_index) => scan_worksheet(
+        zip, entry.name, entry.path, (rows) => options?.on_rows?.(sheet_index, rows),
+    ));
     const names = defined_names(zip);
     const users = name_users(names);
     const workbook = scan_workbook_parts(zip, worksheets);

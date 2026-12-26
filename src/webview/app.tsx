@@ -14846,6 +14846,31 @@ export function App(): React.JSX.Element {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [live_rejected_keys, save_rejection, applied_snapshot_count]);
 
+    const installed_view = sheet_views[active_sheet_index];
+    const installed_rules = installed_view?.permuted ? installed_view.rules : undefined;
+    const installed_reads = installed_read_values[active_sheet_index];
+    const first_body_row = header_body_start(current_sheet?.excelFirstRowHeader);
+    // Only edits where the installed order and the screen disagree: a sort, filter or
+    // Reapply reads the unsaved values on screen, and those edits are then reflected
+    // until they change again or are undone. Memoized because it reads every unsaved
+    // edit, and a click or an opened menu renders without changing one.
+    const dirty_keys = useMemo(() => stale_dirty_keys(
+        installed_rules,
+        live_edits,
+        installed_view?.permuted
+            && installed_reads?.sourceGeneration === installed_view.basis.sourceGeneration
+            && installed_reads.rules === JSON.stringify(installed_view.rules)
+            ? installed_reads.values
+            : undefined,
+        first_body_row,
+    ), [installed_view, installed_rules, installed_reads, live_edits, first_body_row]);
+    // Only the open review of file changes words these counts, and they walk every
+    // unsaved edit: counted when its first label asks, once per edit map.
+    const external_change_discard_counts = useMemo(() => {
+        let counts: ReadonlyMap<string, number> | undefined;
+        return () => counts ??= dirty_move_component_sizes(Object.entries(live_edits ?? {}));
+    }, [live_edits]);
+
     // The active worksheet's structural conflict, whose notice counts what
     // each salvage action does to formulas: Discard for either reason, Keep
     // only for a Structural Basis change.
@@ -15098,7 +15123,6 @@ export function App(): React.JSX.Element {
     // filter stays visible while the user edits, and deliberately does not
     // recompute, so rows keep their positions mid-edit.
     const visible_transform = preview_mode ? EMPTY_TRANSFORM : current_transform;
-    const installed_view = sheet_views[active_sheet_index];
     // What the loader is actually doing, straight from the record rather than
     // re-derived from the rules: the host set it from whether it holds an index
     // permutation for this sheet.
@@ -15417,28 +15441,10 @@ export function App(): React.JSX.Element {
     // record carries neither, structurally, so both halves below fall silent on it
     // without a guard of their own — which is right: the host applied nothing, so
     // there is no installed order to be stale and no row it fails to show.
-    const installed_rules = installed_view?.permuted
-        ? installed_view.rules
-        : undefined;
     const hidden_edited_cell_keys = (installed_view?.permuted
         ? installed_view.hiddenEditedCellKeys
         : []).filter((key) => live_edits?.[key] !== undefined);
     const hidden_edited_cells = hidden_edited_cell_keys.length;
-    // Only edits where the installed order and the screen disagree: a sort, filter or
-    // Reapply reads the unsaved values on screen, and those edits are then reflected
-    // until they change again or are undone.
-    const dirty_keys = stale_dirty_keys(
-        installed_rules,
-        live_edits,
-        installed_view?.permuted
-            && installed_read_values[active_sheet_index]?.sourceGeneration
-                === installed_view.basis.sourceGeneration
-            && installed_read_values[active_sheet_index]?.rules
-                === JSON.stringify(installed_view.rules)
-            ? installed_read_values[active_sheet_index]?.values
-            : undefined,
-        header_body_start(current_sheet?.excelFirstRowHeader),
-    );
     // The first sentence's own reason, from the same list the signature folds in.
     const order_relevant_edits = order_relevant_dirty_keys(
         installed_rules,
@@ -15627,11 +15633,8 @@ export function App(): React.JSX.Element {
             )
             : entry.value
     );
-    const external_change_discard_counts = dirty_move_component_sizes(
-        Object.entries(live_edits ?? {}),
-    );
     const external_change_discard_label = (key: string): string => {
-        const count = external_change_discard_counts.get(key) ?? 1;
+        const count = external_change_discard_counts().get(key) ?? 1;
         return count > 1
             ? `Discard all pending edits in ${count} related cells`
             : 'Discard my pending edit';

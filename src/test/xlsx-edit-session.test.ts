@@ -990,11 +990,19 @@ describe('xlsx edit sessions', () => {
         expect(grant.reason).toBe('other');
         expect(grant.capabilities.csvEditSessionId).toBeDefined();
 
-        // The refresh closes either the unused candidate or the replaced source.
+        // The refresh reads the file, finds the saved bytes and keeps their
+        // source: a reload would close it.
         const close = vi.spyOn(ExcelHeaderDataSource.prototype, 'close');
         onTestFinished(() => close.mockRestore());
+        let reads = 0;
+        vscode_mock.__setReadFileImplementation(async () => {
+            reads += 1;
+            return bytes;
+        });
         await vscode_mock.__getActiveWatchers()[0].__fireChange();
-        await vi.waitFor(() => expect(close).toHaveBeenCalled());
+        await wait_for_observable(() => reads === 1);
+        await controller_of(panel).drain();
+        expect(close).not.toHaveBeenCalled();
         expect(source_refresh_snapshots(panel).map((snapshot) => snapshot.reason)).toEqual(['save']);
     });
 
@@ -10880,8 +10888,14 @@ describe('xlsx edit sessions', () => {
             // the old column names, with nothing waiting to correct it.
             expect(await set_header(origin, 'header-off', false)).toBe('applied');
             await wait_for_observable(() => peer_builds === 2);
+            let reads = 0;
+            vscode_mock.__setReadFileImplementation(async () => {
+                reads += 1;
+                return bytes;
+            });
             await vscode_mock.__getActiveWatchers()[0].__fireChange();
-            await wait_for_observable(() => peer_builds === 3);
+            // Each window reads the file and keeps what it shows.
+            await wait_for_observable(() => reads === 2);
             await controller_of(peer).drain();
             finish_reload();
             await controller_of(peer).drain();

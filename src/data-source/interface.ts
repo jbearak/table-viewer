@@ -76,6 +76,12 @@ export interface ColumnFilterMetadata {
 }
 
 /**
+ * Numbers in one flat list. A reader builds an array; a snapshot carries the
+ * same numbers as an `Int32Array` (see `with_packed_formula_lists`). Code that takes
+ * a worksheet's formula facts must work with both.
+ */
+export type PackedNumbers = readonly number[] | Int32Array;
+/**
  * Formula references packed seven numbers at a time on the worksheet that owns
  * the formula:
  * `[formulaRow, formulaColumn, sourceSheetIndex,
@@ -83,7 +89,7 @@ export interface ColumnFilterMetadata {
  * Coordinates use canonical physical source space. One flat array per sheet
  * avoids an object or inner-array allocation for every reference.
  */
-export type PackedFormulaDependencies = readonly number[];
+export type PackedFormulaDependencies = PackedNumbers;
 /**
  * Header Row references use an interned name table plus records packed five
  * numbers at a time: `[formulaRow, formulaColumn, sourceSheetIndex,
@@ -91,15 +97,15 @@ export type PackedFormulaDependencies = readonly number[];
  */
 export interface PackedStructuredFormulaReferences {
     readonly names: readonly string[];
-    readonly references: readonly number[];
+    readonly references: PackedNumbers;
 }
 /**
  * All formula coordinates, packed `[row, column]` in strictly increasing
  * row-major order. Pairs are unique; graph compilation validates this seam.
  */
-export type PackedFormulaCells = readonly number[];
+export type PackedFormulaCells = PackedNumbers;
 /** Formula cells with no trustworthy cached result, packed `[row, column]`. */
-export type PackedPendingFormulaCells = readonly number[];
+export type PackedPendingFormulaCells = PackedNumbers;
 
 export interface RowWindow {
     startRow: number;                 // 0-based, absolute
@@ -210,7 +216,7 @@ export interface SheetMeta {
      * ordinary record, so they never refuse a workbook or a save.
      */
     optionalFormulaDependencies?: PackedFormulaDependencies;
-    formulaCache?: import('../xlsx-formula-cache').FormulaCacheDependencies;
+    formulaCache?: import('../xlsx-formula-cache').FormulaCacheFacts;
     structuredFormulaReferences?: PackedStructuredFormulaReferences;
     /** Every formula coordinate, including formulas with no references. */
     formulaCells?: PackedFormulaCells;
@@ -298,6 +304,17 @@ export interface DataSource {
         sheet_index: number,
         row_indices: ArrayLike<number>,
     ): IndexedRows;
+    /**
+     * `read_rows_indexed` of rows wanted now with rows likely wanted next, by
+     * a source that reads many scattered rows in little more time than a few.
+     * Undefined when they could not all be read, or when their text passes
+     * `max_text_bytes`: the rows wanted now are then read by themselves.
+     */
+    read_rows_ahead?(
+        sheet_index: number,
+        row_indices: ArrayLike<number>,
+        max_text_bytes: number,
+    ): IndexedRows | undefined;
     /** Cancellable arbitrary-row rendered read for sources whose formatting may
      * lazily traverse large backing sections. Bounded sources may omit it. */
     read_rows_indexed_async?(

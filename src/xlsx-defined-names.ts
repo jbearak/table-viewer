@@ -1,3 +1,4 @@
+import type { PackedNumbers } from './data-source/interface';
 import { EXCEL_FUNCTIONS } from './excel-functions';
 import { workbook_defined_name_elements } from './ooxml-spreadsheetml';
 import { opening_tag_text, xml_character_data, type Span } from './ooxml-worksheet-scan';
@@ -13,15 +14,15 @@ import {
 import { recalculates_on_edit } from './xlsx-formula-cache';
 
 /** Workbook-wide reverse edges. Only numeric IDs and coordinates cross the worker boundary. */
-export interface DefinedNameGraph {
+export interface DefinedNameGraph<List extends PackedNumbers = number[]> {
     count: number;
     /** node, source sheet, first row/column, last row/column */
-    sources: number[];
+    sources: List;
     /** referenced node, dependent node */
-    aliases: number[];
+    aliases: List;
     /** node, formula sheet, row, column */
-    readers: number[];
-    onEdit: number[];
+    readers: List;
+    onEdit: List;
 }
 
 interface Definition {
