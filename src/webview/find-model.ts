@@ -40,6 +40,8 @@ export function find_matcher(query: string, locale: string): ((text: string) => 
 export interface FindCandidate {
     readonly position: FindPosition;
     readonly text: () => string;
+    /** Asked once its text matches: whether the grid turns out to show nothing there. */
+    readonly shown_empty?: () => Promise<boolean>;
 }
 
 export interface FindSpanRead {
@@ -104,7 +106,11 @@ export async function scan_for_match(input: FindScanInput): Promise<FindScanResu
                 throw new RangeError('A Find answer lies outside the cells it was asked for');
             }
             for (const candidate of read.candidates) {
-                if (input.matches(candidate.text())) return { kind: 'match', position: candidate.position };
+                if (input.matches(candidate.text())) {
+                    const empty = await candidate.shown_empty?.();
+                    if (input.is_stale()) return { kind: 'stopped' };
+                    if (empty !== true) return { kind: 'match', position: candidate.position };
+                }
                 if (++since_yield >= yield_every) {
                     since_yield = 0;
                     await input.yield_to_ui();

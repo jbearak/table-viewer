@@ -50,6 +50,8 @@ const SCATTERED_READ_ROWS = 16;
 /** An answer is posted once it holds this much; the window asks for the rest. */
 const MAX_FOUND_CELLS = 4_096;
 const MAX_FOUND_BYTES = 4 * 1024 * 1024;
+/** Or once it has held a changed cell this long: whether that matches is for the window to say. */
+const HELD_MS = 50;
 
 type Position = FindCellsAnswer['reached'];
 
@@ -77,6 +79,8 @@ class SearchCancelled extends Error {}
 
 class CellSearch {
     private readonly sheet: SheetMeta;
+    private readonly on_demand: boolean;
+    private readonly on_demand_rows: number;
     private readonly matches: (text: string) => boolean;
     private readonly changed: ChangedCells;
     private readonly screen: TextScreen | undefined;
@@ -85,6 +89,8 @@ class CellSearch {
     private readonly cells: FoundCell[] = [];
     private bytes = 0;
     private skipped = false;
+    /** When the first cell of the answer was found. */
+    private held_since = 0;
     private slice_began = performance.now();
 
     constructor(
@@ -94,6 +100,9 @@ class CellSearch {
         private readonly is_cancelled: () => boolean,
     ) {
         this.sheet = source.meta().sheets[request.sheetIndex];
+        this.on_demand = this.sheet.readsFileOnDemand === true;
+        // Heavy rows, which the grid pages by fewer, are read by as few here.
+        this.on_demand_rows = request.pageRows < GRID_PAGE_ROWS ? request.pageRows : ON_DEMAND_READ_ROWS;
         this.matches = find_matcher(request.query, request.locale)!;
         this.changed = new ChangedCells(request.changed);
         this.screen = source.screen_text?.(request.sheetIndex, request.query, request.locale);
@@ -102,8 +111,8 @@ class CellSearch {
 
     async run(): Promise<FindCellsAnswer> {
         const { direction, from, to, pageRows } = this.request;
-        const on_demand = this.sheet.readsFileOnDemand === true;
-        const max_read_rows = on_demand ? ON_DEMAND_READ_ROWS : MAX_READ_ROWS;
+        const { on_demand } = this;
+        const max_read_rows = on_demand ? this.on_demand_rows : MAX_READ_ROWS;
         // A grid page or less, and no fewer rows later on: a read that is slow
         // however few rows it is for (a disk's) must not be split into more of them.
         const least_read_rows = Math.max(1, Math.min(
@@ -128,7 +137,7 @@ class CellSearch {
                     if (found !== undefined) return found;
                 }
                 const picked: number[] = [];
-                display = this.pick_rows(display, end, read_rows, on_demand, picked);
+                display = this.pick_rows(display, end, read_rows, picked);
                 if (picked.length > 0) {
                     const began = performance.now();
                     const reached = this.test_rows(run, picked);
@@ -137,6 +146,10 @@ class CellSearch {
                     if (took > READ_MS) read_rows = Math.max(least_read_rows, read_rows >> 1);
                     else if (took < READ_MS / 2) read_rows = Math.min(max_read_rows, read_rows * 2);
                     left_in_shown_order -= picked.length;
+                }
+                if (this.cells.length > 0 && performance.now() - this.held_since > HELD_MS) {
+                    const row = run.grid + display - direction - run.display;
+                    return this.answer({ row, column: this.columns_of(row)[1] });
                 }
                 await this.pause();
             }
@@ -153,18 +166,19 @@ class CellSearch {
         display: number,
         end: number,
         limit: number,
-        on_demand: boolean,
         picked: number[],
     ): number {
         const { direction } = this.request;
         const decoded_with = (row: number) => Math.floor(row / ON_DEMAND_READ_ROWS);
         for (let tested = 1; (end - display) * direction >= 0 && picked.length < limit; tested += 1) {
-            if (on_demand && picked.length > 0 && decoded_with(display) !== decoded_with(picked[0])) break;
+            if (this.on_demand && picked.length > 0 && decoded_with(display) !== decoded_with(picked[0])) break;
             const row = this.indices === undefined ? display : this.indices[display];
             const block = this.screen?.block_at(row);
             if (block === undefined || block.may_match || this.changed.has_row(row)) {
                 picked.push(display);
                 display += direction;
+                // Each row of a sorted sheet can be in a block not tested before.
+                if (block !== undefined && this.slice_over()) break;
             } else if (this.indices === undefined) {
                 display = this.changed.next_row(row, direction === 1 ? block.last : block.first, direction);
                 if (this.slice_over()) break;
@@ -206,7 +220,7 @@ class CellSearch {
      * page of the grid that leaves empty is known only in the shown order.
      */
     private async in_file_order(from_row: number): Promise<FindCellsAnswer | undefined> {
-        const { rowRuns, columns, direction, formatted, to, pageRows } = this.request;
+        const { rowRuns, columns, direction, formatted, to } = this.request;
         const grid_rows = new Int32Array(this.sheet.rowCount).fill(-1);
         for (const run of runs_between(rowRuns, from_row, to.row, direction)) {
             for (let i = 0; i < run.count; i += 1) grid_rows[this.indices![run.display + i]] = run.grid + i;
@@ -215,8 +229,7 @@ class CellSearch {
         const comes_first = (grid_row: number) => (
             grid_row !== -1 && (best === undefined || (best.position.row - grid_row) * direction > 0)
         );
-        // Heavy rows, which the grid pages by fewer, are read by as few here.
-        const window_rows = pageRows < GRID_PAGE_ROWS ? pageRows : ON_DEMAND_READ_ROWS;
+        const window_rows = this.on_demand_rows;
         const windows = Math.ceil(grid_rows.length / window_rows);
         for (let i = 0; i < windows; i += 1) {
             const start = (direction === 1 ? i : windows - 1 - i) * window_rows;
@@ -260,6 +273,7 @@ class CellSearch {
         // Its text can be a slice of all that was read with it, and keep it
         // until the answer is posted: so can the memo, which holds long texts.
         const own = rows_with_own_text([[cell]])[0]![0]!;
+        if (this.cells.length === 0) this.held_since = performance.now();
         this.cells.push({
             ...position,
             ...(row.withheld === 'absent' ? {} : { sourceRow: row.source_row }),

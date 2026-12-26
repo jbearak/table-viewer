@@ -11889,6 +11889,21 @@ describe('GridShell find', () => {
         expect(grid_mock.unpin_rows).toHaveBeenCalled();
     });
 
+    it('goes on past a match whose row the grid turns out to show empty', async () => {
+        rows_of([['needle', 'b', 'c'], ['a', 'b', 'c'], ['needle', 'b', 'c']]);
+        // Its page of the grid cannot be read, though the host read the row alone.
+        grid_mock.ensure_rows_loaded.mockImplementation(async () => {
+            grid_mock.withheld_rows = new Set([0]);
+            return true;
+        });
+        const ref = await render_find({ sheet_meta: { ...props().sheet_meta, rowCount: 3, sourceRowCount: 3, readsFileOnDemand: true } }, 3);
+        expect(await find(ref, 'needle')).toMatchObject({ kind: 'match', position: { row: 2, column: 0 } });
+        expect(selected_cell()).toEqual([0, 2]);
+        grid_mock.withheld_rows = new Set();
+        rows_of([['needle', 'b', 'c'], ['a', 'b', 'c'], ['a', 'b', 'c']]);
+        expect(await find(ref, 'needle')).toEqual({ kind: 'none', skipped: true });
+    });
+
     it('loads no row but the match\'s, however far it is', async () => {
         grid_mock.get_row.mockImplementation(((row?: number) => [
             cell(row === 4_950 ? 'needle' : 'alpha'), cell('hidden'), cell('beta'),

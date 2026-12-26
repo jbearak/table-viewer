@@ -5844,6 +5844,23 @@ export function GridShell({
             // A withheld row reads as empty: a pass that saw one says so
             // rather than report a plain no-match.
             let skipped = false;
+            /** Load a row, at the new size when the pages shrink mid-load. */
+            const load_row = async (row: number): ReturnType<typeof load_row_chunk> => {
+                for (let repages = 0; ; repages += 1) {
+                    const release = await load_row_chunk({ start: row, end: row });
+                    if (release !== 'repaged' || repages === MAX_REPAGE_RETRIES || is_stale()) return release;
+                }
+            };
+            // The host read the row, but its page of the grid is empty when
+            // another row of that cannot be read, as in a damaged Parquet file.
+            const shown_empty = async ({ row }: FindPosition): Promise<boolean> => {
+                const release = await load_row(row);
+                if (typeof release !== 'function') return false;
+                const empty = display_row_withheld(row);
+                release();
+                if (empty) skipped = true;
+                return empty;
+            };
             const result = await scan_for_match({
                 start: active === undefined ? undefined : { column: active[0], row: active[1] },
                 direction,
@@ -5865,7 +5882,11 @@ export function GridShell({
                             direction,
                             column_count,
                             found: answer.cells.map((found) => (
-                                { position: found, text: () => found_cell_painted_text(found) }
+                                {
+                                    position: found,
+                                    text: () => found_cell_painted_text(found),
+                                    ...(sheet_meta.readsFileOnDemand === true ? { shown_empty: () => shown_empty(found) } : {}),
+                                }
                             )),
                             own_rows,
                             own_text: own_row_painted_text,
@@ -5880,15 +5901,11 @@ export function GridShell({
             // The match is selected once its row is loaded, as every selection
             // the grid makes by itself is.
             const { row, column } = result.position;
-            for (let repages = 0; repages <= MAX_REPAGE_RETRIES; repages += 1) {
-                const release = await load_row_chunk({ start: row, end: row });
-                if (typeof release === 'function' && !is_stale()) select_find_match([column, row]);
-                if (typeof release === 'function') release();
-                if (is_stale()) return { kind: 'stopped' };
-                if (typeof release === 'function') return { kind: 'match', position: { row, column } };
-                // The pages shrank mid-load: ask for the row at the new size.
-                if (release !== 'repaged') break;
-            }
+            const release = await load_row(row);
+            if (typeof release === 'function' && !is_stale()) select_find_match([column, row]);
+            if (typeof release === 'function') release();
+            if (is_stale()) return { kind: 'stopped' };
+            if (typeof release === 'function') return { kind: 'match', position: { row, column } };
             // Said once, at the search's end; not for one cancelled or superseded.
             report_rows_unavailable();
             return { kind: 'stopped' };
@@ -5897,6 +5914,7 @@ export function GridShell({
         return run;
     }, [
         changed_find_cells,
+        display_row_withheld,
         find_on_host,
         found_cell_painted_text,
         get_page_size,
@@ -5905,6 +5923,7 @@ export function GridShell({
         report_rows_unavailable,
         select_find_match,
         sheet_index,
+        sheet_meta.readsFileOnDemand,
         show_formatting,
         stop_find,
         visible_source_columns,

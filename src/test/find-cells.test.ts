@@ -365,6 +365,62 @@ describe('find_cells', () => {
         }
     });
 
+    it('ends a slice between the text blocks of a sorted sheet, and still reads its first row first', async () => {
+        const { source } = memory_source(Array.from({ length: 1_000 }, () => [text_cell('needle')]));
+        let now = 0;
+        const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+        try {
+            const tested = new Set<number>();
+            source.screen_text = () => ({
+                block_at: (row) => {
+                    if (!tested.has(row)) now += 3;
+                    tested.add(row);
+                    return { first: row, last: row, may_match: true };
+                },
+            });
+            const reversed = Uint32Array.from({ length: 1_000 }, (_, row) => 999 - row);
+            expect(await search(source, {}, reversed)).toMatchObject({ cells: [{ row: 0, sourceRow: 999 }] });
+            expect(tested.size).toBeLessThan(5);
+        } finally {
+            clock.mockRestore();
+        }
+    });
+
+    it.each([1, -1] as const)('hands over a changed cell soon, and goes on from there, walking %s', async (direction) => {
+        const { source, read_rows } = memory_source(Array.from({ length: 6_000 }, (_, row) => [text_cell(`${row}`), text_cell('b')]));
+        const read = read_rows.getMockImplementation()!;
+        let now = 0;
+        const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+        try {
+            read_rows.mockImplementation((sheet, start, count) => {
+                now += count * 0.05;
+                return read(sheet, start, count);
+            });
+            const [first, last] = direction === 1 ? [0, 5_999] : [5_999, 0];
+            const to = { row: last, column: direction === 1 ? 1 : 0 };
+            const near = first + 10 * direction;
+            const answer = (await search(source, {
+                changed: [0, near, near], direction, from: { row: first, column: direction === 1 ? 0 : 1 }, to,
+            }))!;
+            expect(answer.cells).toMatchObject([{ row: near, column: 0 }]);
+            // Every row up to here was tested, to its last column.
+            expect(answer.reached.column).toBe(to.column);
+            const rows_read = read_rows.mock.calls.reduce((sum, [, , count]) => sum + count, 0);
+            expect(Math.abs(answer.reached.row - first) + 1).toBe(rows_read);
+            expect(rows_read).toBeLessThan(2_000);
+        } finally {
+            clock.mockRestore();
+        }
+    });
+
+    it('reads no more heavy rows at once than the grid, after however many light ones', async () => {
+        const { source, read_rows } = memory_source(
+            Array.from({ length: 1_024 }, () => [text_cell('a')]), { readsFileOnDemand: true, pagedByMeasuredText: true },
+        );
+        await search(source, { pageRows: 10 });
+        expect(Math.max(...read_rows.mock.calls.map(([, , count]) => count))).toBe(10);
+    });
+
     it('does not split a read that is slow however few rows it is for', async () => {
         const { source, read_rows } = memory_source(Array.from({ length: 6_000 }, () => [text_cell('a')]));
         const read = read_rows.getMockImplementation()!;
