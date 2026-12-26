@@ -29,6 +29,7 @@ import {
 } from '../xlsx-package';
 import { MAX_SAVED_CELLS, type XlsxSavedCells } from '../xlsx-saved-cells';
 import type { FormattedCell } from './cell-fill';
+import type { ZipPackage } from '../zip-package';
 import { SharedStrings } from './columnar-store';
 import { OverlaidSheetStore } from './overlaid-sheet-store';
 import { rendered_cell_weight } from './row-text-weight';
@@ -127,7 +128,8 @@ export class XlsxDataSource implements DataSource {
         };
     }
 
-    static async create(buf: Uint8Array): Promise<XlsxDataSource> {
+    /** `buf`: the file, or its package with some parts replaced (see xlsx-first-rows.ts). */
+    static async create(buf: Uint8Array | ZipPackage): Promise<XlsxDataSource> {
         const parsed = await parse_xlsx_streaming(buf);
         const sheet_warnings: string[] = [];
         const sheets: SheetEntry[] = parsed.sheets.map((s) => {

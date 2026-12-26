@@ -154,6 +154,7 @@ export class RowLoader {
     /** The heavier row weight the host measured (see {@link on_row_page_size}). */
     private raised_row_bytes = 0;
     private _repage_count = 0;
+    private configured = false;
     /**
      * The generation an `unavailable` reply came for: its source's file
      * changed on disk, and nothing more is asked of it (every answer would be
@@ -260,7 +261,8 @@ export class RowLoader {
         const next_meta_row_bytes = sanitize_row_bytes(estimated_row_bytes);
         // A host-measured raise belongs to this sheet and generation; a
         // re-render passing the same estimate keeps it.
-        const same_rows = sheet_index === this.sheet_index && generation === this._generation;
+        const same_rows = this.configured && sheet_index === this.sheet_index && generation === this._generation;
+        this.configured = true;
         const next_raised_row_bytes = same_rows ? this.raised_row_bytes : 0;
         const next_page_size = page_size_for(
             next_column_count,
@@ -280,7 +282,10 @@ export class RowLoader {
         this.raised_row_bytes = next_raised_row_bytes;
         this.page_size = next_page_size;
         if (source_changed) {
-            this.clear();
+            // The rows are the same when the rest of a workbook follows its
+            // first ones, and needs smaller pages: as after a `rowPageSize`.
+            if (same_rows) this.repage();
+            else this.clear();
         } else if (resized) {
             this.anchors.reset(this.page_size, this.row_count);
         }

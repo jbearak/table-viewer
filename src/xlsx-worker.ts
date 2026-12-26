@@ -2,7 +2,7 @@ import { Worker, type ResourceLimits } from 'node:worker_threads';
 import { join } from 'node:path';
 import type { XlsxWorkbookWriteJob, XlsxWorkbookWriteOutput, XlsxWorkbookWriteFailure } from './xlsx-workbook-write-job';
 import type { CopyCaptureJob, CopyCaptureResult } from './xlsx-cell-versions';
-import type { XlsxWorkbookOpenJob, XlsxWorkbookOpenReply } from './xlsx-workbook-opener';
+import type { XlsxFirstRowsJob, XlsxFirstRowsReply, XlsxParseJob, XlsxWorkbookOpenReply } from './xlsx-workbook-opener';
 
 export type XlsxWorkbookWriteReply =
     | { readonly ok: true; readonly output: XlsxWorkbookWriteOutput }
@@ -18,11 +18,14 @@ export function run_in_worker(
     worker_path: string, job: XlsxWorkbookWriteJob, resource_limits?: ResourceLimits,
 ): Promise<XlsxWorkbookWriteReply>;
 export function run_in_worker(
-    worker_path: string, job: XlsxWorkbookOpenJob, resource_limits: ResourceLimits, signal?: AbortSignal,
+    worker_path: string, job: XlsxParseJob, resource_limits: ResourceLimits, signal?: AbortSignal,
 ): Promise<XlsxWorkbookOpenReply>;
+export function run_in_worker(
+    worker_path: string, job: XlsxFirstRowsJob, resource_limits: ResourceLimits, signal?: AbortSignal,
+): Promise<XlsxFirstRowsReply>;
 export function run_in_worker<Reply>(
     worker_path: string,
-    job: XlsxWorkbookWriteJob | CopyCaptureJob | XlsxWorkbookOpenJob,
+    job: XlsxWorkbookWriteJob | CopyCaptureJob | XlsxParseJob | XlsxFirstRowsJob,
     resource_limits?: ResourceLimits,
     /** Stops the worker, and rejects with its reason. */
     signal?: AbortSignal,

@@ -1402,10 +1402,10 @@ interface OpenedXlsxWorkbook {
     budget: WorkbookBudget;
 }
 
-function open_xlsx_workbook(buffer: Uint8Array): OpenedXlsxWorkbook {
+function open_xlsx_workbook(buffer: Uint8Array | ZipPackage): OpenedXlsxWorkbook {
     let zip: ZipPackage;
     try {
-        zip = ZipPackage.open(buffer);
+        zip = buffer instanceof ZipPackage ? buffer : ZipPackage.open(buffer);
     } catch {
         throw new Error('Not a valid .xlsx file');
     }
@@ -1550,7 +1550,7 @@ function finish_formula_cache(budget: WorkbookBudget, sheet: SheetData | Streami
  * intermediate (CellData|null)[][]. Lets a consumer build its own columnar store
  * directly, eliminating the transient 2x representation peak (Task A7).
  */
-export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<StreamingWorkbook> {
+export async function parse_xlsx_streaming(buffer: Uint8Array | ZipPackage): Promise<StreamingWorkbook> {
     const { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget, names, groups, tables, layout } =
         open_xlsx_workbook(buffer);
 

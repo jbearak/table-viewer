@@ -5,11 +5,13 @@ import type * as vscode from 'vscode';
 import { attach_viewer, profile_for, type ViewerController } from '../viewer-controller';
 import { with_in_memory_authority_transactions } from '../state-authority';
 import { content_digest } from '../content-digest';
+import { page_rows_for_row_bytes } from '../data-source/row-text-weight';
 import { XlsxDataSource } from '../data-source/xlsx-source';
 import { transform_schema_for_sheet, type HostMessage, type PerFileState, type WebviewMessage } from '../types';
 import type { WorkbookSnapshot } from '../viewer-snapshot';
 import type { XlsxWorkbookOpenerPort } from '../xlsx-workbook-opener';
 import * as structure from '../xlsx-structural-observation';
+import { read_xlsx_first_rows, xlsx_first_rows_signature } from '../xlsx-first-rows';
 import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
 import { page_cells } from './helpers/row-page';
 import { versioned_state_store } from './helpers/versioned-state-store';
@@ -23,28 +25,43 @@ const workbook = (...values: string[]) => build_fixture_xlsx({ sheets: [{ name: 
     values.map((value, index) => `<row r="${index + 1}"><c r="A${index + 1}" t="inlineStr"><is><t>${value}</t></is></c></row>`).join('')
 }</sheetData>` }] });
 
-/** A worker each of whose parses waits to be let go. */
+/** Two worksheets, the first with more rows than are sent ahead. */
+const LONG = 700;
+const long_workbook = (name = 'n', last = '') => build_fixture_xlsx({ sheets: [
+    { name: 'Data', body: `<dimension ref="A1:B${LONG}"/><sheetData>${Array.from({ length: LONG }, (_, index) =>
+        `<row r="${index + 1}">${index + 1 === LONG ? last : ''}<c r="A${index + 1}" t="inlineStr"><is><t>${name}${index + 1}</t></is></c><c r="B${index + 1}"><v>${index * 7 % 100}</v></c></row>`,
+    ).join('')}</sheetData>` },
+    { name: 'Other', body: '<dimension ref="A1:A2"/><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><v>2</v></c></row></sheetData>' },
+] });
+
+/** A worker each of whose parses waits to be let go; first rows, when asked for, go ahead of it. */
 function held_opener() {
-    const jobs: { raw: Uint8Array; signal: AbortSignal; finish(): void; fail(error: Error): void }[] = [];
+    const jobs: { raw: Uint8Array; signal: AbortSignal; firstRowsOf?: number; finish(): void; fail(error: Error): void }[] = [];
     let hold = false;
     const port: XlsxWorkbookOpenerPort = {
-        async open(job, { signal, on_worker } = {}) {
+        async open(job, { signal, on_worker, on_first_rows } = {}) {
             on_worker?.();
+            const first = job.firstRowsOf === undefined ? undefined : await read_xlsx_first_rows(job.raw, job.firstRowsOf);
+            if (first !== undefined) on_first_rows!(first);
             await new Promise<void>((resolve, reject) => {
-                jobs.push({ raw: job.raw, signal: signal!, finish: resolve, fail: reject });
+                jobs.push({ ...job, signal: signal!, finish: resolve, fail: reject });
                 signal!.addEventListener('abort', () => reject(signal!.reason));
                 if (!hold) resolve();
             });
+            const source = await XlsxDataSource.create(job.raw);
             return {
-                source: await XlsxDataSource.create(job.raw),
+                source,
                 ...(job.structure ? { structure: structure.observe_xlsx_structure(job.raw) } : {}),
+                ...(first !== undefined && xlsx_first_rows_signature(first) === xlsx_first_rows_signature({ ...first, source })
+                    ? { firstRowsKept: true as const } : {}),
             };
         },
     };
     return { port, jobs, hold(next = true) { hold = next; } };
 }
 
-function attach(options: { compare?: boolean; opener?: ReturnType<typeof held_opener>; state?: PerFileState; bytes?: Uint8Array } = {}) {
+function attach(options: { compare?: boolean; opener?: ReturnType<typeof held_opener>; state?: PerFileState; bytes?: Uint8Array;
+    store?: ReturnType<typeof versioned_state_store> } = {}) {
     const files = new Map([[FILE, { bytes: options.bytes ?? workbook('b', 'a', 'c'), mtime: 1 }], [ORIGINAL, { bytes: workbook('b'), mtime: 1 }]]);
     const file = files.get(FILE)!;
     const at = (resource: unknown) => files.get((resource as { fsPath: string }).fsPath)!;
@@ -56,7 +73,7 @@ function attach(options: { compare?: boolean; opener?: ReturnType<typeof held_op
     });
     const opener = options.opener ?? held_opener();
     const panel = vscode_mock.window.createWebviewPanel('tableViewer.editor', 'table');
-    const store = versioned_state_store({ excelFirstRowHeaders: { Data: 'off' }, ...options.state });
+    const store = options.store ?? versioned_state_store({ excelFirstRowHeaders: { Data: 'off' }, ...options.state });
     const controller: ViewerController = attach_viewer(
         panel as unknown as Parameters<typeof attach_viewer>[0],
         vscode_mock.Uri.file(FILE) as unknown as vscode.Uri,
@@ -75,7 +92,7 @@ function attach(options: { compare?: boolean; opener?: ReturnType<typeof held_op
         message.type === 'workbookSnapshot' ? [message.snapshot] : []);
     const send = (message: WebviewMessage) => panel.__receive(message);
     return {
-        file, files, opener, panel, controller, messages, snapshots, send,
+        file, files, opener, panel, controller, messages, snapshots, send, store,
         stored: () => store.get_state(FILE),
         applied: () => send({ type: 'snapshotApplied', identity: snapshots().at(-1)!.identity, disposition: 'applied' }),
         change(bytes: Uint8Array) {
@@ -491,5 +508,398 @@ describe('an .xlsx parsed off the main thread', () => {
         await vi.waitFor(() => expect(error).toHaveBeenCalledWith('no memory'));
         expect(viewer.opener.jobs).toHaveLength(1);
         expect(viewer.snapshots()).toHaveLength(0);
+    });
+});
+
+describe('an .xlsx whose first rows are shown while it parses', () => {
+    beforeEach(() => vscode_mock.__reset());
+    afterEach(() => {
+        for (const panel of vscode_mock.__getPanels()) panel.dispose();
+        vi.restoreAllMocks();
+    });
+
+    /** A viewer showing first rows, its workbook still parsing. */
+    async function previewed(options: Parameters<typeof attach>[0] = {}): Promise<Viewer> {
+        const viewer = attach({ bytes: long_workbook(), ...options });
+        viewer.opener.hold();
+        void viewer.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
+        await parsing(viewer, 1);
+        await vi.waitFor(() => expect(viewer.snapshots()).toHaveLength(1));
+        expect(viewer.snapshots()[0]!.configuration.firstRowsOf).toBe(0);
+        await viewer.applied();
+        return viewer;
+    }
+    async function whole(viewer: Viewer, job = 0): Promise<WorkbookSnapshot> {
+        viewer.opener.jobs[job]!.finish();
+        await vi.waitFor(() => expect(viewer.snapshots().at(-1)!.configuration).not.toHaveProperty('firstRowsOf'));
+        await viewer.applied();
+        return viewer.snapshots().at(-1)!;
+    }
+    const rows = (viewer: Viewer, requestId: string) => viewer.messages().find((message) =>
+        message.type === 'rowData' && message.requestId === requestId) as Extract<HostMessage, { type: 'rowData' }> | undefined;
+    const request = (viewer: Viewer, requestId: string, startRow: number, sheetIndex = 0) => void viewer.send({
+        type: 'requestRows', sheetIndex, startRow, count: 100, requestId, generation: viewer.snapshots().at(-1)!.generation });
+    const sort = (viewer: Viewer, requestId: string, colIndex: number) => {
+        const shown = viewer.snapshots().at(-1)!;
+        return viewer.send({ type: 'setTransform', sheetIndex: 0, requestId, generation: shown.generation,
+            sourceGeneration: shown.sourceGeneration, intent: 'user',
+            state: { sort: [{ colIndex, direction: 'desc' }], filters: [], schema: transform_schema_for_sheet(shown.meta.sheets[0]!) } });
+    };
+    const settled = (viewer: Viewer, requestId: string) => vi.waitFor(() => expect(viewer.messages()).toContainEqual(
+        expect.objectContaining({ type: 'transformSettled', requestId })));
+    /** Lets everything already due run, so that what is still missing was held. */
+    const idle = async () => { for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve)); };
+
+    it('opens the workbook anew with the edits another window left meanwhile', async () => {
+        const viewer = await previewed();
+        const [first] = viewer.snapshots();
+        // Held for the whole workbook; the window forgets it when that opens anew.
+        const sorting = sort(viewer, 'sort', 0);
+        const other = attach({ bytes: long_workbook(), store: viewer.store });
+        await other.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
+        await other.applied();
+        await other.send({ type: 'requestEditSession', requestId: 'edit' });
+        const grant = other.messages().find((message) => message.type === 'editSessionResult') as { editSessionId: string };
+        const edits = { '1:0': { value: 'typed', base: 'n2' } };
+        await other.send({ type: 'pendingEditsChanged', editSessionId: grant.editSessionId, sequence: 1, sheetIndex: 0, sheetName: 'Data', edits });
+        await vi.waitFor(() => expect(JSON.stringify(other.stored().pendingEdits)).toContain('typed'));
+        other.panel.dispose();
+        await other.controller.drain();
+        // As a refresh the window would not take them up: it edits nothing.
+        const opened = await whole(viewer);
+        expect(opened.presentation).toBe('initial');
+        expect(opened.capabilities.csvEditSessionId).toBeDefined();
+        expect(JSON.stringify(opened.state.pendingEdits)).toContain('typed');
+        expect(opened.sourceGeneration).toBeGreaterThan(first!.sourceGeneration);
+        await sorting;
+        await idle();
+        expect(viewer.stored().transforms ?? []).toEqual([]);
+        await viewer.send({ type: 'requestRows', sheetIndex: 0, generation: opened.generation, startRow: 500, count: 100, requestId: 'more' });
+        expect(rows(viewer, 'more')).toBeDefined();
+    });
+
+    it('stores nothing until the workbook is here, which takes their place without moving a row', async () => {
+        const viewer = await previewed();
+        const first = viewer.snapshots()[0]!;
+        expect(first.meta.sheets.map(({ name }) => name)).toEqual(['Data', 'Other']);
+        expect(first.meta.sheets[0]!.rowCount).toBe(LONG);
+        expect(first.capabilities.structuralEditing!.sheets).toEqual([
+            expect.objectContaining({ rows: expect.objectContaining({ supported: false }) }),
+            expect.objectContaining({ rows: expect.objectContaining({ supported: false }) }),
+        ]);
+        await idle();
+        const before = await viewer.store.store.read(FILE);
+        expect(before.revision).toBe(0);
+        const last = await whole(viewer);
+        expect(last).toMatchObject({ generation: first.generation, sourceGeneration: first.sourceGeneration,
+            mappingGenerations: first.mappingGenerations, presentation: 'refresh' });
+        expect(last.meta.sheets[0]).toEqual(first.meta.sheets[0]);
+        expect(last.meta.sheets[1]!.rowCount).toBe(2);
+        expect(last.capabilities.structuralEditing!.sheets[0]).toMatchObject({ rows: { supported: true } });
+        expect(viewer.opener.jobs).toHaveLength(1);
+    });
+
+    it('gives the other worksheets their row heights once their rows are here', async () => {
+        // Row heights are shown before the file is digested only if it was open before.
+        const before = attach({ bytes: long_workbook() });
+        void before.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
+        await vi.waitFor(() => expect(before.snapshots().at(-1)?.configuration).not.toHaveProperty('firstRowsOf'));
+        await before.applied();
+        const { generation, sourceGeneration } = before.snapshots().at(-1)!;
+        for (const [sheetIndex, row, height] of [[0, 2, 50], [1, 1, 60]] as const) {
+            await before.send({ type: 'setRowHeights', sheetIndex, rows: [{ start: row, end: row }], height, generation, sourceGeneration });
+        }
+        before.panel.dispose();
+        await before.controller.drain();
+
+        const viewer = await previewed({ store: before.store });
+        expect(viewer.snapshots()[0]!.rowHeightProjection[0]).toEqual({ 2: 50 });
+        expect((await whole(viewer)).rowHeightProjection).toEqual([{ 2: 50 }, { 1: 60 }]);
+    });
+
+    it('stores the layout sent with the whole workbook, and only a change to it', async () => {
+        const viewer = await previewed();
+        const last = await whole(viewer);
+        const revision = () => viewer.store.revision(FILE);
+        const opened_at = revision();
+        const layout = (activeSheetIndex: number) => viewer.send({ type: 'stateChanged', sourceGeneration: last.sourceGeneration,
+            snapshotIdentity: last.identity, state: { ...last.state, activeSheetIndex } as PerFileState });
+        await layout(0);
+        expect(revision()).toBe(opened_at);
+        await layout(1);
+        expect(viewer.store.get_state(FILE).activeSheetIndex).toBe(1);
+    });
+
+    it('answers for rows that are here, and keeps the others waiting for theirs', async () => {
+        const viewer = await previewed();
+        request(viewer, 'here', 400);
+        request(viewer, 'past', 600);
+        request(viewer, 'other sheet', 0, 1);
+        await vi.waitFor(() => expect(rows(viewer, 'here')).toBeDefined());
+        await idle();
+        expect(page_cells(rows(viewer, 'here')!.rows)[0]![0]!.raw).toBe('n401');
+        expect(rows(viewer, 'past')).toBeUndefined();
+        expect(rows(viewer, 'other sheet')).toBeUndefined();
+        await whole(viewer);
+        await vi.waitFor(() => expect(rows(viewer, 'other sheet')).toBeDefined());
+        expect(page_cells(rows(viewer, 'past')!.rows)[0]![0]!.raw).toBe('n601');
+        expect(page_cells(rows(viewer, 'other sheet')!.rows).map((row) => row[0]!.raw)).toEqual(['1', '2']);
+    });
+
+    it('sends no page asked for before rows further down were known to be heavy', async () => {
+        const long = '<c r="A" t="s"><v>0</v></c>';
+        const heavy = (r: number) => ['A', 'B', 'C', 'D'].map((column) => long.replace('r="A"', `r="${column}${r}"`)).join('');
+        const bytes = build_fixture_xlsx({ sharedStrings: ['z'.repeat(32_767)], sheets: [{ name: 'Data', body:
+            `<dimension ref="A1:D${LONG}"/><sheetData>${Array.from({ length: LONG }, (_, index) => (
+                `<row r="${index + 1}">${index < 600 ? `<c r="A${index + 1}"><v>${index}</v></c>` : heavy(index + 1)}</row>`
+            )).join('')}</sheetData>` }] });
+        const viewer = await previewed({ bytes });
+        const first = viewer.snapshots()[0]!;
+        request(viewer, 'far', 600);
+        viewer.panel.__autoAckSnapshots = false;
+        viewer.opener.jobs[0]!.finish();
+        await vi.waitFor(() => expect(viewer.snapshots()).toHaveLength(2));
+        // Nor one asked for before the window has shown the whole workbook.
+        request(viewer, 'late', 600);
+        for (const requestId of ['a merge', 'another']) {
+            void viewer.send({ type: 'requestRows', mergeAnchor: true, sheetIndex: 0, startRow: 0, count: 100, requestId,
+                generation: first.generation });
+        }
+        const last = await whole(viewer);
+        expect(first.meta.sheets[0]!.estimatedRowBytes).toBeUndefined();
+        const page = page_rows_for_row_bytes(last.meta.sheets[0]!.estimatedRowBytes!);
+        expect(page).toBeLessThan(100);
+        await idle();
+        expect(rows(viewer, 'far')).toBeUndefined();
+        expect(rows(viewer, 'late')).toBeUndefined();
+        // Of the reads for merges it has out, which are few, it is told that they are over.
+        expect(rows(viewer, 'a merge')).toBeUndefined();
+        expect(viewer.messages().filter(({ type }) => type === 'mergeAnchorComplete')).toEqual(
+            ['a merge', 'another'].map((requestId) => ({ type: 'mergeAnchorComplete', requestId })),
+        );
+        void viewer.send({ type: 'requestRows', sheetIndex: 0, startRow: 600, count: page, requestId: 'again', generation: last.generation });
+        await vi.waitFor(() => expect(rows(viewer, 'again')).toBeDefined());
+        expect(page_cells(rows(viewer, 'again')!.rows)).toHaveLength(page);
+        expect(last.generation).toBe(first.generation);
+    });
+
+    it('installs only the newest of the sorts asked for early', async () => {
+        const viewer = await previewed();
+        void sort(viewer, 'older', 0);
+        void sort(viewer, 'newer', 1);
+        await idle();
+        const installed = () => viewer.messages().filter(({ type }) => type === 'transformInstalled');
+        expect(installed()).toEqual([]);
+        await whole(viewer);
+        await settled(viewer, 'newer');
+        expect(installed()).toEqual([expect.objectContaining({ requestId: 'newer' })]);
+        expect((await viewer.column('sorted'))[0]).toBe('n58'); // 57 * 7 % 100 is 99.
+    });
+
+    it('says at once which rows a hide chosen early is for', async () => {
+        const viewer = await previewed();
+        const shown = viewer.snapshots()[0]!;
+        await viewer.send({ type: 'resolveHiddenRows', sheetIndex: 0, displayRows: [{ start: 2, end: 3 }], requestId: 'hide',
+            mappingGeneration: shown.mappingGenerations[0]!, sourceGeneration: shown.sourceGeneration });
+        expect(viewer.messages()).toContainEqual(
+            expect.objectContaining({ type: 'hiddenRowsResolved', requestId: 'hide', sourceRows: [2, 3] }));
+    });
+
+    const sorted = { sort: [{ colIndex: 0, direction: 'desc' as const }], filters: [] };
+    it.each<[string, Parameters<typeof attach>[0]]>([
+        ['unsaved edits', { state: { pendingEdits: [{ sheetName: 'Data', cells: { '3:0': { value: 'x', base: 'n4' } } }] } }],
+        ['unsaved edits on another worksheet', { state: { pendingEdits: [undefined, { sheetName: 'Other', cells: { '1:0': { value: 'x', base: '2' } } }] } }],
+        ['a sort', { state: { transforms: [sorted] } }],
+        ['a sort on another worksheet', { state: { transforms: [undefined, sorted] } }],
+        ['a filter', { state: { transforms: [{ sort: [], filters: [{ colIndex: 0, enabled: true, operator: 'contains', value: '1' }] }] } } as never],
+        ['hidden rows', { state: { transforms: [{ sort: [], filters: [], hiddenRows: [3] }] } }],
+        ['row heights from before they were kept by file row', { state: { excelFirstRowHeaders: { Data: 'on' }, rowHeights: [{ 3: 60 }] } }],
+        ['a comparison', { compare: true }],
+    ])('waits for the whole of a workbook with %s', async (_name, options) => {
+        const viewer = attach({ bytes: long_workbook(), ...options });
+        viewer.opener.hold();
+        void viewer.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
+        await parsing(viewer, options!.compare ? 2 : 1);
+        await idle();
+        expect(viewer.snapshots()).toHaveLength(0);
+        for (const job of viewer.opener.jobs) job.finish();
+        await vi.waitFor(() => expect(viewer.snapshots()).toHaveLength(1));
+        expect(viewer.snapshots()[0]!.configuration).not.toHaveProperty('firstRowsOf');
+        expect(viewer.snapshots()[0]!.meta.sheets[0]!.sourceRowCount).toBe(LONG);
+    });
+
+    it('waits for the whole of a workbook that another window has open', async () => {
+        await whole(await previewed());
+        const second = attach({ bytes: long_workbook() });
+        second.opener.hold();
+        void second.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
+        await parsing(second, 1);
+        expect(second.opener.jobs[0]!.firstRowsOf).toBeUndefined();
+    });
+
+    /** A viewer showing first rows, reading the workbook again since another window changed its header row. */
+    async function headed_elsewhere(): Promise<Viewer & { other: Viewer }> {
+        // The file is known already, so the change is to the very revision shown.
+        const loaded = async (store?: Viewer['store']) => {
+            const viewer = attach({ bytes: long_workbook(), store });
+            void viewer.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
+            await vi.waitFor(() => expect(viewer.snapshots().at(-1)?.configuration).not.toHaveProperty('firstRowsOf'));
+            expect(viewer.snapshots()).not.toEqual([]);
+            await viewer.applied();
+            return viewer;
+        };
+        const before = await loaded();
+        const viewer = attach({ bytes: long_workbook(), store: before.store });
+        before.panel.dispose();
+        await before.controller.drain();
+        viewer.opener.hold();
+        void viewer.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
+        await vi.waitFor(() => expect(viewer.snapshots()).toHaveLength(1));
+        expect(viewer.snapshots()[0]!.configuration.firstRowsOf).toBe(0);
+        await viewer.applied();
+
+        const other = await loaded(before.store);
+        const shown = other.snapshots().at(-1)!;
+        await other.send({ type: 'setExcelFirstRowHeader', requestId: 'header', sheetIndex: 0, sheetName: 'Data', enabled: true,
+            generation: shown.generation, sourceGeneration: shown.sourceGeneration } as WebviewMessage);
+        await parsing(viewer, 2);
+        return { ...viewer, other };
+    }
+
+    it('reads the workbook again, still showing first rows, when another window changes the header row', async () => {
+        const viewer = await headed_elsewhere();
+        expect(viewer.opener.jobs[0]!.signal.aborted).toBe(true);
+        await idle();
+        expect(viewer.snapshots().at(-1)!.configuration.firstRowsOf).toBe(0);
+        request(viewer, 'far', LONG - 50);
+        await idle();
+        expect(rows(viewer, 'far')).toBeUndefined();
+
+        const last = await whole(viewer, 1);
+        expect(last.meta.sheets[0]).toMatchObject({ rowCount: LONG - 1, excelFirstRowHeader: { active: true } });
+    });
+
+    it('asks for none again on a reload', async () => {
+        const viewer = await previewed();
+        await whole(viewer);
+        const reload = viewer.change(long_workbook('x'));
+        await parsing(viewer, 2);
+        expect(viewer.opener.jobs[1]!.firstRowsOf).toBeUndefined();
+        viewer.opener.jobs[1]!.finish();
+        await reload;
+    });
+
+    it('replaces the rows, not just completes them, when the file changed meanwhile', async () => {
+        const viewer = await previewed();
+        const first = viewer.snapshots()[0]!;
+        const changed = viewer.change(long_workbook('changed'));
+        await parsing(viewer, 2);
+        expect(viewer.opener.jobs[0]!.signal.aborted).toBe(true);
+        const last = await whole(viewer, 1);
+        await changed;
+        expect(last.sourceGeneration).not.toBe(first.sourceGeneration);
+        expect((await viewer.column('after'))[0]).toBe('changed1');
+    });
+
+    it('replaces the rows when the rest of the same file changed one of them', async () => {
+        const viewer = await previewed({ bytes: long_workbook('n', '<c r="A2"><v>99</v></c>') });
+        const last = await whole(viewer);
+        expect(last.generation).not.toBe(viewer.snapshots()[0]!.generation);
+        expect((await viewer.column('after')).slice(0, 3)).toEqual(['n1', '99', 'n3']);
+    });
+
+    it('does not take them for the file when it is only touched', async () => {
+        const viewer = await previewed();
+        // The same bytes under a new time, which a whole workbook is kept for.
+        const touched = viewer.change(viewer.file.bytes);
+        await parsing(viewer, 2);
+        await whole(viewer, 1);
+        await touched;
+        expect((await viewer.column('after')).at(-1)).toBe(`n${LONG}`);
+    });
+
+    it('takes them away and says why when the workbook cannot be read', async () => {
+        const viewer = await previewed();
+        const error = vi.spyOn(vscode_mock.window, 'showErrorMessage');
+        void sort(viewer, 'sort', 0);
+        viewer.opener.jobs[0]!.fail(Object.assign(new Error('no memory'), { code: 'ERR_WORKER_OUT_OF_MEMORY' }));
+        await vi.waitFor(() => expect(error).toHaveBeenCalledWith('no memory'));
+        expect(viewer.messages()).toContainEqual({ type: 'firstRowsWithdrawn' });
+        expect((await viewer.store.store.read(FILE)).revision).toBe(0);
+        expect(viewer.messages().some(({ type }) => type === 'transformInstalled')).toBe(false);
+    });
+
+    it('loads the workbook again for a window that reloads after a load failed', async () => {
+        const viewer = await headed_elsewhere();
+        viewer.opener.jobs[1]!.fail(Object.assign(new Error('no memory'), { code: 'ERR_WORKER_OUT_OF_MEMORY' }));
+        await vi.waitFor(() => expect(viewer.messages()).toContainEqual({ type: 'firstRowsWithdrawn' }));
+        void viewer.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
+        await parsing(viewer, 3);
+        await viewer.applied();
+        const last = await whole(viewer, 2);
+        expect(last.meta.sheets[0]).toMatchObject({ rowCount: LONG - 1, excelFirstRowHeader: { active: true } });
+    });
+
+    it('does not show them again after a load failed when another window starts editing', async () => {
+        const { other, ...viewer } = await headed_elsewhere();
+        viewer.opener.jobs[1]!.fail(Object.assign(new Error('no memory'), { code: 'ERR_WORKER_OUT_OF_MEMORY' }));
+        await vi.waitFor(() => expect(viewer.messages()).toContainEqual({ type: 'firstRowsWithdrawn' }));
+        const shown = viewer.snapshots().length;
+        await other.applied();
+        await other.send({ type: 'requestEditSession', requestId: 'edit' });
+        await vi.waitFor(() => expect(other.messages().find((message) => message.type === 'editSessionResult')).toMatchObject({ granted: true }));
+        await idle();
+        expect(viewer.snapshots()).toHaveLength(shown);
+    });
+
+    it('sorts none of them by a sort another window stored, in a window that reloads', async () => {
+        const viewer = await previewed();
+        const other = attach({ bytes: long_workbook(), store: viewer.store });
+        await other.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
+        await other.applied();
+        await sort(other, 'elsewhere', 0);
+        await settled(other, 'elsewhere');
+
+        await viewer.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
+        await viewer.applied();
+        const shown = viewer.snapshots().at(-1)!;
+        expect(shown.configuration.firstRowsOf).toBe(0);
+        request(viewer, 'before', 0);
+        await vi.waitFor(() => expect(rows(viewer, 'before')).toBeDefined());
+        expect(rows(viewer, 'before')!.sourceRows.slice(0, 2)).toEqual([0, 1]);
+        // It asks for the sort it was told of, which has to wait, and is refused while the other window edits.
+        void viewer.send({ type: 'setTransform', sheetIndex: 0, requestId: 'restore', generation: shown.generation,
+            sourceGeneration: shown.sourceGeneration, intent: 'restore', state: shown.state.transforms![0]! });
+        await other.send({ type: 'requestEditSession', requestId: 'edit' });
+        const last = await whole(viewer);
+        request(viewer, 'after', 0);
+        await vi.waitFor(() => expect(rows(viewer, 'after')).toBeDefined());
+        // Under the same generation the window keeps the rows it has.
+        expect([last.generation, rows(viewer, 'after')!.sourceRows.slice(0, 2)]).toEqual([shown.generation, [0, 1]]);
+    });
+
+    it('stops the worker when the panel closes over them, and stores nothing', async () => {
+        const viewer = await previewed();
+        const error = vi.spyOn(vscode_mock.window, 'showErrorMessage');
+        const waiting = sort(viewer, 'sort', 0);
+        viewer.panel.dispose();
+        expect(viewer.opener.jobs[0]!.signal.aborted).toBe(true);
+        await waiting;
+        await viewer.controller.drain();
+        expect((await viewer.store.store.read(FILE)).revision).toBe(0);
+        expect(error).not.toHaveBeenCalled();
+    });
+
+    it('shows them again to a window that reloads, and drops what the old one asked for', async () => {
+        const viewer = await previewed();
+        void sort(viewer, 'old', 0);
+        void viewer.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
+        await vi.waitFor(() => expect(viewer.snapshots()).toHaveLength(2));
+        expect(viewer.snapshots()[1]).toMatchObject({ presentation: 'initial', configuration: { firstRowsOf: 0 } });
+        await viewer.applied();
+        await whole(viewer);
+        expect((await viewer.column('after'))[0]).toBe('n1');
+        expect(viewer.messages().some(({ type }) => type === 'transformInstalled')).toBe(false);
+        expect(viewer.opener.jobs).toHaveLength(1);
     });
 });

@@ -10,9 +10,9 @@ import {
     is_xlsx_open_out_of_memory,
     type WorkerXlsxWorkbookOpenerOptions,
 } from '../xlsx-workbook-opener';
-import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
+import { build_fixture_xlsx, cell, row } from './helpers/xlsx-structure-fixture';
 
-const threads = vi.hoisted(() => ({ started: 0, live: 0, most: 0 }));
+const threads = vi.hoisted(() => ({ started: 0, live: 0, most: 0, parses: 0 }));
 vi.mock('node:worker_threads', async (original) => {
     const real = await original<typeof import('node:worker_threads')>();
     class CountedWorker extends real.Worker {
@@ -21,6 +21,10 @@ vi.mock('node:worker_threads', async (original) => {
             threads.started += 1;
             threads.live += 1;
             threads.most = Math.max(threads.most, threads.live);
+        }
+        override postMessage(message: unknown): void {
+            if ('structure' in (message as object)) threads.parses += 1;
+            super.postMessage(message);
         }
         override terminate(): Promise<number> {
             threads.live -= 1;
@@ -51,7 +55,7 @@ beforeAll(async () => {
 }, 60_000);
 
 afterAll(() => rmSync(out_dir, { recursive: true, force: true }));
-beforeEach(() => { Object.assign(threads, { started: 0, live: 0, most: 0 }); });
+beforeEach(() => { Object.assign(threads, { started: 0, live: 0, most: 0, parses: 0 }); });
 
 function opener(options: Partial<WorkerXlsxWorkbookOpenerOptions> = {}) {
     const fallbacks: unknown[] = [];
@@ -206,6 +210,136 @@ describe('the XLSX workbook opener', () => {
         expect(silent.fallbacks).toEqual([]);
     });
 
+    describe('sending first rows ahead', () => {
+        const ROWS = 700;
+        const long_workbook = (last = '') => build_fixture_xlsx({ sheets: [{ name: 'Data', body: `<dimension ref="A1:A${ROWS}"/><sheetData>${
+            Array.from({ length: ROWS - 1 }, (_, index) => row(index + 1, [cell(`A${index + 1}`, index + 1)])).join('')
+        }<row r="${ROWS}">${last}<c r="A${ROWS}"><v>1</v></c></row></sheetData>` }] });
+        const ahead = (options: Partial<WorkerXlsxWorkbookOpenerOptions> = {}) => opener({ min_first_rows_bytes: 0, ...options });
+
+        it('gives them before the workbook, and says they hold', async () => {
+            const order: string[] = [];
+            const { port, fallbacks } = ahead();
+            const raw = long_workbook();
+            const opened = await port.open({ raw, structure: true, firstRowsOf: 0 }, { on_first_rows: ({ source, rows }) => {
+                order.push('first');
+                expect(source.populated_canonical_rows(0)).toHaveLength(rows);
+                expect(rows).toBe(501);
+            } });
+            order.push('whole');
+            expect(order).toEqual(['first', 'whole']);
+            expect(opened.firstRowsKept).toBe(true);
+            expect(opened.structure).toEqual(observe_xlsx_structure(raw));
+            expect_same_source(opened.source, await XlsxDataSource.create(raw));
+            expect(threads).toMatchObject({ started: 2, live: 0, most: 1, parses: 1 });
+            expect(fallbacks).toEqual([]);
+        });
+
+        it.each<[string, Uint8Array, number | undefined, Partial<WorkerXlsxWorkbookOpenerOptions>]>([
+            ['of a workbook that opens quickly', long_workbook(), 0, { min_first_rows_bytes: undefined }],
+            ['of a sheet that must be read whole', workbook(), 0, {}],
+            ['when not asked for', long_workbook(), undefined, {}],
+        ])('gives none %s', async (_name, raw, firstRowsOf, options) => {
+            const on_first_rows = vi.fn();
+            const opened = await ahead(options).port.open(
+                { raw, structure: false, ...(firstRowsOf === undefined ? {} : { firstRowsOf }) }, { on_first_rows });
+            expect(on_first_rows).not.toHaveBeenCalled();
+            expect(opened).not.toHaveProperty('firstRowsKept');
+            expect_same_source(opened.source, await XlsxDataSource.create(raw));
+        });
+
+        it('says they do not hold when a cell further down replaces one of them', async () => {
+            const raw = long_workbook('<c r="A2"><v>99</v></c>');
+            const on_first_rows = vi.fn();
+            const opened = await ahead().port.open({ raw, structure: false, firstRowsOf: 0 }, { on_first_rows });
+            expect(on_first_rows).toHaveBeenCalledOnce();
+            expect(opened).not.toHaveProperty('firstRowsKept');
+            expect(opened.source.read_rows(0, 1, 1).rows[0]![0]!.raw).toBe('99');
+        });
+
+        /** A worker whose parse goes on until it is stopped, and whose sheets must all be read whole. */
+        const never_done = () => scripted('never-done.js',
+            `if ('structure' in job) setInterval(() => {}, 1000); else port.postMessage({});`);
+
+        it('reads them while an earlier workbook parses, but parses only after it', async () => {
+            const { port } = ahead({ worker_path: never_done() });
+            const cancel = [new AbortController(), new AbortController()];
+            const [earlier, later] = cancel.map(({ signal }) => port.open(
+                { raw: workbook(), structure: false, firstRowsOf: 0 }, { signal, on_first_rows: () => {} },
+            ).catch(() => 'stopped'));
+            // Both have read theirs, and only the first parses.
+            await vi.waitFor(() => expect(threads).toMatchObject({ started: 3, live: 1 }));
+            expect(threads.parses).toBe(1);
+            cancel[0]!.abort();
+            expect(await earlier).toBe('stopped');
+            await vi.waitFor(() => expect(threads).toMatchObject({ parses: 2, live: 1 }));
+            cancel[1]!.abort();
+            expect(await later).toBe('stopped');
+        });
+
+        it('never runs more than two workers, however many workbooks open at once', async () => {
+            const { port, fallbacks } = ahead();
+            const raw = long_workbook();
+            const on_first_rows = vi.fn();
+            const opened = await Promise.all(Array.from({ length: 10 }, () => port.open(
+                { raw, structure: false, firstRowsOf: 0 }, { on_first_rows })));
+            expect(opened.map(({ firstRowsKept }) => firstRowsKept)).toEqual(Array(10).fill(true));
+            expect(on_first_rows).toHaveBeenCalledTimes(10);
+            expect(threads).toMatchObject({ started: 20, live: 0, parses: 10 });
+            expect(threads.most).toBeLessThanOrEqual(2);
+            expect(fallbacks).toEqual([]);
+        });
+
+        it('keeps the others waiting for a parse when one of them is cancelled', async () => {
+            const { port } = ahead({ worker_path: never_done() });
+            const cancel = [0, 1, 2].map(() => new AbortController());
+            const opens = cancel.map(({ signal }) => port.open(
+                { raw: workbook(), structure: false, firstRowsOf: 0 }, { signal, on_first_rows: () => {} },
+            ).catch(() => 'stopped'));
+            await vi.waitFor(() => expect(threads).toMatchObject({ started: 4, live: 1, parses: 1 }));
+            cancel[1]!.abort();
+            await new Promise((resolve) => setImmediate(resolve));
+            expect(threads).toMatchObject({ started: 4, live: 1, parses: 1 });
+            // The one cancelled never starts; the last follows the first.
+            cancel[0]!.abort();
+            await vi.waitFor(() => expect(threads).toMatchObject({ started: 5, live: 1, parses: 2 }));
+            cancel[2]!.abort();
+            expect(await Promise.all(opens)).toEqual(['stopped', 'stopped', 'stopped']);
+        });
+
+        it('stops for a cancel between the first rows and the workbook', async () => {
+            const { port, fallbacks } = ahead();
+            const cancel = new AbortController();
+            const open = port.open({ raw: long_workbook(), structure: false, firstRowsOf: 0 },
+                { signal: cancel.signal, on_first_rows: () => cancel.abort() });
+            await expect(open).rejects.toMatchObject({ name: 'AbortError' });
+            expect(threads).toMatchObject({ started: 1, live: 0 });
+            expect(fallbacks).toEqual([]);
+        });
+
+        it('opens the workbook as usual when they cannot be read', async () => {
+            const { port, fallbacks } = ahead({ worker_path: scripted('no-first-rows.js',
+                `if (!('structure' in job)) process.exit(3); port.postMessage({ ok: false, message: 'parsed' });`) });
+            const on_first_rows = vi.fn();
+            await expect(port.open({ raw: workbook(), structure: false, firstRowsOf: 0 }, { on_first_rows }))
+                .rejects.toThrow('parsed');
+            expect(on_first_rows).not.toHaveBeenCalled();
+            expect(fallbacks).toEqual([]);
+        });
+
+        it('parses on the calling thread when the worker dies after them, and does not say they hold', async () => {
+            const { port, fallbacks } = ahead({ worker_path: scripted('dies.js',
+                `if ('structure' in job) throw new Error('boom'); require(${JSON.stringify(worker_path)}); port.emit('message', job);`) });
+            const raw = long_workbook();
+            const on_first_rows = vi.fn();
+            const opened = await port.open({ raw, structure: true, firstRowsOf: 0 }, { on_first_rows });
+            expect(on_first_rows).toHaveBeenCalledOnce();
+            expect(fallbacks).toHaveLength(1);
+            expect(opened).not.toHaveProperty('firstRowsKept');
+            expect_same_source(opened.source, await XlsxDataSource.create(raw));
+        });
+    });
+
     it('lets go at once of one cancelled while it waits, and keeps the others waiting', async () => {
         const { port } = opener({ worker_path: scripted('waited-for.js', 'setInterval(() => {}, 1000)') });
         const cancel = [0, 1, 2].map(() => new AbortController());
@@ -227,6 +361,6 @@ describe('the XLSX workbook opener', () => {
         const { port } = opener();
         const opened = await Promise.all(['a', 'b', 'c'].map((text) => port.open({ raw: workbook(text), structure: false })));
         expect(opened.map(({ source }) => source.read_rows(0, 0, 1).rows[0]![0]!.raw)).toEqual(['a', 'b', 'c']);
-        expect(threads).toEqual({ started: 3, live: 0, most: 1 });
+        expect(threads).toMatchObject({ started: 3, live: 0, most: 1 });
     });
 });

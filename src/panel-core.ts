@@ -823,13 +823,20 @@ export class ViewerPanelCore {
      * Adopt a new physical source or logical projection without posting metadata.
      * Object identity is deliberately irrelevant: an in-place Excel projection is
      * still a new source/view generation. A disposed core refuses ownership.
+     *
+     * `completes_first_rows`: the source is the whole of the one it replaces,
+     * whose rows the window keeps. Nothing it holds or has asked for is out of
+     * date, so the generations stay. Only the first rows can be replaced this
+     * way: nothing is sorted, filtered or hidden while they stand in.
      */
-    adopt_source(source: DataSource): AdoptSourceResult {
+    adopt_source(source: DataSource, completes_first_rows = false): AdoptSourceResult {
         if (this.disposed) return { type: 'refused' };
         this.source = source;
         this.source_epoch += 1;
-        this._generation += 1;
-        this._source_generation += 1;
+        if (!completes_first_rows) {
+            this._generation += 1;
+            this._source_generation += 1;
+        }
         this.formula_calculation_cache = undefined;
         this.transform_indices.clear();
         this.inverse_transform_indices.clear();
@@ -851,28 +858,14 @@ export class ViewerPanelCore {
         this.column_analysis_cache.clear();
         this.clear_row_cache();
         this.row_bytes_floor.clear();
-        // Unfalsifiable, and said so rather than dressed up as a fix: the `_generation`
-        // bump above already makes the memo's key miss, so no test can tell this line from
-        // its absence — probed by deleting it, and nothing failed. Kept on the precedent
-        // `may_reserve_claim` and `edit_cleanup_blocked` set in `viewer-controller`,
-        // because a new source can also change the *sheet count*, and a cache entry that
-        // outlives the source it was projected against is what a later narrowing of the
-        // memo key would get wrong silently. Dropped beside every other per-source cache
-        // so it is invalidated by the same reflex.
+        // Needed when the generations stay (`completes_first_rows`): the other sheets had
+        // no rows to project heights onto until now. Otherwise the `_generation` bump
+        // above already makes the memo's key miss.
         this.row_height_projection_memo = undefined;
-        // That narrowing now exists, and the per-sheet cache is dropped with it — also
-        // unfalsifiable, and for a reason worth writing down rather than repeating the
-        // line above, because the narrowing is exactly the change that could have made it
-        // load-bearing and did not. Its entries are keyed by sheet index and by the
-        // sheet's `mapping_generation`, so the question is whether an adopted source can
-        // land a *different* workbook's sheet at an index whose cached mapping generation
-        // still matches. It cannot: the floor two lines up is set to `_generation` *after*
-        // the bump, so every sheet now reports a mapping generation strictly greater than
-        // any this cache could hold, and every entry misses. Probed by deleting this line,
-        // and nothing failed, exactly as that argument predicts. Kept because the argument
-        // rests on the bump and the floor staying in this order, which nothing else here
-        // enforces, and because a stale entry would be a height painted on another
-        // workbook's row — the one failure this projection exists to prevent.
+        // The same. Its entries are keyed by sheet index and by the sheet's
+        // `mapping_generation`, and a bump moves the floor two lines up past any this
+        // cache could hold. A stale entry would be a height painted on another workbook's
+        // row, the one failure this projection exists to prevent.
         this.row_height_projection_per_sheet.clear();
         return { type: 'adopted' };
     }
@@ -2698,12 +2691,14 @@ export function adopt_source_into_core(
         onTransformAnswered?: TransformAnswered;
         settleTransforms?: boolean;
         transformCommit?: TransformCommitLookup;
+        /** See `ViewerPanelCore.adopt_source`. */
+        completesFirstRows?: boolean;
     },
     on_installed?: (installed: ViewerPanelCore) => void,
 ): AdoptSourceIntoCoreResult {
     let installed: ViewerPanelCore;
     if (core) {
-        if (core.adopt_source(next).type === 'refused') return { type: 'refused' };
+        if (core.adopt_source(next, opts?.completesFirstRows).type === 'refused') return { type: 'refused' };
         installed = core;
     } else {
         installed = new ViewerPanelCore(panel, next, opts);
