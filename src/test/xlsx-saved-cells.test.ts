@@ -11,9 +11,10 @@ import { make_dirty_entry, type CsvDirtyEntry } from '../types';
 import { profile_for, simulate_process_restart_for_tests } from '../viewer-controller';
 import { MAX_SAVED_CELLS, type XlsxSavedCell } from '../xlsx-saved-cells';
 import { run_xlsx_workbook_write_job } from '../xlsx-workbook-write-job';
+import { ZipPackage } from '../zip-package';
 import { awkward_workbooks, saved_cells_differential, source_differences } from './helpers/saved-cells-differential';
 import { build_fixture_xlsx, cell, row } from './helpers/xlsx-structure-fixture';
-import { disk, FILE, open_xlsx } from './helpers/xlsx-viewer';
+import { disk, FILE, open_xlsx, with_parts } from './helpers/xlsx-viewer';
 import { fake_viewer_host } from './mocks/host-ports';
 import * as vscode_mock from './mocks/vscode';
 
@@ -309,6 +310,24 @@ describe('a Save that changes more than literal cells is parsed', () => {
     ])('%s', async (_name, cells) => {
         const open = await open_counting(linked);
         expect(await open.save(cells)).toMatchObject({ success: true });
+        expect(open.parses()).toBe(1);
+        expect(await open.differences()).toEqual([]);
+    });
+
+    it('a value that takes the file past the size up to which its tables are looked for', async () => {
+        const raw = Buffer.from(with_parts(NUMBERS, { 'customXml/pad.bin': 'x'.repeat(100) }));
+        // The part nobody reads says it unpacks to so much that the whole is just under that size.
+        const local = raw.indexOf('customXml/pad.bin') - 30;
+        const central = raw.lastIndexOf('customXml/pad.bin') - 46;
+        const declare = (size: number) => { raw.writeUInt32LE(size, local + 22); raw.writeUInt32LE(size, central + 24); };
+        let size = 512 * 1024 * 1024;
+        for (declare(size); !ZipPackage.open(raw).canReadOptionalParts; declare(size)) size -= 100;
+
+        const open = await open_counting(raw);
+        expect(await open.save({ '1:0': make_dirty_entry('Kiwi', 'Apple') })).toMatchObject({ success: true });
+        expect(open.parses()).toBe(0);
+        expect(await open.save({ '1:0': make_dirty_entry('Kiwi'.repeat(50), 'Kiwi') })).toMatchObject({ success: true });
+        expect(ZipPackage.open(open.viewer.file.bytes).canReadOptionalParts).toBe(false);
         expect(open.parses()).toBe(1);
         expect(await open.differences()).toEqual([]);
     });

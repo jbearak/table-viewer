@@ -3584,7 +3584,8 @@ export function write_xlsx_workbook_cell_edits(
         if (rewrites_cells || link_edits?.length || row_changes !== undefined || uncovered_sheets.has(sheet_index)) continue;
         options?.onWrittenCells?.(sheet_index, cells);
     }
-    if (literals !== undefined) {
+    // Past the size limits the file must be opened to learn whether it can be, and with which parts.
+    if (literals !== undefined && zip.writes_within_read_limits()) {
         const saved = saved_cells(zip, parts, literals);
         if (saved !== undefined) options!.onSavedCells!(saved);
     }

@@ -464,3 +464,15 @@ describe('ZipPackage.open on overlapping local headers', () => {
         }
     });
 });
+
+describe('ZipPackage.writes_within_read_limits', () => {
+    it('is false once a changed part could not be read back', () => {
+        const zip = ZipPackage.open(single_member_zip({ content: Buffer.from('part') }));
+        expect(zip.writes_within_read_limits()).toBe(true);
+        // Only its length matters here, and that much memory is a lot for a test.
+        zip.replace('xl/member.bin', { length: 256 * 1024 * 1024 + 1 } as Uint8Array);
+        expect(zip.writes_within_read_limits()).toBe(false);
+        zip.remove('xl/member.bin');
+        expect(zip.writes_within_read_limits()).toBe(true);
+    });
+});
