@@ -935,22 +935,26 @@ describe('Parquet sorted and filtered views read in order', () => {
         Array.from({ length: 100 }, (_, i) => [String(from + step * i), text(from + step * i)]);
 
     it.each([['down', 1], ['up', -1]] as const)('reads pages past the one asked for when scrolling %s', async (_name, way) => {
-        const source = await ParquetDataSource.create(bytes_of(scattered()));
+        const rows = scattered();
+        const row_of = new Map(rows.map(([n], row) => [n, row]));
+        const source = await ParquetDataSource.create(bytes_of(rows));
         const { core, page, sort } = paged(source);
         try {
             await sort('asc');
             const calls = spy_read_rows_at();
             for (let i = 0; i < 20; i++) {
                 const index = way > 0 ? i : 40 - i;
-                expect(raws(await page(index))).toEqual(expected(index * 100));
+                const shown = await page(index);
+                expect(raws(shown)).toEqual(expected(index * 100));
+                expect(shown.sourceRows).toEqual(expected(index * 100).map(([n]) => row_of.get(Number(n))));
             }
             const text = calls.filter((call) => call.columns.includes(1));
             // 1 page, then 4, 10 and 5 more or 10: far fewer reads than pages.
             expect(text.length).toBeLessThanOrEqual(11);
             expect(text.every((call) => call.rows.length <= 256)).toBe(true);
             // Nothing is read twice.
-            const rows = text.flatMap((call) => call.rows);
-            expect(new Set(rows).size).toBe(rows.length);
+            const read = text.flatMap((call) => call.rows);
+            expect(new Set(read).size).toBe(read.length);
         } finally {
             core.dispose();
             source.close();
@@ -1041,6 +1045,49 @@ describe('Parquet sorted and filtered views read in order', () => {
             expect(await page(3, 50)).toMatchObject({ type: 'rowPageSize' });
         } finally {
             core.dispose();
+            source.close();
+        }
+    });
+
+    it('reads few short pages ahead, not more than are kept until they are asked for', async () => {
+        const source = await ParquetDataSource.create(bytes_of(scattered()));
+        const { core, page, sort } = paged(source);
+        try {
+            await sort('asc');
+            const ahead = vi.spyOn(source, 'read_rows_ahead');
+            for (let index = 0; index < 100; index++) {
+                expect(raws(await page(index, 10))[0]).toEqual([String(index * 10), 'zone 0']);
+            }
+            expect(ahead.mock.calls.map(([, rows]) => rows.length)).toEqual([40, 160, 160, 160, 160, 160, 160]);
+        } finally {
+            core.dispose();
+            source.close();
+        }
+    });
+
+    it('counts a value read ahead that is too large to show', async () => {
+        const huge = 'q'.repeat(17_000_000);
+        const source = await ParquetDataSource.create(bytes_of(scattered((n) => n === 245 ? huge : 'short', 600)));
+        try {
+            const rows = Array.from({ length: 600 }, (_, row) => row);
+            const sorted = rows.sort((a, b) => (a * 2503) % 600 - (b * 2503) % 600);
+            expect(source.read_rows_ahead(0, sorted.slice(0, 200), 8 * 1024 * 1024)?.rows).toHaveLength(200);
+            expect(source.read_rows_ahead(0, sorted.slice(100, 400), 8 * 1024 * 1024)).toBeUndefined();
+        } finally {
+            source.close();
+        }
+    });
+
+    it('does not read ahead in a file whose binary values repeat, which are copied for every row too', async () => {
+        const blob = new Uint8Array(1_000).fill(4);
+        const source = await ParquetDataSource.create(writeParquet({
+            variables: [{ name: 'blob', type: 'binary', values: Array.from({ length: 600 }, () => blob) }],
+        }));
+        try {
+            const calls = spy_read_rows_at();
+            expect(source.read_rows_ahead(0, [0, 5, 9], 8 * 1024 * 1024)).toBeUndefined();
+            expect(calls).toEqual([]);
+        } finally {
             source.close();
         }
     });

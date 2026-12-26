@@ -308,6 +308,8 @@ const DEFAULT_MAX_CACHED_ROW_CELLS = 1_000_000;
 const DEFAULT_MAX_CACHED_ROW_BYTES = 64 * 1024 * 1024;
 /** Rows, and bytes, one read of a page with pages past it takes at most (see `read_ahead`). */
 const READ_AHEAD_ROWS = 1_000;
+/** Far fewer than the cache holds, so short pages do not push each other out before they are asked for. */
+const READ_AHEAD_PAGES = 16;
 const READ_AHEAD_BYTES = 8 * 1024 * 1024;
 const DEFAULT_MAX_CACHED_TRANSFORM_CELLS = 1_000_000;
 const DEFAULT_MAX_CACHED_TRANSFORM_BYTES = 64 * 1024 * 1024;
@@ -2545,6 +2547,7 @@ export class ViewerPanelCore {
         const pages = Math.min(
             1 + 3 * behind,
             Math.floor(READ_AHEAD_ROWS / count),
+            READ_AHEAD_PAGES,
             // As heavy as the pages behind.
             Math.floor(READ_AHEAD_BYTES / Math.max(1, bytes / behind)),
         );

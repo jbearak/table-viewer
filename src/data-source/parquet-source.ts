@@ -136,8 +136,8 @@ interface ColumnPlan {
     readonly chunk_bytes: readonly number[];
     /** Per row group: whether a stored value may decode more than once. */
     readonly repeats: readonly boolean[];
-    /** Whether some chunk's encoding makes a value anew for every row that
-     *  repeats it, where a dictionary's rows share one. */
+    /** Whether a value is made anew for every row that repeats it: any binary
+     *  one, and text by some encodings, where a dictionary's rows share one. */
     readonly copies: boolean;
 }
 
@@ -272,7 +272,9 @@ function plan_column(variable: ParquetVariable, reader_index: number): ColumnPla
         row_bytes,
         chunk_bytes,
         repeats,
-        copies: !fixed && chunks.some((chunk) => chunk?.encodings.includes('DELTA_BYTE_ARRAY')),
+        copies: cell === 'binary'
+            ? repeats.includes(true)
+            : !fixed && chunks.some((chunk) => chunk?.encodings.includes('DELTA_BYTE_ARRAY')),
     };
 }
 
@@ -1498,11 +1500,13 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
                 }
                 positions.forEach((p, j) => {
                     const k = call.positions[p];
-                    const cell = this.render_cell(
-                        this.plans[columns[k]], labels[k], cells[i][j], row, columns[k],
-                    );
+                    const value = cells[i][j];
+                    const cell = this.render_cell(this.plans[columns[k]], labels[k], value, row, columns[k]);
                     out[k] = cell;
-                    text_bytes += 2 * (cell?.raw?.length ?? 0) + (cell?.rawByteLength ?? 0);
+                    // The value itself, which a cell too large to show, or cut short, does not count.
+                    text_bytes += value instanceof Uint8Array
+                        ? value.length
+                        : 2 * (typeof value === 'string' ? value : cell?.raw ?? '').length;
                 });
             });
             on_text?.(text_bytes);
