@@ -8,19 +8,20 @@ import { expand_tilde, is_existing_directory } from './compare-path-complete';
  *
  * A nearby file (the Compare dialog's already-entered path) takes precedence.
  * If it has no usable parent, fall back to the last directory selected in any
- * file picker. Missing folders are ignored so Electron can use its normal
- * platform default instead of receiving a stale `defaultPath`.
+ * file picker. Missing folders, and folders on a drive that does not answer,
+ * are ignored so Electron can use its normal platform default instead of
+ * receiving a `defaultPath` that is stale or would hang the dialog.
  */
-export function open_dialog_directory(
+export async function open_dialog_directory(
     remembered_directory: string,
     nearby_file?: string,
     tilde_home?: string,
-): string | undefined {
+): Promise<string | undefined> {
     if (nearby_file && nearby_file.trim() !== '') {
         const nearby_directory = path.dirname(expand_tilde(nearby_file, tilde_home));
-        if (is_existing_directory(nearby_directory)) return nearby_directory;
+        if (await is_existing_directory(nearby_directory)) return nearby_directory;
     }
-    return is_existing_directory(remembered_directory)
+    return await is_existing_directory(remembered_directory)
         ? remembered_directory
         : undefined;
 }

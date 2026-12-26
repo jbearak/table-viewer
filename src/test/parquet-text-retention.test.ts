@@ -1,4 +1,5 @@
 import * as v8 from 'node:v8';
+import { page_cells } from './helpers/row-page';
 import * as vm from 'node:vm';
 import { describe, expect, it } from 'vitest';
 import { writeParquet } from 'dta-parser-1.1';
@@ -24,7 +25,7 @@ describe('a Parquet sheet paged down for heavy rows', () => {
         let source: ParquetDataSource | undefined = await ParquetDataSource.create(writeParquet({
             variables: [{ name: 'doc', type: 'string', values }],
         }));
-        let posted: { type: string; estimatedRowBytes?: number; rows?: { raw: string }[][] }[] = [];
+        let posted: { type: string; estimatedRowBytes?: number; rows?: unknown }[] = [];
         let core: ViewerPanelCore | undefined = new ViewerPanelCore({
             webview: { postMessage: async (message: never) => { posted.push(message); return true; } },
         } as never, source);
@@ -36,7 +37,7 @@ describe('a Parquet sheet paged down for heavy rows', () => {
         expect(page).toBe(20);
         await request(page);
         // Booleans, so no assertion keeps a reference to the text.
-        expect(posted[1].type === 'rowData' && posted[1].rows![19][0].raw === values[19]).toBe(true);
+        expect(posted[1].type === 'rowData' && page_cells(posted[1].rows)[19][0]?.raw === values[19]).toBe(true);
         posted = [];
         values.length = 0;
         source.close();

@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { page_cells } from './helpers/row-page';
 import {
     InvalidPersistedTransformError,
     TransformAdmissionLapsedError,
@@ -286,8 +287,8 @@ describe('ViewerPanelCore', () => {
         expect(rd.requestId).toBe('r1');
         expect(rd.sheetIndex).toBe(0);
         expect(rd.startRow).toBe(10);
-        expect(rd.rows.length).toBe(5);
-        expect(rd.rows[0][0].raw).toBe('10');
+        expect(page_cells(rd.rows)).toHaveLength(5);
+        expect(page_cells(rd.rows)[0][0]?.raw).toBe('10');
         expect(rd.generation).toBe(core.generation);
     });
 
@@ -596,8 +597,36 @@ describe('ViewerPanelCore', () => {
         expect(src.read_rows_calls).toBe(1);
     });
 
-    it('computes each row-window cache weight only once', async () => {
-        let formatted_reads = 0;
+    it('posts and caches a wide page in a few arrays, not an object a cell', async () => {
+        const { panel, posted } = make_panel();
+        const source = new StubSource(1000);
+        const columns = 5_000;
+        vi.spyOn(source, 'read_rows').mockImplementation((_sheet, start, count) => ({
+            startRow: start,
+            rows: Array.from({ length: count }, (_, r) => Array.from({ length: columns }, (_, c) => {
+                const raw = `${start + r}:${c}`;
+                return { raw, formatted: raw, bold: false, italic: false, rawType: 'string' as const };
+            })),
+        }));
+        const core = new ViewerPanelCore(panel, source);
+        await core.handle_message({
+            type: 'requestRows', sheetIndex: 0, startRow: 0, count: 13, requestId: 'wide', generation: core.generation,
+        });
+        const { rows } = posted.find((message) => message.type === 'rowData');
+
+        const objects = (value: unknown): number => typeof value !== 'object' || value === null ? 0
+            : ArrayBuffer.isView(value) ? 1
+                : Object.values(value).reduce((total: number, item) => total + objects(item), 1);
+        expect(objects(rows)).toBeLessThan(20);
+        expect(page_cells(rows)[12][4_999]?.raw).toBe('12:4999');
+        // The cached window is the page posted; no other form of it is kept.
+        const [cached] = (core as unknown as { cache: Map<string, { rows: unknown }> }).cache.values();
+        expect(cached.rows).toBe(rows);
+        expect(objects(cached)).toBeLessThan(20);
+    });
+
+    it('weighs and packs each row window only once', async () => {
+        const formatted_reads = new Map<number, number>();
         class WeightedSource extends StubSource {
             override read_rows(_sheet: number, start: number, count: number): RowWindow {
                 this.read_rows_calls++;
@@ -608,7 +637,7 @@ describe('ViewerPanelCore', () => {
                         return [{
                             raw,
                             get formatted() {
-                                formatted_reads += 1;
+                                formatted_reads.set(start, (formatted_reads.get(start) ?? 0) + 1);
                                 return raw;
                             },
                             bold: false,
@@ -630,11 +659,15 @@ describe('ViewerPanelCore', () => {
         });
 
         await request(0);
-        expect(formatted_reads).toBe(5);
+        const first_page = formatted_reads.get(0);
+        expect(first_page).toBeGreaterThanOrEqual(5);
         await request(5);
         // Only the newly inserted page is measured; the first page is not
         // traversed again merely to recompute aggregate cache weight.
-        expect(formatted_reads).toBe(10);
+        expect(formatted_reads.get(5)).toBeGreaterThanOrEqual(5);
+        // Nor when it is posted again, from the cache.
+        await request(0);
+        expect(formatted_reads.get(0)).toBe(first_page);
     });
 
     it('computes histograms lazily, caches by source/sheet/column, and reuses across view generations', async () => {
@@ -1055,7 +1088,7 @@ describe('ViewerPanelCore', () => {
             generation: core.generation,
         });
         const page = posted.find((message) => message.type === 'rowData');
-        expect(page.rows.map((row: RenderedCell[]) => row[0].raw))
+        expect(page_cells(page.rows).map((row) => row[0]?.raw))
             .toEqual(['4', '3', '2']);
     });
 
@@ -1090,7 +1123,7 @@ describe('ViewerPanelCore', () => {
             const page = posted.find((message) => (
                 message.type === 'rowData' && message.requestId === page_id
             ));
-            return page.rows.map((row: RenderedCell[]) => row[0].raw);
+            return page_cells(page.rows).map((row) => row[0]?.raw);
         };
         const sort = {
             sort: [{ colIndex: 0, direction: 'desc' as const }],
@@ -2667,7 +2700,7 @@ describe('ViewerPanelCore', () => {
             requestId: 'committed', generation: installed_generation + 1,
         });
         const rows = posted.find((message) => message.type === 'rowData');
-        expect(rows.rows.map((row: RenderedCell[]) => row[0].raw)).toEqual(['0', '1']);
+        expect(page_cells(rows.rows).map((row) => row[0]?.raw)).toEqual(['0', '1']);
     });
 
     it('does not let old receiver cleanup clear newer same-sheet work', async () => {

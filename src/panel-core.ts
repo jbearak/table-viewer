@@ -59,9 +59,9 @@ import {
     MEASURED_PAGE_GATE_BYTES,
     page_rows_for_row_bytes,
     rendered_cell_weight,
-    rows_with_own_text,
     TextUnitMemo,
 } from './data-source/row-text-weight';
+import { pack_row_page, type PackedRowPage } from './row-page-codec';
 import { MAX_PENDING_APPENDED_ROWS } from './pending-changes';
 
 const MAX_CACHED_FORMULA_RESULT_BYTES = 16 * 1024 * 1024;
@@ -279,8 +279,11 @@ export function measure_window(
 }
 
 interface CachedRowWindow {
-    readonly window: TransformedRowWindow;
+    readonly startRow: number;
+    readonly rows: PackedRowPage;
+    readonly sourceRows: number[];
     readonly cells: number;
+    /** What the rows weigh unpacked (see rendered_cell_weight), as the page limits count them. */
     readonly bytes: number;
     /** The window's one row is a blank stand-in for a row too heavy to post. */
     readonly withheld?: true;
@@ -2310,16 +2313,14 @@ export class ViewerPanelCore {
         }
 
         const key = `${msg.sheetIndex}:${start_row}:${msg.count}`;
-        const cached = this.cache.get(key);
-        let window: TransformedRowWindow;
-        let withheld = false;
-        if (cached !== undefined) {
-            window = cached.window;
-            withheld = cached.withheld === true;
+        let page = this.cache.get(key);
+        if (page !== undefined) {
             // LRU touch: re-insert to mark most-recently-used.
             this.cache.delete(key);
-            this.cache.set(key, cached);
+            this.cache.set(key, page);
         } else {
+            let window: TransformedRowWindow;
+            let withheld = false;
             try {
                 // Never for rows heavy enough to have been paged down.
                 const ahead = measured && floor === 0
@@ -2368,27 +2369,22 @@ export class ViewerPanelCore {
                 withheld = true;
                 this.on_row_withheld?.(msg.sheetIndex, window.sourceRows[0]);
             }
-            // A raise sets the floor now, before the window is cached, so
-            // the cells below get text of their own on the first heavy row too.
             if (measure?.kind === 'raise') this.row_bytes_floor.set(msg.sheetIndex, measure.rowBytes);
-            if (measure !== undefined && (this.row_bytes_floor.get(msg.sheetIndex) ?? 0) > 0) {
-                // A sheet paged down for heavy rows keeps many small windows
-                // cached, and pqparser's cells are pieces of a whole decoded
-                // read: give the cached cells text of their own. Other sheets'
-                // windows are big enough to leave the cache as they did.
-                window = { ...window, rows: rows_with_own_text(window.rows) };
-            }
             const weight = this.row_window_weight(window);
-            if (measure !== undefined) {
-                this.cache_window(key, { window, ...weight, ...(withheld ? { withheld: true as const } : {}) });
-            } else if (msg.count === 1 && window.rows.length === 1 && weight.bytes > MAX_ROW_TEXT_BYTES) {
-                // A one-row page is the smallest the grid asks for; a row
-                // this heavy is not sent. A short window at the end of a
-                // sheet is a different request and is sent as it is.
-                window = { startRow: window.startRow, rows: [], sourceRows: [] };
-            } else {
-                this.cache_window(key, { window, ...weight });
-            }
+            // A one-row page is the smallest the grid asks for; a row
+            // this heavy is not sent. A short window at the end of a
+            // sheet is a different request and is sent as it is.
+            const refused = measure === undefined && msg.count === 1 && window.rows.length === 1
+                && weight.bytes > MAX_ROW_TEXT_BYTES;
+            if (refused) window = { startRow: window.startRow, rows: [], sourceRows: [] };
+            page = {
+                startRow: window.startRow,
+                rows: pack_row_page(window.rows),
+                sourceRows: window.sourceRows,
+                ...weight,
+                ...(withheld ? { withheld: true as const } : {}),
+            };
+            if (!refused) this.cache_window(key, page);
             if (measure?.kind === 'raise') {
                 // Cached first: a request for the same rows while this one
                 // waits is answered from the cache rather than charged again.
@@ -2410,17 +2406,17 @@ export class ViewerPanelCore {
         const posted = await this.post({
             type: 'rowData',
             sheetIndex: msg.sheetIndex,
-            startRow: window.startRow,
-            rows: window.rows,
-            sourceRows: window.sourceRows,
-            ...(withheld ? { withheld: true as const } : {}),
+            startRow: page.startRow,
+            rows: page.rows,
+            sourceRows: page.sourceRows,
+            ...(page.withheld ? { withheld: true as const } : {}),
             requestId: msg.requestId,
             generation: this._generation,
         }, receiver_epoch);
         if (!posted || this.disposed || this.receiver_epoch !== receiver_epoch) return;
         await this.on_row_window_served?.(msg, {
-            startRow: window.startRow,
-            sourceRows: window.sourceRows,
+            startRow: page.startRow,
+            sourceRows: page.sourceRows,
         }, receiver_epoch);
     }
 
@@ -2487,7 +2483,12 @@ export class ViewerPanelCore {
             const window = page(at);
             // One that could not be posted as it is answers when it is asked for.
             if (measure_window(window, count, 0, this.unreadable_rows(sheet_index, window)).kind === 'post') {
-                this.cache_window(key(at), { window, ...this.row_window_weight(window) });
+                this.cache_window(key(at), {
+                    startRow: window.startRow,
+                    rows: pack_row_page(window.rows),
+                    sourceRows: window.sourceRows,
+                    ...this.row_window_weight(window),
+                });
             }
         }
         return page(start_row);
@@ -2539,7 +2540,7 @@ export class ViewerPanelCore {
             type: 'rowData',
             sheetIndex: msg.sheetIndex,
             startRow: start_row,
-            rows: [],
+            rows: pack_row_page([]),
             sourceRows: [],
             unavailable: true,
             requestId: msg.requestId,

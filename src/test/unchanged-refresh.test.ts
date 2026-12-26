@@ -18,6 +18,7 @@ import {
     attach_viewer, profile_for, type ViewerControllerOptions, type ViewerProfile,
 } from '../viewer-controller';
 import { dense_mulrk_workbook } from './helpers/biff8-workbook';
+import { page_cells } from './helpers/row-page';
 import { versioned_state_store } from './helpers/versioned-state-store';
 import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
 import { open_xlsx } from './helpers/xlsx-viewer';
@@ -146,7 +147,7 @@ async function open(
                 message.type === 'rowData' && message.requestId === requestId)).toBe(true));
             const reply = messages().find((message): message is Extract<HostMessage, { type: 'rowData' }> =>
                 message.type === 'rowData' && message.requestId === requestId)!;
-            return reply.rows.map((row) => row?.[0]?.raw as string | undefined);
+            return page_cells(reply.rows).map((row) => row[0]?.raw as string | undefined);
         },
         /** Forget what opening cost, so what follows is one refresh's. */
         start() { builds.length = 0; files.forget(); },

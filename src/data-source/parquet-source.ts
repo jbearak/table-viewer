@@ -26,13 +26,18 @@ import type {
     IndexedRows,
     RawCell,
     RenderedCell,
+    StoredColumn,
+    StoredColumnPart,
 } from './interface';
+import { PARQUET_READ_BYTES, type ParquetFileReads } from './parquet-file-reads';
+import type { RowRange } from './parquet-page-map';
 import { temporal_text, type TemporalColumn } from './parquet-temporal';
 import { is_source_file_changed } from './source-file';
 import { raw_stata_missing_cell } from './stata-missing-cell';
 import {
     DECODE_WINDOW_ROWS,
     MAX_TEXT_STRL_BYTES,
+    STORED_BYTES_PER_READ,
     TableReaderSource,
     assert_value_label_limits,
     is_missing_code,
@@ -88,6 +93,13 @@ export const PARQUET_SCAN_BUDGET = 64 * 1024 * 1024;
 export const PARQUET_SCAN_ROWS = 2048;
 /** Columns one read asks for, at most. */
 export const PARQUET_BATCH_COLUMNS = 16;
+/**
+ * Rows one read of a column alone takes, at most, and the bytes more than a
+ * window of them may decode (see `alone_rows`): long text gains nothing from
+ * larger reads, which only hold more of it.
+ */
+export const PARQUET_ALONE_READ_ROWS = 16_384;
+export const PARQUET_ALONE_READ_BUDGET = 4 * 1024 * 1024;
 
 // Bytes counted per decoded value: a number or bigint and its missing code;
 // a text value's array slot and string header (plus twice its length); a
@@ -165,6 +177,19 @@ interface ReadPlan {
     readonly overflow: boolean;
 }
 
+/** What is known of a column with no bound from reading it. */
+interface AloneReads {
+    /** The most rows one read took. */
+    rows: number;
+    /**
+     * The length of the longest value read; infinite once the reader stopped
+     * on more rows than a window.
+     */
+    longest: number;
+    /** Every row before this one has been read. */
+    end: number;
+}
+
 /** One block's decoded columns, by table column. */
 interface DecodedBlock {
     readonly start: number;
@@ -177,6 +202,14 @@ interface DecodedBlock {
 
 /** Receives decoded column `k` (a position in the columns asked for). */
 type ColumnSink = (k: number, column: TableColumn, from: number, at: number, count: number) => void;
+
+/** Rows [at, at + count) of column `k` of a bounded read, decoded. */
+interface BoundedPart {
+    readonly k: number;
+    readonly decoded: TableColumn;
+    readonly at: number;
+    readonly count: number;
+}
 
 function utf8_bytes_at_least(text: string, limit: number): boolean {
     return text.length * 3 + 1 > limit && Buffer.byteLength(text) + 1 > limit;
@@ -192,6 +225,21 @@ function too_large_text(): Error {
     return new TooLargeText(
         `Parquet text value is too large to show safely (max ${MAX_TEXT_STRL_BYTES} bytes)`,
     );
+}
+
+function assert_text_size(value: string | Uint8Array): void {
+    if (typeof value === 'string' && utf8_bytes_at_least(value, MAX_TEXT_STRL_BYTES)) {
+        throw too_large_text();
+    }
+}
+
+function longest_value(values: readonly (string | Uint8Array)[]): number {
+    let longest = 0;
+    for (let i = 0; i < values.length; i++) {
+        const { length } = values[i];
+        if (length > longest) longest = length;
+    }
+    return longest;
 }
 
 /** Whether `error` is the reader stopping a read that needed more memory than its module may hold. */
@@ -635,10 +683,16 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
      */
     private readonly unreadable = new Map<number, Set<number>>();
     private readonly unreadable_rows = new Set<number>();
+    /** What the reads so far of a column read alone found, by column (see `alone_rows`). */
+    private readonly alone_reads = new Map<number, AloneReads>();
     /** Cells the reader could not read alone, so a read can tell its descent found one. */
     private unreadable_reads = 0;
 
-    protected constructor(reader: ParquetReader) {
+    protected constructor(
+        reader: ParquetReader,
+        /** The reader's reads of its file, for one on disk. */
+        protected readonly reads?: ParquetFileReads,
+    ) {
         const readable: { variable: ParquetVariable; index: number }[] = [];
         reader.variables.forEach((variable, index) => {
             if (variable.columnKind !== null) readable.push({ variable, index });
@@ -683,6 +737,7 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
     protected override on_close(): void {
         this.block = undefined;
         this.oversized_block = undefined;
+        this.reads?.close();
     }
 
     /**
@@ -853,7 +908,7 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         count: number,
     ): TableColumn[] {
         const indices = columns.map((column) => this.plans[column].reader_index);
-        return this.reading(() => this.open_reader().readColumns(indices, { start, count }));
+        return this.reading(() => this.held_reader().readColumns(indices, { start, count }));
     }
 
     protected override async_scan_rows_per_chunk(column_count: number): number {
@@ -872,10 +927,19 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         );
         let bytes = 0;
         const labels = columns.map((column) => this.labels_of(column));
-        this.read_window(start, count, columns, (k, column, from, at, n) => {
-            bytes += this.render_column(
-                rows, k, columns[k], labels[k], column, from, at, n, start,
-            );
+        const block_start = Math.floor(start / this.block_rows) * this.block_rows;
+        this.checked_once(() => {
+            const [from_row, row_count] = this.reads === undefined || this.keeps_block(columns, block_start)
+                ? [block_start, this.block_rows]
+                : [start, count];
+            const held = this.block?.start === block_start ? this.block.columns : undefined;
+            for (const { first, part } of this.parts(columns, from_row, row_count, held)) {
+                this.read_window(start, count, part, (k, column, from, at, n) => {
+                    bytes += this.render_column(
+                        rows, first + k, part[k], labels[first + k], column, from, at, n, start,
+                    );
+                });
+            }
         });
         this.blank_unreadable(rows, start);
         return { rows, cellCount: count * columns.length, byteCount: bytes };
@@ -887,6 +951,62 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         rows.forEach((row, i) => {
             if (this.unreadable_rows.has(start + i)) row.fill(null);
         });
+    }
+
+    /**
+     * `columns` in parts to read one after another. A part is read in batches
+     * and then a column at a time, going back over the same stretch of the
+     * file, so each needs no more of the file for rows [start, start + count)
+     * than `reads` keeps. Columns already `held` need none.
+     */
+    private *parts(
+        columns: readonly number[],
+        start: number,
+        count: number,
+        held?: ReadonlyMap<number, unknown>,
+    ): Generator<{ first: number; part: readonly number[] }> {
+        let first = 0;
+        let bytes = 0;
+        if (this.reads !== undefined) {
+            for (let k = 0; k < columns.length; k++) {
+                if (held?.has(columns[k])) continue;
+                const needed = this.reads.needed_bytes(this.plans[columns[k]].reader_index, [[start, count]]);
+                if (k > first && bytes + needed > PARQUET_READ_BYTES) {
+                    yield { first, part: columns.slice(first, k) };
+                    first = k;
+                    bytes = 0;
+                }
+                bytes += needed;
+            }
+        }
+        yield { first, part: columns.slice(first) };
+    }
+
+    /**
+     * Whether the block from `block_start` can be kept with all of `columns`,
+     * remembering when it cannot. Asked before they are read in parts: a part
+     * that fits alone would be read for the whole block, not only the window.
+     */
+    private keeps_block(columns: readonly number[], block_start: number): boolean {
+        if (this.oversized_block === block_start) return false;
+        const block = this.block?.start === block_start ? this.block : undefined;
+        const count = Math.min(this.block_rows, this.nobs - block_start);
+        const plan = this.plan_reads(
+            columns.filter((column) => block?.columns.has(column) !== true && block?.alone.has(column) !== true),
+            block_start, block_start + count, PARQUET_BLOCK_BUDGET - (block?.bytes ?? 0), true,
+        );
+        if (!plan.overflow && !plan.batches.some((batch) => this.any_unreadable(batch, block_start, count))) return true;
+        this.block = undefined;
+        this.oversized_block = block_start;
+        return false;
+    }
+
+    /** Tell `reads` which rows of which columns are read next, a call of the reader after another. */
+    private expect_reads(...reads: { columns: readonly number[]; start: number; count: number }[]): void {
+        this.reads?.expect(reads.map(({ columns, start, count }) => ({
+            columns: columns.map((column) => this.plans[column].reader_index),
+            rows: [[start, count]],
+        })));
     }
 
     /**
@@ -921,6 +1041,7 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         for (const column of columns) {
             if (!block.columns.has(column) && !block.alone.has(column)) wanted.push(column);
         }
+        let batches: readonly number[][] = [];
         if (wanted.length > 0) {
             const plan = this.plan_reads(
                 wanted, block.start, block.start + block.count,
@@ -940,25 +1061,30 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
                 this.read_bounded(start, count, columns, PARQUET_BLOCK_BUDGET, sink);
                 return;
             }
-            for (const batch of plan.batches) {
-                let decoded: TableColumn[];
-                try {
-                    decoded = this.decode(batch, block.start, block.count);
-                } catch (error) {
-                    if (!this.recover(error)) throw error;
-                    const found = this.unreadable_reads;
-                    // Not kept: this window and later ones in the block are read alone.
-                    this.oversized_block = block_start;
-                    this.read_bounded(start, count, columns, PARQUET_BLOCK_BUDGET, sink);
-                    if (this.unreadable_reads === found) this.shrink(block.start, block.start + block.count, block.count);
-                    return;
-                }
-                batch.forEach((column, j) => {
-                    block.columns.set(column, decoded[j]);
-                    block.bytes += this.bound(column, block.start, block.start + block.count);
-                });
-            }
+            batches = plan.batches;
             for (const column of plan.alone) block.alone.add(column);
+        }
+        this.expect_reads(
+            ...batches.map((batch) => ({ columns: batch, start: block.start, count: block.count })),
+            ...columns.filter((column) => block.alone.has(column)).map((column) => ({ columns: [column], start, count })),
+        );
+        for (const batch of batches) {
+            let decoded: TableColumn[];
+            try {
+                decoded = this.decode(batch, block.start, block.count);
+            } catch (error) {
+                if (!this.recover(error)) throw error;
+                const found = this.unreadable_reads;
+                // Not kept: this window and later ones in the block are read alone.
+                this.oversized_block = block_start;
+                this.read_bounded(start, count, columns, PARQUET_BLOCK_BUDGET, sink);
+                if (this.unreadable_reads === found) this.shrink(block.start, block.start + block.count, block.count);
+                return;
+            }
+            batch.forEach((column, j) => {
+                block.columns.set(column, decoded[j]);
+                block.bytes += this.bound(column, block.start, block.start + block.count);
+            });
         }
         columns.forEach((column, k) => {
             const held = block.columns.get(column);
@@ -973,10 +1099,45 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
 
     /**
      * Read `columns` over rows [start, start + count) in batches bounded by
-     * `budget` each, handing each batch to `sink` before reading the next.
-     * A column with no bound, or whose bound passes the budget, is read alone
-     * in ranges of 256 rows.
+     * `budget` each, giving each batch before reading the next. A column with
+     * no bound, or whose bound passes the budget, is read alone (see
+     * `alone_rows`). With `copies`, a bound counts `level_copies`.
      */
+    private *bounded_parts(
+        start: number,
+        count: number,
+        columns: readonly number[],
+        budget: number,
+        copies = false,
+    ): Generator<BoundedPart, void> {
+        const position = new Map(columns.map((column, k) => [column, k]));
+        const plan = this.plan_reads(columns, start, start + count, budget, false, copies);
+        this.expect_reads(...[...plan.batches, ...plan.alone.map((column) => [column])].map((read) => ({ columns: read, start, count })));
+        for (const batch of plan.batches) {
+            const parts: BoundedPart[] = [];
+            this.decode_batch(batch, start, count, (j, decoded, at, n) => {
+                parts.push({ k: position.get(batch[j])!, decoded, at, count: n });
+            });
+            yield* parts;
+        }
+        for (const column of plan.alone) {
+            for (let at = 0; at < count;) {
+                const row = start + at;
+                const n = Math.min(this.alone_rows(column, row), count - at);
+                const parts: BoundedPart[] = [];
+                const part = (decoded: TableColumn, offset: number, m: number) => {
+                    this.note_values(column, decoded, row + offset, m);
+                    parts.push({ k: position.get(column)!, decoded, at: at + offset, count: m });
+                };
+                if (n <= DECODE_WINDOW_ROWS) this.decode_alone(column, row, n, part);
+                // Too much for one read after all: the next try reads fewer rows.
+                else if (!this.decode_many(column, row, n, part)) continue;
+                yield* parts;
+                at += n;
+            }
+        }
+    }
+
     private read_bounded(
         start: number,
         count: number,
@@ -984,24 +1145,92 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         budget: number,
         sink: ColumnSink,
     ): void {
-        const position = new Map(columns.map((column, k) => [column, k]));
-        const plan = this.plan_reads(columns, start, start + count, budget, false);
-        for (const batch of plan.batches) {
-            this.decode_batch(batch, start, count, (j, decoded, at, n) => {
-                sink(position.get(batch[j])!, decoded, 0, at, n);
-            });
+        for (const part of this.bounded_parts(start, count, columns, budget)) {
+            sink(part.k, part.decoded, 0, part.at, part.count);
         }
-        for (const column of plan.alone) {
-            for (let at = 0; at < count;) {
-                const row = start + at;
-                const chunk_end = (Math.floor(row / DECODE_WINDOW_ROWS) + 1) * DECODE_WINDOW_ROWS;
-                const n = Math.min(this.window_rows_at(row), count - at, chunk_end - row);
-                this.decode_alone(column, start + at, n, (decoded, offset, m) => {
-                    sink(position.get(column)!, decoded, 0, at + offset, m);
-                });
-                at += n;
+    }
+
+    /**
+     * Rows the next read of `column` alone takes from `row`, at most. The
+     * footer does not say how often a few stored values repeat, so the first
+     * read takes one window. Each later one takes four times the rows of the
+     * largest before it, while that many values as long as the longest read
+     * so far fit `PARQUET_ALONE_READ_BUDGET`.
+     */
+    private alone_rows(column: number, row: number): number {
+        const window = this.window_rows_at(row);
+        const reads = this.alone_reads.get(column);
+        if (window === DECODE_WINDOW_ROWS && reads !== undefined && !this.unreadable.has(column)) {
+            const rows = Math.min(reads.rows * 4, PARQUET_ALONE_READ_ROWS, this.rows_that_fit(column, reads, row));
+            if (rows > DECODE_WINDOW_ROWS) return rows;
+        }
+        return Math.min(window, DECODE_WINDOW_ROWS - row % DECODE_WINDOW_ROWS);
+    }
+
+    private rows_that_fit(column: number, reads: AloneReads, row: number): number {
+        const { cell, row_bytes } = this.plans[column];
+        const copied = Math.floor(PARQUET_ALONE_READ_BUDGET / (row_bytes + 2 * reads.longest));
+        if (cell !== 'categorical' || reads.longest === Number.POSITIVE_INFINITY) return copied;
+        // However many rows of one row group are read, each level is held once.
+        const shared = Math.floor(PARQUET_ALONE_READ_BUDGET / row_bytes);
+        return Math.max(copied, Math.min(shared, this.group_end(row) - row));
+    }
+
+    /** Record a read of `count` rows of `column` from `start`, for `alone_rows`. */
+    private note_values(column: number, decoded: TableColumn, start: number, count: number): void {
+        // A read of a categorical column decodes every level, however few rows
+        // it takes: at a window each, those reads take longer than the rows.
+        if (decoded.kind !== 'string' && decoded.kind !== 'dictionary') return;
+        const reads = this.alone_reads.get(column) ?? { rows: 0, longest: 0, end: 0 };
+        reads.longest = Math.max(reads.longest, longest_value(decoded.values));
+        reads.rows = Math.max(reads.rows, count);
+        if (start <= reads.end) reads.end = Math.max(reads.end, start + count);
+        this.alone_reads.set(column, reads);
+    }
+
+    /**
+     * Read `count` rows of `column` alone, more than a window, for `part`.
+     * False when they are too much for one read; fewer are then to be tried.
+     *
+     * A small file can hold a long value that many rows repeat, after short
+     * ones. So of rows not read before, one in each of 256 even stretches,
+     * picked at random, is looked at first: as many rows as a window, each with
+     * its own copy of its value. That finds any run of long values over two
+     * stretches long, and misses 450 scattered ones less than once in 1,000
+     * reads. Past that the reader's own memory limit stops the read, as it does
+     * a window's.
+     */
+    private decode_many(
+        column: number,
+        start: number,
+        count: number,
+        part: (decoded: TableColumn, at: number, n: number) => void,
+    ): boolean {
+        const reads = this.alone_reads.get(column)!;
+        let decoded: TableColumn;
+        try {
+            if (
+                start + count > reads.end
+                && (this.plans[column].cell !== 'categorical' || start + count > this.group_end(start))
+            ) {
+                const stretch = count / DECODE_WINDOW_ROWS;
+                const rows = Array.from({ length: DECODE_WINDOW_ROWS }, (_, i) =>
+                    start + Math.floor((i + Math.random()) * stretch));
+                for (const [value] of this.read_rows_at(rows, [column])) {
+                    if (typeof value === 'string' || value instanceof Uint8Array) {
+                        reads.longest = Math.max(reads.longest, value.length);
+                    }
+                }
+                if (count > this.rows_that_fit(column, reads, start)) return false;
             }
+            [decoded] = this.decode([column], start, count);
+        } catch (error) {
+            if (!this.recover(error)) throw error;
+            reads.longest = Number.POSITIVE_INFINITY;
+            return false;
         }
+        part(decoded, 0, count);
+        return true;
     }
 
     /**
@@ -1017,6 +1246,7 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         end: number,
         budget: number,
         cumulative: boolean,
+        copies = false,
     ): ReadPlan {
         const batches: number[][] = [];
         const alone: number[] = [];
@@ -1025,7 +1255,7 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         let batch_bytes = 0;
         let remaining = budget;
         for (const column of columns) {
-            const bound = this.bound(column, start, end);
+            const bound = this.bound(column, start, end) + (copies ? this.level_copies(column, start, end) : 0);
             if (!Number.isFinite(bound)) {
                 alone.push(column);
                 continue;
@@ -1070,6 +1300,18 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
     }
 
     /**
+     * Bytes `bound` leaves out of a read of categorical `column` over several
+     * row groups, at most: there the reader copies a level for every row, and
+     * no level is longer than its chunk.
+     */
+    private level_copies(column: number, start: number, end: number): number {
+        const plan = this.plans[column];
+        if (plan.cell !== 'categorical' || end <= this.group_end(start)) return 0;
+        const chunks = plan.chunk_bytes.slice(this.group_of(start), this.group_of(end - 1) + 1);
+        return (end - start) * Math.max(...chunks);
+    }
+
+    /**
      * An estimate, from the footer, of what a scan of every row of a text
      * column keeps, which column analysis holds as one string a row: per
      * row, plus every chunk's uncompressed bytes counted two bytes each.
@@ -1084,6 +1326,11 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         const plan = this.plans[column_index];
         if (plan?.cell !== 'text') return undefined;
         return plan.chunk_bytes.reduce((sum, bytes) => sum + bytes, plan.row_bytes * this.nobs);
+    }
+
+    /** Where the row group holding `row` ends. */
+    private group_end(row: number): number {
+        return this.group_starts[this.group_of(row) + 1] ?? this.nobs;
     }
 
     /** The row group holding `row`. */
@@ -1211,7 +1458,7 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         }
         if (value instanceof Uint8Array) return this.binary_raw_cell(value, row, column);
         if (typeof value === 'string') {
-            if (utf8_bytes_at_least(value, MAX_TEXT_STRL_BYTES)) throw too_large_text();
+            assert_text_size(value);
             return { raw: value, rawType: plan.cell === 'decimal' ? 'number' : 'string' };
         }
         return { raw: String(value), rawType: 'number' };
@@ -1247,16 +1494,47 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
             { length: count }, () => new Array<RawCell | null>(columns.length),
         );
         if (columns.length === 0) return rows;
-        this.read_bounded(start, count, columns, PARQUET_SCAN_BUDGET, (k, column, from, at, n) => {
-            const plan = this.plans[columns[k]];
-            for (let i = 0; i < n; i++) {
-                rows[at + i][k] = this.raw_value(
-                    plan, cell_at(column, from + i), start + at + i, columns[k],
-                );
+        this.checked_once(() => {
+            for (const { first, part } of this.parts(columns, start, count)) {
+                this.read_bounded(start, count, part, PARQUET_SCAN_BUDGET, (k, column, from, at, n) => {
+                    const plan = this.plans[part[k]];
+                    for (let i = 0; i < n; i++) {
+                        rows[at + i][first + k] = this.raw_value(
+                            plan, cell_at(column, from + i), start + at + i, part[k],
+                        );
+                    }
+                });
             }
         });
         this.assert_readable(columns, (row) => row >= start && row < end);
         return rows;
+    }
+
+    protected override stored_kind(column: number): StoredColumn['kind'] {
+        const plan = this.plans[column];
+        if (plan.cell === 'bigint') return 'bigint';
+        return plan.fixed ? 'number' : 'text';
+    }
+
+    protected override *stored_parts(
+        start: number,
+        count: number,
+    ): Generator<StoredColumnPart, void> {
+        const still_open = this.lifecycle_check();
+        for (const { first, part } of this.parts(this.all_columns, start, count)) {
+            for (const { k, decoded, at, count: rows } of this.bounded_parts(start, count, part, STORED_BYTES_PER_READ, true)) {
+                const column = first + k;
+                const values = stored_column(decoded);
+                if (values.kind === 'text') {
+                    // A column read alone was measured as it was read.
+                    const longest = this.alone_reads.get(column)?.longest ?? longest_value(values.values);
+                    if (longest * 3 + 1 > MAX_TEXT_STRL_BYTES) values.values.forEach(assert_text_size);
+                }
+                yield { column, values, at, count: rows };
+                still_open();
+            }
+        }
+        this.assert_readable(this.all_columns, (row) => row >= start && row < start + count);
     }
 
     // ------------------------------------------------------------ sparse reads
@@ -1417,7 +1695,8 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
 
     private read_rows_at(rows: readonly number[], columns: readonly number[]): TableCell[][] {
         const indices = columns.map((column) => this.plans[column].reader_index);
-        return this.reading(() => this.open_reader().readRowsAt(rows, indices));
+        this.reads?.expect([{ columns: indices, rows: row_ranges(rows) }]);
+        return this.reading(() => this.held_reader().readRowsAt(rows, indices));
     }
 
     /**
@@ -1647,6 +1926,17 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
     }
 }
 
+/** Sorted `rows` as the runs of consecutive ones they are made of. */
+function row_ranges(rows: readonly number[]): RowRange[] {
+    const ranges: [number, number][] = [];
+    for (const row of rows) {
+        const last = ranges.at(-1);
+        if (last !== undefined && row === last[0] + last[1]) last[1] += 1;
+        else ranges.push([row, 1]);
+    }
+    return ranges;
+}
+
 /** Row `i` of a decoded column, as `readRowsAt` gives it: a null is `MISSING["."]`. */
 function cell_at(column: TableColumn, i: number): TableCell {
     switch (column.kind) {
@@ -1658,6 +1948,18 @@ function cell_at(column: TableColumn, i: number): TableCell {
             return column.missing?.[i] ? MISSING['.'] : column.values[column.codes[i]];
         default:
             return column.missing?.[i] ? MISSING['.'] : column.values[i];
+    }
+}
+
+function stored_column(column: TableColumn): StoredColumn {
+    switch (column.kind) {
+        case 'number':
+        case 'bigint':
+            return column;
+        case 'dictionary':
+            return { kind: 'text', values: column.values, codes: column.codes, nulls: column.missing };
+        default:
+            return { kind: 'text', values: column.values, nulls: column.missing };
     }
 }
 

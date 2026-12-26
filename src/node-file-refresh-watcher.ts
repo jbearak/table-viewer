@@ -5,7 +5,7 @@ import {
     type FileRefreshWatcherEventKind,
     type FileRefreshWatcherFactory,
 } from './file-refresh-watcher';
-import { ABSENT_FILE_STAMP, FileStampPoll } from './file-stamp-poll';
+import { FileStampPoll } from './file-stamp-poll';
 import { canonical_file_key, type ResourceIdentity } from './resource-identity';
 
 export interface NodeFileRefreshWatcherOptions {
@@ -26,7 +26,8 @@ export interface NodeFileRefreshWatcherOptions {
  * and libuv skips the notice that it did. A `FileStampPoll` runs alongside it
  * and reports any change `fs.watch` did not. When directory watching is
  * unavailable (missing directory, platform limits), the poll is the only
- * signal.
+ * signal. It is also the only one on a drive that has yet to answer promptly:
+ * starting `fs.watch` opens and resolves the directory on the calling thread.
  */
 class NodeFileRefreshWatcher implements FileRefreshWatcher {
     private readonly listeners = new Set<(kind: FileRefreshWatcherEventKind) => void>();
@@ -45,11 +46,18 @@ class NodeFileRefreshWatcher implements FileRefreshWatcher {
         this.poll = new FileStampPoll(
             identity.filePath,
             (kind) => this.emit(kind),
-            options.poll_interval_ms,
+            {
+                poll_interval_ms: options.poll_interval_ms,
+                ...(options.force_polling
+                    ? {}
+                    : { on_prompt_answer: () => this.start_native_watcher() }),
+            },
         );
-        if (options.force_polling) return;
+    }
+
+    private start_native_watcher(): void {
         try {
-            this.fs_watcher = fs.watch(identity.directory, (event_type, filename) => {
+            this.fs_watcher = fs.watch(this.identity.directory, (event_type, filename) => {
                 this.handle_directory_event(event_type, filename);
             });
             this.fs_watcher.on('error', () => this.close_native_watcher());
@@ -72,16 +80,9 @@ class NodeFileRefreshWatcher implements FileRefreshWatcher {
         filename: string | Buffer | null,
     ): void {
         if (this.disposed || !this.matches(filename)) return;
-        // Every native event is reported, even one whose stamp matches: the
-        // stamp only tells the poll what has already been reported.
-        const stamp = this.poll.note_reported();
-        if (event_type === 'change') {
-            this.emit('change');
-            return;
-        }
-        // 'rename' covers creation, deletion, and replacement; disambiguate
-        // by current existence like the poll does.
-        this.emit(stamp === ABSENT_FILE_STAMP ? 'delete' : 'create');
+        // 'rename' covers creation, deletion, and replacement; the poll
+        // disambiguates by current existence.
+        this.poll.report_native(event_type === 'change' ? 'change' : undefined);
     }
 
     private close_native_watcher(): void {

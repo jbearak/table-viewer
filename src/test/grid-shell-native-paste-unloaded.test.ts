@@ -4,6 +4,7 @@
 // unloaded row, so before the fix a Copy's paste landed only on the loaded
 // part of its destination, silently. The whole paste must stop instead.
 import 'vitest-canvas-mock';
+import { pack_row_page, type PackedRowPage } from '../row-page-codec';
 import React, { act } from 'react';
 import { cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, beforeAll, expect, it, vi } from 'vitest';
@@ -41,7 +42,7 @@ const ctx = vi.hoisted(() => {
         warnings: [] as string[],
         /** Answer a page's request: its rows in display order, and whether the page is withheld. */
         answer: null as null | ((start: number, count: number) => {
-            rows?: unknown[][];
+            rows: PackedRowPage;
             sourceRows?: number[];
             withheld?: true;
             unavailable?: true;
@@ -161,15 +162,15 @@ async function mount(options: {
     const source = new CsvDataSource(Buffer.from(csv), ',', total, { firstRowIsHeader: true });
     let source_row = (display: number) => options.sorted ? total - 1 - display : display;
     ctx.answer = (start, count) => {
-        if (options.unavailable?.has(start)) return { unavailable: true };
-        if (options.short?.has(start)) return { rows: [], sourceRows: [] };
+        if (options.unavailable?.has(start)) return { rows: pack_row_page([]), unavailable: true };
+        if (options.short?.has(start)) return { rows: pack_row_page([]), sourceRows: [] };
         const end = Math.min(total, start + count);
         const sourceRows = Array.from({ length: end - start }, (_, i) => source_row(start + i));
         if (options.withheld?.has(start)) {
-            return { rows: sourceRows.map(() => ['', '', '']), sourceRows, withheld: true };
+            return { rows: pack_row_page(sourceRows.map(() => [null, null, null])), sourceRows, withheld: true };
         }
-        const rows = sourceRows.map((row) => source.read_rows(0, row, 1).rows[0] as unknown[]);
-        return { rows, sourceRows };
+        const rows = sourceRows.map((row) => source.read_rows(0, row, 1).rows[0]);
+        return { rows: pack_row_page(rows), sourceRows };
     };
     const store = create_edit_session_store({ session_id: 's' });
     const history = create_history_store();

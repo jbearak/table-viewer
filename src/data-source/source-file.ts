@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import { createHash } from 'node:crypto';
+import { on_drive } from '../drive-queue';
 
 const FILE_DIGEST_CHUNK_BYTES = 4 * 1024 * 1024;
 
@@ -123,6 +124,11 @@ export class SourceFile {
         if (this.check_changed()) throw new SourceFileChangedError(this.format);
     }
 
+    /** The file's size when it opened: what every check compares. */
+    get size(): number {
+        return this.opened.size;
+    }
+
     get descriptor(): number {
         if (this.fd === null) throw new Error(`${this.format} source is closed`);
         return this.fd;
@@ -176,12 +182,12 @@ export class SourceFile {
         while (position < size) {
             if (is_cancelled()) throw abort_error(this.format);
             const length = Math.min(chunk.byteLength, size - position);
-            const bytes_read = await new Promise<number>((resolve, reject) => {
+            const bytes_read = await on_drive(this.file_path, () => new Promise<number>((resolve, reject) => {
                 fs.read(fd, chunk, 0, length, position, (error, read) => {
                     if (error) reject(error);
                     else resolve(read);
                 });
-            });
+            }));
             if (bytes_read === 0) {
                 throw new Error(`Unexpected EOF while hashing ${this.format} file`);
             }

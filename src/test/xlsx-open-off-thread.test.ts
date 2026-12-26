@@ -13,6 +13,7 @@ import type { XlsxWorkbookOpenerPort } from '../xlsx-workbook-opener';
 import * as structure from '../xlsx-structural-observation';
 import { read_xlsx_first_rows, xlsx_first_rows_signature } from '../xlsx-first-rows';
 import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
+import { page_cells } from './helpers/row-page';
 import { versioned_state_store } from './helpers/versioned-state-store';
 import { fake_viewer_host } from './mocks/host-ports';
 import * as vscode_mock from './mocks/vscode';
@@ -112,7 +113,7 @@ function attach(options: { compare?: boolean; opener?: ReturnType<typeof held_op
                 expect(found).toBeDefined();
                 return found as Extract<HostMessage, { type: 'rowData' }>;
             });
-            return answer.rows.map((row) => row[0]?.raw);
+            return page_cells(answer.rows).map((row) => row[0]?.raw);
         },
     };
 }
@@ -636,13 +637,13 @@ describe('an .xlsx whose first rows are shown while it parses', () => {
         request(viewer, 'other sheet', 0, 1);
         await vi.waitFor(() => expect(rows(viewer, 'here')).toBeDefined());
         await idle();
-        expect(rows(viewer, 'here')!.rows[0]![0]!.raw).toBe('n401');
+        expect(page_cells(rows(viewer, 'here')!.rows)[0]![0]!.raw).toBe('n401');
         expect(rows(viewer, 'past')).toBeUndefined();
         expect(rows(viewer, 'other sheet')).toBeUndefined();
         await whole(viewer);
         await vi.waitFor(() => expect(rows(viewer, 'other sheet')).toBeDefined());
-        expect(rows(viewer, 'past')!.rows[0]![0]!.raw).toBe('n601');
-        expect(rows(viewer, 'other sheet')!.rows.map((row) => row[0]!.raw)).toEqual(['1', '2']);
+        expect(page_cells(rows(viewer, 'past')!.rows)[0]![0]!.raw).toBe('n601');
+        expect(page_cells(rows(viewer, 'other sheet')!.rows).map((row) => row[0]!.raw)).toEqual(['1', '2']);
     });
 
     it('sends no page asked for before rows further down were known to be heavy', async () => {
@@ -668,7 +669,8 @@ describe('an .xlsx whose first rows are shown while it parses', () => {
         expect(rows(viewer, 'far')).toBeUndefined();
         expect(rows(viewer, 'late')).toBeUndefined();
         void viewer.send({ type: 'requestRows', sheetIndex: 0, startRow: 600, count: page, requestId: 'again', generation: last.generation });
-        await vi.waitFor(() => expect(rows(viewer, 'again')?.rows).toHaveLength(page));
+        await vi.waitFor(() => expect(rows(viewer, 'again')).toBeDefined());
+        expect(page_cells(rows(viewer, 'again')!.rows)).toHaveLength(page);
         expect(last.generation).toBe(first.generation);
     });
 

@@ -5,6 +5,7 @@
 // the press carries the ticket it took into the continuation that finishes it.
 
 import React, { act } from 'react';
+import { row_of_cells } from '../webview/loaded-row';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -119,7 +120,7 @@ vi.mock('../webview/use-row-loader', () => ({
             trim_rows: vi.fn(),
             pin_rows: () => Symbol('pin'),
             unpin_rows: vi.fn(),
-            get_row: grid_mock.get_row,
+            get_row: (row: number) => row_of_cells(grid_mock.get_row(row) as never),
             get_source_row: (display_row: number) => display_row,
             get_cell_raw_for_source: (source_row: number, col: number) => {
                 if (!resident(source_row)) return undefined;
