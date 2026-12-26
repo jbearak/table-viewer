@@ -17,6 +17,8 @@ import { NodeFileRefreshWatcherFactory } from '../../src/node-file-refresh-watch
 const share = vi.hoisted(() => ({
     root: '',
     silent: false,
+    /** What every asynchronous call fails with, if set. */
+    fails: undefined as string | undefined,
     /** Asynchronous calls that wait for the drive to answer. */
     held: [] as Array<{ name: string; file: string; answer: () => void }>,
     /** Every asynchronous call, in the order made. */
@@ -38,6 +40,7 @@ vi.mock('fs', async (import_original) => {
         if (share.silent) {
             await new Promise<void>((answer) => share.held.push({ name, file, answer }));
         }
+        if (share.fails) throw Object.assign(new Error(share.fails), { code: share.fails });
         return call(file, ...rest);
     };
     const synchronous = (name: 'statSync' | 'readlinkSync') => (file: string, ...rest: never[]) => {
@@ -82,7 +85,7 @@ afterEach(async () => {
     for (const cleanup of cleanups.splice(0)) cleanup();
     answer();
     await vi.waitFor(() => expect(drive_calls_out()).toBe(0), WAIT);
-    Object.assign(share, { silent: false, held: [], calls: [], sync: [], listeners: [] });
+    Object.assign(share, { silent: false, fails: undefined, held: [], calls: [], sync: [], listeners: [] });
     for (const name of fs.readdirSync(share.root)) {
         fs.rmSync(path.join(share.root, name), { recursive: true, force: true });
     }
@@ -267,6 +270,36 @@ describe('watching files on a drive that stops answering', () => {
         await vi.waitFor(() => expect(events).toEqual(['change']), WAIT);
         await polled_again(file);
         expect(events).toEqual(['change']);
+    });
+
+    it('goes on watching a drive that works again, though its first answer never came', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+        cleanups.push(() => vi.useRealTimers());
+        const wait_until = (done: () => void) => vi.waitFor(async () => {
+            await vi.advanceTimersByTimeAsync(500);
+            done();
+        }, WAIT);
+        const file = share_file('book.csv');
+        share.silent = true;
+        const events = watch(file);
+        const loaded = node_file_system_port.read_file(resource(file));
+        await wait_until(() => expect(share.held).toHaveLength(1));
+        share.silent = false;
+        // The load is let past the lost stamp, so what it read is not known to be what is there.
+        await wait_until(() => expect(events).toEqual(['change']));
+        expect(String(await loaded)).toBe('a,b\n1,2\n');
+        fs.writeFileSync(file, 'changed');
+        await wait_until(() => expect(events).toEqual(['change', 'change']));
+    });
+
+    it('starts no native watcher on a drive that answers fast with an error of its own', async () => {
+        const file = share_file('book.csv');
+        share.fails = 'EHOSTDOWN';
+        watch(file);
+        await polled_again(file);
+        expect(share.sync).toEqual([]);
+        share.fails = undefined;
+        await vi.waitFor(() => expect(share.sync).toEqual([`watch ${share.root}`]), WAIT);
     });
 
     it('reports nothing after dispose, however late the drive answers', async () => {

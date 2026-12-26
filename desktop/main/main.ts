@@ -76,13 +76,14 @@ import {
 import { notices_file_path } from './notices-path';
 import {
     check_compare_path,
+    checks_for_submit,
     resolve_compare_path,
 } from './compare-path-complete';
 import {
     open_dialog_directory,
     selected_file_directory,
 } from './open-dialog-directory';
-import { gone_files, PATIENCE_MS, with_patience } from './drive-answers';
+import { gone_files, PATIENCE_MS } from './drive-answers';
 import {
     PreviousWindows,
     save_open_window_paths,
@@ -1496,20 +1497,15 @@ function register_ipc(): void {
         if (typeof originalPath !== 'string' || typeof modifiedPath !== 'string') {
             return { accepted: false };
         }
-        const [original, modified] = await Promise.all(
-            [originalPath, modifiedPath].map((file_path) =>
-                with_patience(check_path(file_path), undefined)),
+        const { usable, checks } = await checks_for_submit(
+            { original: originalPath, modified: modifiedPath }, check_path, is_supported_file,
         );
-        const checks = { original, modified };
         // Cancelled while the drives were asked.
         if (event.sender.isDestroyed()) return { accepted: false };
         // The fresh verdicts go back either way. Returning silently on failure
         // left the dialog showing its stale successful checks, with Compare
         // enabled and every further click doing nothing visible.
-        const usable = (check?: ComparePathCheck) => check?.exists === true && check.supported;
-        if (!usable(checks.original) || !usable(checks.modified)) {
-            return { accepted: false, checks };
-        }
+        if (!usable) return { accepted: false, checks };
         const launcher = compare_source_window;
         compare_source_window = undefined;
         // Expanded here too. The checks above ran against the expanded paths,

@@ -68,10 +68,14 @@ export function ask_drive(file_path: string): Promise<DriveAnswer> {
     return with_patience(wait_for_drive(file_path), 'silent');
 }
 
-/** What a folder holds, however long that takes; nothing when it cannot be read. */
-export function list_folder(folder: string): Promise<fs.Dirent[]> {
+/**
+ * The names in a folder, however long that takes; none when it cannot be read.
+ * Names alone: some network drives do not say what each one is, and Node would
+ * then ask about every one of them, all at once and behind this one call.
+ */
+export function list_folder(folder: string): Promise<string[]> {
     find_drive(folder);
-    return on_drive(folder, () => fs.promises.readdir(folder, { withFileTypes: true })).catch(() => []);
+    return on_drive(folder, () => fs.promises.readdir(folder)).catch(() => []);
 }
 
 /** Whether the drive has said that a path is not a file. */

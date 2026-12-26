@@ -242,8 +242,8 @@ compare_button.addEventListener('click', () => {
         // and found a file gone or unreadable since the dialog last asked;
         // adopting those verdicts is what puts the error under the field and
         // takes Compare out of the enabled state the stale check left it in.
-        // A side without a verdict is one whose drive has stopped answering
-        // since: ask again, and wait for it.
+        // A side without a verdict is one whose drive did not answer in time:
+        // ask again, and wait for it.
         if (result.accepted || !result.checks) return;
         for (const side of SIDES) {
             if (inputs[side].value !== submitted[side]) continue;

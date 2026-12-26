@@ -6,7 +6,7 @@
 // because that module is deliberately filesystem-free.
 import * as path from 'path';
 import type { ComparePathCheck } from '../shared/ipc';
-import { ask_drive, list_folder, wait_for_drive } from './drive-answers';
+import { ask_drive, list_folder, wait_for_drive, with_patience } from './drive-answers';
 
 /**
  * The one existing entry `candidate` is a proper prefix of, or undefined.
@@ -31,13 +31,14 @@ export async function unique_completion(
     const parent = path.dirname(expanded);
     const partial = path.basename(expanded);
     if (partial === '') return undefined;
-    const matches = (await list_folder(parent)).filter((entry) =>
-        entry.name.startsWith(partial) && entry.name !== partial);
+    const matches = (await list_folder(parent)).filter((name) =>
+        name.startsWith(partial) && name !== partial);
     if (matches.length !== 1) return undefined;
-    const completed = path.join(parent, matches[0].name);
+    const completed = path.join(parent, matches[0]);
+    const answer = await wait_for_drive(completed);
     // Directories get the separator, so the next keystroke continues the path
     // rather than landing against the folder name.
-    return matches[0].isDirectory() ? completed + path.sep : completed;
+    return typeof answer === 'object' && answer.isDirectory() ? completed + path.sep : completed;
 }
 
 /** `~` and `~/x` against the supplied home directory; anything else unchanged. */
@@ -90,7 +91,8 @@ export async function is_existing_directory(
  * skipped, raced, or lied about the check gets the same answer.
  *
  * Waits for as long as the drive takes to say. The dialog tells the user that
- * it is still checking, and submit has a patience of its own.
+ * it is still checking, and submit goes by the dialog's check when the drive
+ * says nothing against it in time.
  */
 export async function check_compare_path(
     candidate: string,
@@ -117,5 +119,28 @@ export async function check_compare_path(
         extension: path.extname(resolved).toLowerCase().replace(/^\./, ''),
         ...(is_directory ? { isDirectory: true } : {}),
         ...(completion !== undefined ? { completion } : {}),
+    };
+}
+
+/**
+ * Both files checked once more as the dialog submits them, and whether to go
+ * on. A side whose drive has not answered in time has no check. The drive may
+ * just be slow, and would be as slow the next time, so the dialog's own check
+ * stands: the comparison opens, and says so if it cannot read the file.
+ */
+export async function checks_for_submit(
+    paths: Readonly<Record<'original' | 'modified', string>>,
+    check: (file_path: string) => Promise<ComparePathCheck>,
+    is_supported: (file_path: string) => boolean,
+): Promise<{ usable: boolean; checks: { original?: ComparePathCheck; modified?: ComparePathCheck } }> {
+    const [original, modified] = await Promise.all([paths.original, paths.modified].map(
+        (file_path) => with_patience<ComparePathCheck | undefined>(check(file_path), undefined),
+    ));
+    const usable = (file_path: string, checked?: ComparePathCheck): boolean => checked === undefined
+        ? is_supported(file_path)
+        : checked.exists && checked.supported;
+    return {
+        usable: usable(paths.original, original) && usable(paths.modified, modified),
+        checks: { original, modified },
     };
 }

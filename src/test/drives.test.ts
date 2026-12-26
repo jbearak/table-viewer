@@ -127,6 +127,26 @@ describe('which drive a file is on', () => {
     });
 });
 
+it('does not take a share for the app\'s own disk by a list read before it came back', () => {
+    drives.ration_drives();
+    const clock = vi.spyOn(performance, 'now');
+    const at = performance.now() + 600_000;
+    const share = path.join(dir, 'returning');
+    fs.mkdirSync(share);
+    const files = ['a.csv', 'b.csv'].map((name) => path.join(share, name));
+    for (const file of files) fs.writeFileSync(file, 'a');
+    clock.mockReturnValue(at);
+    drives.find_drive(path.join(dir, 'elsewhere.csv'));
+    // The share comes back, and a window looks at its file, all within a second.
+    system.mounts.push(share);
+    clock.mockReturnValue(at + 600);
+    expect(drives.drive_of(files[0])).toBeUndefined();
+    clock.mockReturnValue(at + 60_000);
+    expect(drives.drive_of(files[0])).toBeDefined();
+    expect(drives.drive_of(files[1])).toBe(drives.drive_of(files[0]));
+    clock.mockRestore();
+});
+
 it('looks nothing up until the app asks for drives to be told apart', () => {
     const file = path.join(nas, 'deep', 'far.csv');
     expect(drives.find_drive(file)).toBeUndefined();

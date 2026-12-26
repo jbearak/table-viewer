@@ -47,8 +47,9 @@ function mount_holding(folder: string): string {
     }
 }
 
-function refresh_mounts(): void {
-    if (performance.now() - mounts_read_at < MOUNTS_FRESH_MS) return;
+/** Whether the list was read just now. */
+function refresh_mounts(): boolean {
+    if (performance.now() - mounts_read_at < MOUNTS_FRESH_MS) return false;
     const found = read_mount_points();
     // Nothing found is a failure to look; the last list is the better guess.
     if (found.length > 0) mounts = new Set(found.map(fold));
@@ -61,6 +62,7 @@ function refresh_mounts(): void {
         }
     }));
     mounts_read_at = performance.now();
+    return true;
 }
 
 function link_target(entry: string): string | undefined {
@@ -101,12 +103,13 @@ function locate(file: string): string | undefined {
  */
 export function find_drive(file_path: string): string | undefined {
     if (!rationing) return undefined;
-    refresh_mounts();
+    const mounts_are_new = refresh_mounts();
     const file = canonical_file_key(file_path);
     const drive = locate(file);
-    // Not there, on the app's own disks: it may be on a share that is not
-    // mounted now, so nothing is remembered that would hold once it is again.
-    if (drive === undefined && !fs.existsSync(file)) drive_by_file.delete(file);
+    // On the app's own disks, it seems. But if it is not there, it may be on a
+    // share that is not mounted now, and if it is, on one mounted since the
+    // list was read. So nothing is remembered that would hold after that.
+    if (drive === undefined && !(mounts_are_new && fs.existsSync(file))) drive_by_file.delete(file);
     else drive_by_file.set(file, drive);
     return drive;
 }

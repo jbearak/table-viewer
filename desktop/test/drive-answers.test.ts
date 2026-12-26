@@ -6,7 +6,7 @@ import { drive_calls_out, OVERDUE_MS } from '../../src/drive-queue';
 import { ration_drives } from '../../src/drives';
 import { ask_drive, gone_files, wait_for_drive } from '../main/drive-answers';
 import { open_dialog_directory } from '../main/open-dialog-directory';
-import { check_compare_path } from '../main/compare-path-complete';
+import { check_compare_path, checks_for_submit, unique_completion } from '../main/compare-path-complete';
 import { PreviousWindows } from '../main/window-restoration';
 
 /** Files under `/Volumes/Dead` are on a drive that answers only when told to. */
@@ -56,6 +56,37 @@ function local_file(name: string): string {
     fs.writeFileSync(file, 'a\n1\n');
     return file;
 }
+
+describe('submitting a comparison', () => {
+    const is_supported = (file: string) => file.endsWith('.csv');
+    const check = (file: string) => check_compare_path(file, os.homedir(), dir, is_supported);
+
+    it('goes on when a drive the dialog has heard from does not answer in time', async () => {
+        const local = local_file('local.csv');
+        expect(await checks_for_submit({ original: local, modified: `${DEAD}/slow.csv` }, check, is_supported))
+            .toEqual({ usable: true, checks: { original: await check(local), modified: undefined } });
+        expect((await checks_for_submit({ original: local, modified: `${DEAD}/slow.txt` }, check, is_supported)).usable)
+            .toBe(false);
+    });
+
+    it('stops at a file that has gone away since', async () => {
+        const checked = checks_for_submit({ original: local_file('local.csv'), modified: `${DEAD}/gone.csv` }, check, is_supported);
+        await vi.waitFor(() => expect(dead.held).toHaveLength(1));
+        dead.held.shift()!.fail('ENOENT');
+        const { usable, checks } = await checked;
+        expect(usable).toBe(false);
+        expect(checks.modified).toMatchObject({ exists: false });
+    });
+});
+
+it('completes a folder from names alone, so that no drive is asked about every entry', async () => {
+    fs.mkdirSync(path.join(dir, 'reports'));
+    const list = vi.spyOn(fs.promises, 'readdir');
+    expect(await unique_completion(path.join(dir, 'rep'))).toBe(path.join(dir, 'reports') + path.sep);
+    // Where a drive does not say what each entry is, asking for types makes Node stat them all.
+    expect(list.mock.calls).toEqual([[dir]]);
+    list.mockRestore();
+});
 
 describe('asking a drive about a file', () => {
     it('tells a missing file from a drive that does not answer', async () => {

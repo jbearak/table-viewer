@@ -31,7 +31,7 @@ function read_file_stamp(file_path: string): FileStamp {
 export interface FileStampPollOptions {
     readonly poll_interval_ms?: number;
     /** Called once, after the first stamp, when the drive answers fast enough
-     *  for synchronous calls such as `fs.watch`. */
+     *  about the file for synchronous calls such as `fs.watch`. */
     readonly on_prompt_answer?: () => void;
 }
 
@@ -65,6 +65,8 @@ export class FileStampPoll {
     /** The native event whose stamp has not been asked for yet. */
     private native_event: { kind?: FileRefreshWatcherEventKind } | undefined;
     private poll_timer: ReturnType<typeof setTimeout> | undefined;
+    /** The last poll begun: the one that schedules the next. */
+    private polling = 0;
     private on_prompt_answer: (() => void) | undefined;
     private disposed = false;
 
@@ -90,14 +92,20 @@ export class FileStampPoll {
     }
 
     /** Ask for the stamp in the drive's turn. `on_ask` runs as the stat is made. */
-    private async sample(on_ask?: () => void): Promise<{ stamp: FileStamp; took_ms: number }> {
+    private async sample(on_ask?: () => void): Promise<{ stamp: FileStamp; took_ms: number; prompt: boolean }> {
         let asked_at = 0;
+        // Set for an error that tells of the drive, not of the file.
+        let drive_failed = false;
         const stamp = await on_drive(this.file_path, () => {
             asked_at = Date.now();
             on_ask?.();
             return fs.promises.stat(this.file_path, { bigint: true });
-        }).then(stamp_of, () => ABSENT_FILE_STAMP);
-        return { stamp, took_ms: Date.now() - asked_at };
+        }).then(stamp_of, ({ code }: NodeJS.ErrnoException) => {
+            drive_failed = code !== 'ENOENT' && code !== 'ENOTDIR';
+            return ABSENT_FILE_STAMP;
+        });
+        const took_ms = Date.now() - asked_at;
+        return { stamp, took_ms, prompt: took_ms < PROMPT_ANSWER_MS && !drive_failed };
     }
 
     private schedule_poll(): void {
@@ -109,15 +117,29 @@ export class FileStampPoll {
     }
 
     private async poll(): Promise<void> {
-        const { stamp, took_ms } = await this.sample();
+        const poll = this.polling += 1;
+        let overdue: ReturnType<typeof setTimeout> | undefined;
+        const { stamp, took_ms, prompt } = await this.sample(() => {
+            if (this.may_block()) return;
+            // The answer can be lost for good, though the drive works again.
+            // The next poll waits behind it for the queue to find out. By then
+            // a load may have been let past, and what it read is not known.
+            overdue = setTimeout(() => {
+                if (this.disposed) return;
+                this.last_stamp ??= UNSEEN_FILE_STAMP;
+                void this.poll();
+            }, OVERDUE_MS);
+            overdue.unref?.();
+        });
+        clearTimeout(overdue);
         if (this.disposed) return;
         // Off the queue's promise of order: a load or a newer stamp may have
         // been let past, so this one says nothing about what they saw.
         if (took_ms >= OVERDUE_MS && !this.may_block()) this.last_stamp ??= UNSEEN_FILE_STAMP;
         else if (this.last_stamp === undefined) this.last_stamp = stamp;
         else if (stamp !== this.last_stamp) this.reconcile(stamp);
-        if (took_ms < PROMPT_ANSWER_MS) this.drive_is_prompt();
-        this.schedule_poll();
+        if (prompt) this.drive_is_prompt();
+        if (poll === this.polling) this.schedule_poll();
     }
 
     private drive_is_prompt(): void {
