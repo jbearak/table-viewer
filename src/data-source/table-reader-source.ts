@@ -494,9 +494,10 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
     }
 
     /**
-     * Rows a rendered window holding `row` decodes: a power of two that
+     * Rows a rendered window holding `row` decodes at most: a power of two that
      * divides `DECODE_WINDOW_ROWS`, the same for every row of its
-     * `DECODE_WINDOW_ROWS`-row stretch. A source of very large rows decodes fewer.
+     * `DECODE_WINDOW_ROWS`-row stretch. A source of very large rows decodes
+     * fewer, and so does `read_range` for a window too wide to keep.
      */
     protected window_rows_at(_row: number): number {
         return DECODE_WINDOW_ROWS;
