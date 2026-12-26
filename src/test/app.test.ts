@@ -35263,14 +35263,13 @@ describe('the first rows of an .xlsx, shown while the rest is read', () => {
             input.dispatchEvent(new Event('input', { bubbles: true }));
         });
         expect(grid_shell_mock.find).toHaveBeenCalledTimes(1);
-        const searching = said();
-        expect(searching).not.toBe('No matches');
+        expect(said()).toBe('Searching…');
         await dispatch_host_message(refresh_snapshot_message(
             { hasFormatting: false, sheets: [{ ...large, formulaCells: formulas, formulaDependencies: [], pendingFormulaCells: formulas }] },
             { generation: 1, sourceGeneration: 1, reason: 'ready', capabilities: caps },
         ));
         expect(grid_shell_mock.find).toHaveBeenCalledTimes(1);
-        expect(said()).toBe(searching);
+        expect(said()).toBe('Searching…');
         const { requestId, sourceGeneration } = sent(post_message, 'requestFormulaCalculation').at(-1) as { requestId: string; sourceGeneration: number };
         await dispatch_host_message({ type: 'formulaCalculation', requestId, sourceGeneration, results: [{ sheetIndex: 0, row: 1, column: 1, value: '7' }] });
         expect(grid_shell_mock.find.mock.calls).toEqual([['42', 1, true], ['42', 1, true]]);
