@@ -259,6 +259,8 @@ export function pack_row_page(
 export interface LoadedRow {
     /** The cell in a source column: null when blank, undefined past the row's end. */
     cell(column: number): RenderedCell | null | undefined;
+    /** The same, not kept: for a pass over many cells, such as Find's. */
+    peek(column: number): RenderedCell | null | undefined;
 }
 
 /** One field's texts, each found by where it ends. */
@@ -357,6 +359,10 @@ class PackedRow implements LoadedRow {
             this.built_columns[slot] = column;
         }
         return this.built[slot];
+    }
+
+    peek(column: number): RenderedCell | null | undefined {
+        return column < 0 || column >= this.width ? undefined : this.page.cell(this.first + column);
     }
 }
 

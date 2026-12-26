@@ -5557,7 +5557,7 @@ export function GridShell({
         const source_row = projected_row?.kind === 'source'
             ? projected_row.identity?.sourceRow ?? get_source_row(source_display_row)
             : get_source_row(source_display_row);
-        const loaded_cell = get_row(source_display_row)?.cell(source_column);
+        const loaded_cell = get_row(source_display_row)?.peek(source_column);
         if (source_row === undefined) return displayed_text(loaded_cell, show_formatting, undefined);
         const key = cell_key(source_row, source_column);
         const overlay = value_overlay_for_cell(
@@ -12768,7 +12768,7 @@ export function GridShell({
                         ? formula_text_for(entry.value, entry.formulaAnchors, entry.valueEditOrder ?? 0)
                         : entry?.value;
                 if (displayed_value === undefined) continue;
-                const source_cell = source_cells.cell(source_column);
+                const source_cell = source_cells.peek(source_column);
                 displayed ??= new Map();
                 displayed.set(source_column, {
                     raw: displayed_value,
@@ -12814,7 +12814,7 @@ export function GridShell({
             if (source_row === undefined || column >= sheet_meta.columnCount) return 0;
             const key = cell_key(source_row, column);
             if (live?.kind === 'source' && live.key === key) return 0;
-            return kind(copied_literal(row_cells?.cell(column), value_entry(dirty.get(key))));
+            return kind(copied_literal(row_cells?.peek(column), value_entry(dirty.get(key))));
         };
         // A shortened name is not the column's name: copy the cells alone.
         const header_left_out = include_header && sheet_meta.columnNamesShortened === true;
@@ -12864,7 +12864,7 @@ export function GridShell({
                 );
                 for (const [index, column] of selection.source_columns.entries()) {
                     const number = texts[index] !== ''
-                        && copied_number_text(row_cells_read?.cell(column), sheet_meta.copyRawNumbers) !== undefined;
+                        && copied_number_text(row_cells_read?.peek(column), sheet_meta.copyRawNumbers) !== undefined;
                     literal.push(number ? COPIED_NUMBER : literal_cell(display_row, projected, source_row, row_cells_read, column));
                 }
             },
@@ -13159,7 +13159,7 @@ export function GridShell({
         const projected = pending_projection.row_at(display_row);
         const cells = get_row(projected?.kind === 'source' ? projected.sourceDisplayRow : display_row);
         return tsv_line_bytes(copy_columns.map((column) => {
-            const cell = cells?.cell(column);
+            const cell = cells?.peek(column);
             return cell == null ? '' : copied_cell_text(cell, copy_formatting);
         }), has_previous);
     }, [copy_columns, copy_formatting, get_row, pending_projection]);

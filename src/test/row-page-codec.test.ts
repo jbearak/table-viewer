@@ -219,6 +219,15 @@ describe('open_row_page', () => {
         expect(screen().every((read, i) => read === first[i])).toBe(true);
     });
 
+    it('keeps no cell that is only looked at', () => {
+        const [row] = open_row_page(pack_row_page([Array.from({ length: 200 }, (_, c) => cell(`c${c}`))]))!;
+        const kept = row.cell(1);
+        expect(row.peek(129)).toEqual(cell('c129'));
+        expect(row.peek(129)).not.toBe(row.peek(129));
+        expect(row.cell(1)).toBe(kept);
+        expect([row.peek(-1), row.peek(200)]).toEqual([undefined, undefined]);
+    });
+
     it('builds only the cells that are read', () => {
         const packed = pack_row_page(Array.from({ length: 13 }, () => Array.from({ length: 5_000 }, (_, c) => cell(`c${c}`))));
         // Building a cell reads its kind's fields; opening the page checks each kind's once.
