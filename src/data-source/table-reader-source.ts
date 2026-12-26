@@ -84,8 +84,12 @@ export const ASYNC_MAX_ROWS_PER_CHUNK = 4096;
 /** Cells `stored_parts` decodes at a time, and bytes, as the file stores them. */
 const STORED_CELLS_PER_READ = 512 * 1024;
 export const STORED_BYTES_PER_READ = 8 * 1024 * 1024;
-/** Rows it decodes at a time of a table with a strL, which many rows may share. */
+/**
+ * Rows and cells it decodes at a time of a table with a strL, which many rows
+ * may share: the reader copies it for each, and stops a read of too many.
+ */
 const STORED_STRL_ROWS_PER_READ = 512;
+const STORED_STRL_CELLS_PER_READ = 64 * 1024;
 const BINARY_IDENTITY_CHUNK_BYTES = 256 * 1024;
 const BINARY_GSO_PREVIEW_BYTES = 32;
 const BINARY_GSO_COMPARISON_PREFIX = 'stata-binary:sha256:';
@@ -401,7 +405,7 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
         const row_bytes = this._meta.sheets[0].estimatedRowBytes!;
         const per_read = Math.max(1, Math.min(
             strl ? STORED_STRL_ROWS_PER_READ : Number.POSITIVE_INFINITY,
-            Math.floor(STORED_CELLS_PER_READ / this.all_columns.length),
+            Math.floor((strl ? STORED_STRL_CELLS_PER_READ : STORED_CELLS_PER_READ) / this.all_columns.length),
             Math.floor(STORED_BYTES_PER_READ / Math.max(1, row_bytes)),
         ));
         for (let at = 0; at < count; at += per_read) {

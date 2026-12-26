@@ -338,6 +338,20 @@ describe('reads of an alignment', () => {
         expect(Math.max(...reads.map(({ count }) => count))).toBeGreaterThan(700);
     });
 
+    it('reads few rows at a time of a wide Stata table with a strL, which each may repeat', async () => {
+        const rows = 600;
+        const narrow = { name: 's', type: 'strL', values: Array<string>(rows).fill('a') } as const;
+        const bytes = Array.from({ length: 255 }, (_, i) => ({ name: `v${i}`, type: 'byte' as const, values: Array<number>(rows).fill(1) }));
+        const most = async (variables: StataVariables) => {
+            const stored = (await stata(variables)).stored_rows(0);
+            if (stored.kind !== 'table') throw new Error('not a table');
+            return Math.max(...[...stored.parts(0, rows)].map((part) => part.count));
+        };
+        expect(await most([narrow, ...bytes])).toBe(256);
+        expect(await most([narrow])).toBe(512);
+        expect(await most(bytes)).toBe(rows);
+    });
+
     it('lets go of the text of rows that were too many to compare at once', async () => {
         const rows = 2000;
         const text = (row: number) => `${row} `.padEnd(5000, 'x');
