@@ -35001,6 +35001,45 @@ describe('the first rows of an .xlsx, shown while the rest is read', () => {
         expect(sent(post_message, 'stateChanged')).toEqual([]);
     });
 
+    it('keeps the formatting another window chose for a worksheet it was not chosen for here', async () => {
+        const post_message = await show_first_rows();
+        await click_button('Formatting');
+        const chosen = grid_stub().getAttribute('data-show-formatting') === 'true';
+        post_message.mockClear();
+        await show_whole({ state: { showFormatting: [undefined, false] } });
+        expect(sent(post_message, 'stateChanged')).toEqual([
+            expect.objectContaining({ state: expect.objectContaining({ showFormatting: [chosen, false] }) }),
+        ]);
+    });
+
+    /** Choose an action from a worksheet tab's menu. */
+    async function choose_on_tab(name: string, action: string) {
+        const tab = [...container!.querySelectorAll<HTMLButtonElement>('.sheet-tab')].find(({ textContent }) => textContent === name)!;
+        await act(async () => { tab.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
+        await act(async () => get_button(action).click());
+    }
+
+    it.each(['Copy sheet', 'Select all'])('does "%s" of another worksheet once it is here', async (action) => {
+        const asked = action === 'Copy sheet' ? grid_shell_mock.copy_sheet : grid_shell_mock.select_all;
+        await show_first_rows();
+        asked.mockClear();
+        await choose_on_tab('Other', action);
+        expect(asked).not.toHaveBeenCalled();
+        await show_whole();
+        expect(grid_stub().getAttribute('data-sheet-index')).toBe('1');
+        expect(asked).toHaveBeenCalledOnce();
+    });
+
+    it('copies no worksheet left before it was here', async () => {
+        await show_first_rows();
+        grid_shell_mock.copy_sheet.mockClear();
+        await choose_on_tab('Other', 'Copy sheet');
+        await click_sheet_tab('Large');
+        await show_whole();
+        await click_sheet_tab('Other');
+        expect(grid_shell_mock.copy_sheet).not.toHaveBeenCalled();
+    });
+
     it('stores only what was chosen here over what another window stored meanwhile', async () => {
         const post_message = await show_first_rows();
         const formatted = grid_stub().getAttribute('data-show-formatting') === 'true';

@@ -10,7 +10,7 @@ import {
     type FromBufferOptions,
 } from './data-source/from-buffer';
 import { ExcelHeaderDataSource } from './data-source/excel-header-source';
-import { WithheldRowNotices } from './data-source/row-text-weight';
+import { page_rows_for_row_bytes, WithheldRowNotices } from './data-source/row-text-weight';
 import type {
     DataSource,
     RenderedCell,
@@ -15614,6 +15614,12 @@ export function attach_viewer(
         await whole;
         // Asked by a renderer that has since reloaded: nobody waits for it.
         if (disposed || session.current_receiver_epoch !== receiver_epoch) return;
+        // Rows further down can be heavy enough for smaller grid pages. The
+        // window dropped what it had asked for by the larger, and asks again.
+        if (
+            msg.type === 'requestRows'
+            && msg.count > page_rows_for_row_bytes(source?.meta().sheets[msg.sheetIndex]?.estimatedRowBytes ?? 0)
+        ) return;
         await handle_webview_message(msg);
     }
 

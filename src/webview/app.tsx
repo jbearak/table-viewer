@@ -1284,16 +1284,29 @@ interface TailRemovalRefusal {
 
 type StoredLayout = Pick<NormalizedPerFileState, 'activeSheetIndex' | 'showFormatting' | 'tabOrientation'>;
 
-/** The parts of the layout that are no longer as they were `shown`. */
-function layout_chosen_since(shown: StoredLayout, now: PerFileState | StoredLayout): Partial<StoredLayout> {
+/** The parts of the layout that are no longer as they were `shown`, over what is `stored` by now. */
+function layout_chosen_since(
+    shown: StoredLayout,
+    now: PerFileState | StoredLayout,
+    stored: StoredLayout | undefined,
+): Partial<StoredLayout> {
     const current: StoredLayout = {
         activeSheetIndex: now.activeSheetIndex ?? 0,
         showFormatting: now.showFormatting,
         tabOrientation: now.tabOrientation ?? null,
     };
-    return Object.fromEntries((Object.keys(current) as (keyof StoredLayout)[])
+    const chosen: Partial<StoredLayout> = Object.fromEntries((Object.keys(current) as (keyof StoredLayout)[])
         .filter((part) => JSON.stringify(current[part]) !== JSON.stringify(shown[part]))
         .map((part) => [part, current[part]]));
+    if (!('showFormatting' in chosen)) return chosen;
+    // Chosen one worksheet at a time.
+    const [before, after, elsewhere] = [shown, current, stored].map((layout) => layout?.showFormatting ?? []);
+    return {
+        ...chosen,
+        showFormatting: Array.from({ length: Math.max(after!.length, elsewhere!.length) }, (_, sheet) => (
+            after![sheet] === before![sheet] ? elsewhere![sheet] : after![sheet]
+        )),
+    };
 }
 
 export function App(): React.JSX.Element {
@@ -5907,7 +5920,7 @@ export function App(): React.JSX.Element {
                     // here may have been in another window meanwhile.
                     const early_layout = first_rows_layout_ref.current === undefined || sheets_moved
                         ? {}
-                        : layout_chosen_since(first_rows_layout_ref.current, state_ref.current);
+                        : layout_chosen_since(first_rows_layout_ref.current, state_ref.current, durable_refresh_state);
                     const keeps_early_layout = Object.keys(early_layout).length > 0;
                     const refresh_authoritative_state = durable_refresh_state && keeps_early_layout
                         ? { ...durable_refresh_state, ...early_layout }
@@ -8496,6 +8509,8 @@ export function App(): React.JSX.Element {
             set_external_change_navigation_status('');
             note_grid_replaced(sheet_index);
             set_active_sheet_index(sheet_index);
+            // One asked for on a sheet that is still loading ends when it is left.
+            set_pending_sheet_action((current) => current?.sheet_index === sheet_index ? current : null);
             state_ref.current = {
                 ...state_ref.current,
                 activeSheetIndex: sheet_index,
@@ -10304,7 +10319,8 @@ export function App(): React.JSX.Element {
 
 
     // Release a deferred sheet action once the active sheet and the mounted grid
-    // handle both match the target. Re-checked after any keyed grid remount.
+    // handle both match the target. Re-checked after any keyed grid remount, and
+    // once the rest of a workbook follows its first rows.
     useEffect(() => {
         if (!pending_sheet_action) return;
         const action = pending_sheet_action_to_run(
@@ -10323,7 +10339,7 @@ export function App(): React.JSX.Element {
         grid_actions_ref.current?.[action]();
         set_pending_sheet_action((current) =>
             current === pending_sheet_action ? null : current);
-    }, [active_sheet_index, generation, load_epoch, pending_sheet_action]);
+    }, [active_sheet_index, first_rows_of, generation, load_epoch, pending_sheet_action]);
 
     // ---- Find (docs/superpowers/specs/2026-11-12-find-in-cells-design.md) ----
     // App owns the bar's state because transforms and sheet switches remount

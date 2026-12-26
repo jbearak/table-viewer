@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as vscode from 'vscode';
 import { attach_viewer, profile_for, type ViewerController } from '../viewer-controller';
 import { with_in_memory_authority_transactions } from '../state-authority';
+import { page_rows_for_row_bytes } from '../data-source/row-text-weight';
 import { XlsxDataSource } from '../data-source/xlsx-source';
 import { transform_schema_for_sheet, type HostMessage, type PerFileState, type WebviewMessage } from '../types';
 import type { WorkbookSnapshot } from '../viewer-snapshot';
@@ -358,6 +359,27 @@ describe('an .xlsx whose first rows are shown while it parses', () => {
         await vi.waitFor(() => expect(rows(viewer, 'other sheet')).toBeDefined());
         expect(rows(viewer, 'past')!.rows[0]![0]!.raw).toBe('n601');
         expect(rows(viewer, 'other sheet')!.rows.map((row) => row[0]!.raw)).toEqual(['1', '2']);
+    });
+
+    it('sends no page asked for before rows further down were known to be heavy', async () => {
+        const long = '<c r="A" t="s"><v>0</v></c>';
+        const heavy = (r: number) => ['A', 'B', 'C', 'D'].map((column) => long.replace('r="A"', `r="${column}${r}"`)).join('');
+        const bytes = build_fixture_xlsx({ sharedStrings: ['z'.repeat(32_767)], sheets: [{ name: 'Data', body:
+            `<dimension ref="A1:D${LONG}"/><sheetData>${Array.from({ length: LONG }, (_, index) => (
+                `<row r="${index + 1}">${index < 600 ? `<c r="A${index + 1}"><v>${index}</v></c>` : heavy(index + 1)}</row>`
+            )).join('')}</sheetData>` }] });
+        const viewer = await previewed({ bytes });
+        const first = viewer.snapshots()[0]!;
+        request(viewer, 'far', 600);
+        const last = await whole(viewer);
+        expect(first.meta.sheets[0]!.estimatedRowBytes).toBeUndefined();
+        const page = page_rows_for_row_bytes(last.meta.sheets[0]!.estimatedRowBytes!);
+        expect(page).toBeLessThan(100);
+        await idle();
+        expect(rows(viewer, 'far')).toBeUndefined();
+        void viewer.send({ type: 'requestRows', sheetIndex: 0, startRow: 600, count: page, requestId: 'again', generation: last.generation });
+        await vi.waitFor(() => expect(rows(viewer, 'again')?.rows).toHaveLength(page));
+        expect(last.generation).toBe(first.generation);
     });
 
     it('installs only the newest of the sorts asked for early', async () => {

@@ -170,7 +170,9 @@ function needed_strings(zip: ZipPackage, sheet: Uint8Array): Uint8Array | undefi
             const inside = (name: string) => find_first_element(sheet, name, cell.inner_start, cell.inner_end);
             if (get_tag_attr(sheet, cell.start, cell.inner_start, 't') === 's') {
                 const value = inside('v');
-                if (value) wanted.add(parseInt(utf8_text(sheet, value.inner_start, value.inner_end), 10));
+                const index = value ? parseInt(utf8_text(sheet, value.inner_start, value.inner_end), 10) : NaN;
+                // An empty `<v/>` names none.
+                if (index >= 0) wanted.add(index);
             }
             const formula = inside('f');
             if (!formula || get_tag_attr(sheet, formula.start, formula.inner_start, 't') !== 'shared') return;

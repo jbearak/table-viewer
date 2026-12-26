@@ -67,6 +67,12 @@ describe('the first rows of an .xlsx', () => {
         expect(first.source.meta().sheets[0]!.hyperlinkRanges).toHaveLength(1);
     });
 
+    it('keep their strings beside a cell that names none', async () => {
+        const raw = workbook(sheet(row(1, ['<c r="A1" t="s"><v>1</v></c>', '<c r="B1" t="s"><v/></c>']) + numbered(2, ROWS)),
+            { sharedStrings: ['other', 'head'] });
+        expect((await expect_first_rows_as_whole(raw)).source.read_rows(0, 0, 1).rows[0]![0]!.raw).toBe('head');
+    });
+
     it('leave the other worksheets named, and empty', async () => {
         const other = { name: 'Other', body: sheet(numbered(1, 3), { dimension: 'A1:A3' }) };
         const raw = workbook(sheet(numbered(1, 4), { dimension: 'A1:B4' }), { more: [other] });
