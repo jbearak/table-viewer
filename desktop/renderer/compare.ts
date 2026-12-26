@@ -49,6 +49,8 @@ const checks: Record<Side, ComparePathCheck | 'checking' | undefined> = {
 /** Guards against an out-of-order check: only the newest request per side may
  *  write its answer, or a slow check of an old path overwrites a new one. */
 const check_tokens: Record<Side, number> = { original: 0, modified: 0 };
+/** How often the user has put something else in the fields. */
+let choices_made = 0;
 
 function state_of(side: Side): ComparePathState {
     return path_state(inputs[side].value, checks[side]);
@@ -151,6 +153,7 @@ async function complete_and_check(side: Side): Promise<void> {
 
 for (const side of SIDES) {
     inputs[side].addEventListener('input', () => {
+        choices_made += 1;
         // Drop the stale verdict immediately, so the button cannot stay enabled
         // on the strength of a check of the previous text. Retire the in-flight
         // token too: its answer describes text that is no longer there.
@@ -180,6 +183,7 @@ const browse = async (side: Side): Promise<void> => {
         : inputs[side].value;
     const chosen = await compare_api.browse(side, near.trim() === '' ? undefined : near);
     if (chosen === undefined) return;
+    choices_made += 1;
     inputs[side].value = chosen;
     if (check_timers[side] !== undefined) {
         clearTimeout(check_timers[side]);
@@ -198,6 +202,7 @@ element('browseOriginal').addEventListener('click', () => void browse('original'
 element('browseModified').addEventListener('click', () => void browse('modified'));
 
 swap_button.addEventListener('click', () => {
+    choices_made += 1;
     const original = inputs.original.value;
     inputs.original.value = inputs.modified.value;
     inputs.modified.value = original;
@@ -226,10 +231,12 @@ compare_button.addEventListener('click', () => {
         // letter, and refusing that is the complaint this answers. A side that
         // completes into something unusable fails the check below and reports
         // itself rather than being submitted.
+        const chosen = choices_made;
         await Promise.all(SIDES
             .filter((side) => completion_of(side) !== undefined)
             .map((side) => complete_and_check(side)));
-        if (compare_button.disabled) return;
+        // Other files meanwhile, if any, were not the ones to compare.
+        if (compare_button.disabled || choices_made !== chosen) return;
         // Submitted as typed, for the same reason `check_side` checks as
         // typed: the path that was validated has to be the path opened.
         const submitted = { original: inputs.original.value, modified: inputs.modified.value };

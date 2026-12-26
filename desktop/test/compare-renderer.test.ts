@@ -228,6 +228,32 @@ describe('compare dialog renderer', () => {
         });
     });
 
+    it.each(['typing', 'Browse', 'Swap'])('does not submit other files chosen by %s while Compare finishes the path', async (way) => {
+        const answers: ((check: ComparePathCheck) => void)[] = [];
+        const api = await mount({
+            check_path: vi.fn((path: string) => (path === '/slow/a'
+                ? new Promise<ComparePathCheck>((resolve) => { answers.push(resolve); })
+                : Promise.resolve(ok()))),
+            browse: vi.fn(async () => 'other.csv'),
+        });
+        await type_into('modifiedPath', 'b.csv');
+        await type_into('originalPath', '/slow/a');
+        const stay: ComparePathCheck = { exists: false, supported: true, extension: '', completion: '/slow/a' };
+        answers.shift()!(stay);
+        await settle();
+        compare_button().click();
+        await settle();
+        expect(answers).toHaveLength(1);
+        if (way === 'typing') await type_into('originalPath', 'other.csv');
+        else element(way === 'Browse' ? 'browseOriginal' : 'swap').click();
+        await settle();
+        for (const answer of answers) answer(ok());
+        await settle();
+        await settle();
+        expect(compare_button().disabled).toBe(false);
+        expect(api.submit).not.toHaveBeenCalled();
+    });
+
     it('shows no error for a folder', async () => {
         await mount({
             check_path: vi.fn(async (): Promise<ComparePathCheck> => ({

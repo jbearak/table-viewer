@@ -1460,7 +1460,7 @@ function register_ipc(): void {
                 app.getPath('home'),
             );
             // Cancelled while the drive was asked.
-            if (BrowserWindow.fromWebContents(event.sender) !== compare_window) return undefined;
+            if (!compare_window || BrowserWindow.fromWebContents(event.sender) !== compare_window) return undefined;
             const options: Electron.OpenDialogOptions = {
                 title: side === 'original'
                     ? 'Choose the original file'
@@ -1472,11 +1472,7 @@ function register_ipc(): void {
                     { name: 'All Files', extensions: ['*'] },
                 ],
             };
-            // Sheeted to the dialog when it is still there; the picker outliving
-            // its parent is possible, and a sheet on a dead window throws.
-            const { canceled, filePaths } = compare_window && !compare_window.isDestroyed()
-                ? await dialog.showOpenDialog(compare_window, options)
-                : await dialog.showOpenDialog(options);
+            const { canceled, filePaths } = await dialog.showOpenDialog(compare_window, options);
             if (canceled) return undefined;
             remember_open_dialog_directory(filePaths);
             return filePaths[0];
