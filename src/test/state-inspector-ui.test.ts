@@ -875,12 +875,19 @@ describe('a list too long to draw whole', () => {
         press('Home');
         stop_at(90 * ROW);
         expect(scroller.scrollTop).toBe(0);
+        // The browser was still on its way: the end of an earlier trip came first.
+        stop_at(50 * ROW);
+        expect(scroller.scrollTop).toBe(0);
 
-        // Turning the wheel on the way takes over from the key.
-        press('End');
-        document.body.dispatchEvent(new Event('wheel', { bubbles: true }));
-        stop_at(1500 * ROW);
-        expect(scroller.scrollTop).toBe(1500 * ROW);
+        // Turning the wheel, pressing the button or another key takes over from it.
+        const takeovers = [new Event('wheel', { bubbles: true }), new Event('pointerdown', { bubbles: true }),
+            new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true })];
+        for (const takeover of takeovers) {
+            press('End');
+            document.body.dispatchEvent(takeover);
+            stop_at(1500 * ROW);
+            expect(scroller.scrollTop).toBe(1500 * ROW);
+        }
         // In the search box End only moves the caret, so a later scroll is not its doing.
         press('End', root.querySelector('.filter-input')!);
         stop_at(1400 * ROW);

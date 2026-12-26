@@ -297,7 +297,9 @@ export function mount_state_inspector(
     let tableRows: WindowedRows | undefined;
     tableScroll.addEventListener('scroll', () => tableRows?.draw());
     // End and Home scroll smoothly to where the ends were when the key was
-    // pressed, and the rows drawn on the way move them.
+    // pressed, and the rows drawn on the way move them. The key stands until
+    // the next input: pressed on the way to one end, Home or End first ends
+    // that trip, and the browser may still move the list after that.
     let bound_for: 'start' | 'end' | undefined;
     window.addEventListener('keydown', ({ key, metaKey, target }) => {
         // In a text box they move the caret.
@@ -316,8 +318,9 @@ export function mount_state_inspector(
     });
     tableScroll.addEventListener('scrollend', () => {
         if (bound_for === undefined) return;
-        tableScroll.scrollTop = bound_for === 'end' ? tableScroll.scrollHeight : 0;
-        bound_for = undefined;
+        const end = bound_for === 'end' ? tableScroll.scrollHeight - tableScroll.clientHeight : 0;
+        if (Math.abs(tableScroll.scrollTop - end) < 1) return;
+        tableScroll.scrollTop = end;
         tableRows?.draw();
     });
     // What Tab reaches next depends on where the focus is.
