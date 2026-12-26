@@ -1443,7 +1443,7 @@ function register_ipc(): void {
     });
     ipcMain.handle(
         CHANNEL_COMPARE_BROWSE,
-        async (_event, side: unknown, near_path: unknown): Promise<string | undefined> => {
+        async (event, side: unknown, near_path: unknown): Promise<string | undefined> => {
             // Opened beside whatever the dialog already names, so browsing for
             // the second file starts where the first one was found rather than
             // back at the default folder. `defaultPath` naming a file selects
@@ -1459,6 +1459,8 @@ function register_ipc(): void {
                 typeof near_path === 'string' ? near_path : undefined,
                 app.getPath('home'),
             );
+            // Cancelled while the drive was asked.
+            if (event.sender.isDestroyed()) return undefined;
             const options: Electron.OpenDialogOptions = {
                 title: side === 'original'
                     ? 'Choose the original file'

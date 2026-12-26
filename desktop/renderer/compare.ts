@@ -247,7 +247,7 @@ compare_button.addEventListener('click', () => {
         if (result.accepted || !result.checks) return;
         for (const side of SIDES) {
             if (inputs[side].value !== submitted[side]) continue;
-            // One asked before, as on leaving the field, knows less.
+            // An answer still out, as to leaving the field, must not replace it.
             check_tokens[side]++;
             const check = result.checks[side];
             checks[side] = check ?? 'checking';
