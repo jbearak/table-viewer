@@ -509,7 +509,8 @@ describe('find_cells', () => {
             }
             return order.slice(0, rows * 0.9);
         };
-        const sheet = (matching: ReadonlySet<number>) => {
+        /** `alike`: no row can be much heavier than another. `heavy` rows can't be read ahead. */
+        const sheet = (matching: ReadonlySet<number>, { alike = true, heavy = (_row: number): boolean => false } = {}) => {
             const cells = Array.from({ length: rows }, (_, row) => [
                 text_cell('a'), text_cell(matching.has(row) ? 'needle' : `b${row}`), text_cell(matching.has(row) ? 'needle' : 'c'),
             ]);
@@ -518,6 +519,10 @@ describe('find_cells', () => {
                 { rows: Array.from(wanted, (row) => cells[row]) }
             ));
             source.read_rows_indexed = read_rows_indexed;
+            source.read_rows_ahead = (sheet_index, wanted) => (
+                Array.from(wanted).some(heavy) ? undefined : read_rows_indexed(sheet_index, wanted)
+            );
+            source.rows_weigh_alike = () => alike;
             return { source, read_rows, read_rows_indexed };
         };
         const alone = ({ read_rows_indexed }: ReturnType<typeof sheet>) => (
@@ -535,13 +540,17 @@ describe('find_cells', () => {
         it('finds the match that comes first as shown, from any cell, either way', async () => {
             const random = random_from(11);
             const matching = new Set(Array.from({ length: 25 }, () => random.below(rows)));
-            const { source } = sheet(matching);
+            const sources = [
+                sheet(matching), sheet(matching, { alike: false }),
+                sheet(matching, { alike: false, heavy: (row) => row > rows / 3 && row % 5 === 0 }),
+            ];
             // Most rows shown, few, and few in parts of the file; and a filter alone.
             const kept = (row: number) => matching.has(row) || (row >> 12) % 3 === 0 || row % 97 === 0;
             const orders = [shuffled(), shuffled().filter((row) => matching.has(row) || row % 97 === 0), shuffled().filter(kept)];
             orders.push(orders[2].slice().sort());
-            for (let round = 0; round < 120; round += 1) {
+            for (let round = 0; round < 180; round += 1) {
                 const order = orders[round % orders.length];
+                const { source } = sources[Math.floor(round / orders.length) % sources.length];
                 const matched_rows = [...order.keys()].filter((row) => matching.has(order[row]));
                 const last = order.length - 1;
                 const direction = random.pick([1, -1] as const);
@@ -592,6 +601,45 @@ describe('find_cells', () => {
                 }
                 expect(Math.max(...none.read_rows_indexed.mock.calls.map(([, wanted]) => wanted.length))).toBe(most);
             }
+        });
+
+        it('reads no row a filter hides, or a sort puts further on, where one could be much heavier', async () => {
+            // Every other row of the first half, and all of the second.
+            const kept = Uint32Array.from({ length: rows * 0.75 }, (_, i) => (i < rows / 4 ? i * 2 : i + rows / 4));
+            const none = sheet(new Set(), { alike: false });
+            await search(none.source, { rowRuns: [0, 0, kept.length], to: { row: kept.length - 1, column: 2 } }, kept);
+            const whole = none.read_rows.mock.calls.flatMap(([, start, count]) => Array.from({ length: count }, (_, i) => start + i));
+            const read = [...whole, ...none.read_rows_indexed.mock.calls.flatMap(([, wanted]) => Array.from(wanted))];
+            expect(read.sort((left, right) => left - right)).toEqual([...kept]);
+            // Those shown whole are read whole, which is quicker.
+            expect(whole.length).toBeGreaterThan(rows / 4);
+
+            const order = shuffled();
+            const near = sheet(new Set([order[700]]), { alike: false });
+            expect(await search(near.source, { rowRuns: [0, 0, order.length], to: { row: order.length - 1, column: 2 } }, order))
+                .toMatchObject({ reached: { row: 700 } });
+            expect(near.read_rows).not.toHaveBeenCalled();
+            const first_rows = new Set(order.slice(0, 768));
+            expect(near.read_rows_indexed.mock.calls.flatMap(([, wanted]) => Array.from(wanted))
+                .filter((row) => !first_rows.has(row))).toEqual([]);
+        });
+
+        it('reads no more than 256 rows together once their text is too much', async () => {
+            const kept = Uint32Array.from({ length: rows / 2 }, (_, row) => row * 2);
+            const some_heavy = sheet(new Set([30_000]), { alike: false, heavy: (row) => row >= 10_000 && row < 20_000 });
+            let now = 0;
+            const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+            try {
+                expect(await search(some_heavy.source, {
+                    rowRuns: [0, 0, kept.length], to: { row: kept.length - 1, column: 2 },
+                }, kept)).toMatchObject({ reached: { row: 15_000 } });
+            } finally {
+                clock.mockRestore();
+            }
+            const most = (from: number, to: number) => Math.max(...some_heavy.read_rows_indexed.mock.calls
+                .filter(([, wanted]) => wanted[0] >= from && wanted[0] < to).map(([, wanted]) => wanted.length));
+            expect([most(0, 9_000), most(10_000, 20_000), most(20_000, rows)]).toEqual([1_024, 256, 1_024]);
+            expect(some_heavy.read_rows).not.toHaveBeenCalled();
         });
 
         it('reads heavy rows a page at a time, and only those shown', async () => {

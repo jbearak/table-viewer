@@ -19,6 +19,7 @@ import {
 import {
     GRID_PAGE_ROWS,
     MAX_ROW_TEXT_BYTES,
+    READ_AHEAD_BYTES,
     rendered_cell_weight,
     TextUnitMemo,
 } from './data-source/row-text-weight';
@@ -40,10 +41,12 @@ const LEAST_READ_CELLS = 8_192;
 const ON_DEMAND_READ_ROWS = 256;
 /**
  * Where a view of such a source shows one row in this many or fewer, only those
- * rows are read. Of heavy rows, only those shown are always read.
+ * rows are read. So they are wherever another row could be much heavier.
  */
 const SPARSE_ROWS = 8;
-/** The most of them read together, while that is quick: as many as the grid reads ahead. */
+/** Where another row could be heavier: about how many of the rows shown take as long as one read alone. */
+const SHOWN_ROW_COST = 2;
+/** The most of them read together, while that is quick and light: as many as the grid reads ahead. */
 const MOST_READ_TOGETHER = 1_024;
 /** All that is left is searched at once when this many times the last piece's reads would read the file. */
 const PIECES_LEFT = 4;
@@ -310,21 +313,38 @@ class CellSearch {
                 return;
             }
         });
-        const sparse_rows = pageRows < GRID_PAGE_ROWS ? 1 : SPARSE_ROWS;
+        const heavy = pageRows < GRID_PAGE_ROWS;
+        const alike = !heavy && this.source.rows_weigh_alike?.(this.request.sheetIndex) === true;
+        const row_cost = heavy ? 1 : alike ? SPARSE_ROWS : SHOWN_ROW_COST;
         // Rows of sparse stretches, read together, because some files take as
         // long to read one row as to read many. The rows of a stretch after
         // them join them or have them read first, so that none is passed over.
         let few: number[] = [];
-        const read_few = () => {
-            const wanted = few.filter((row) => comes_first(grid_rows[row])).sort((left, right) => left - right);
+        const read_few = async () => {
+            let left = few;
             few = [];
-            if (wanted.length === 0) return;
-            const began = performance.now();
-            test(this.rows.read_projected_rows(wanted), (index) => grid_rows[wanted[index]]);
-            const took = performance.now() - began;
-            if (took > 2 * SLICE_MS) this.read_together = Math.max(this.on_demand_rows, this.read_together >> 1);
-            else if (took < SLICE_MS && pageRows >= GRID_PAGE_ROWS) {
-                this.read_together = Math.min(MOST_READ_TOGETHER, this.read_together * 2);
+            for (;;) {
+                left = left.filter((row) => comes_first(grid_rows[row]));
+                if (left.length === 0) return;
+                const began = performance.now();
+                let wanted = ascending(left);
+                let rows: ReadRow[] | undefined;
+                if (wanted.length > this.on_demand_rows) {
+                    rows = this.rows.read_ahead(wanted);
+                    if (rows === undefined) {
+                        this.read_together = this.on_demand_rows;
+                        wanted = ascending(left.slice(0, this.on_demand_rows));
+                    }
+                }
+                rows ??= this.rows.read_projected_rows(wanted);
+                left = left.slice(wanted.length);
+                test(rows, (index) => grid_rows[wanted[index]]);
+                const took = performance.now() - began;
+                if (took > 2 * SLICE_MS) this.read_together = Math.max(this.on_demand_rows, this.read_together >> 1);
+                else if (took < SLICE_MS && !heavy) {
+                    this.read_together = Math.min(MOST_READ_TOGETHER, this.read_together * 2);
+                }
+                if (this.slice_over()) await this.pause();
             }
         };
         let read = 0;
@@ -336,25 +356,22 @@ class CellSearch {
             for (let offset = 0; offset < shown.length; offset += 1) {
                 if (comes_first(shown[offset])) wanted.push(at + offset);
             }
-            read += Math.min(shown.length, wanted.length * sparse_rows);
-            const dense = wanted.length * sparse_rows > shown.length;
-            if (dense && few.length + wanted.length > this.on_demand_rows) {
-                read_few();
-                if (this.slice_over()) await this.pause();
-            }
+            read += Math.min(shown.length, wanted.length * row_cost);
+            const dense = alike
+                ? wanted.length * SPARSE_ROWS > shown.length
+                : !heavy && wanted.length === shown.length;
+            if (dense && few.length + wanted.length > this.on_demand_rows) await read_few();
             if (dense && few.length === 0) {
                 test(this.rows.read_projected(at, shown.length), (offset) => shown[offset]);
             } else {
                 for (const row of way === 1 ? wanted : wanted.reverse()) {
                     few.push(row);
-                    if (few.length < this.read_together) continue;
-                    read_few();
-                    if (this.slice_over()) await this.pause();
+                    if (few.length >= this.read_together) await read_few();
                 }
             }
             if (this.slice_over()) await this.pause();
         }
-        read_few();
+        await read_few();
         return { best, read };
     }
 
@@ -406,6 +423,8 @@ function with_own_text(cell: RenderedCell): RenderedCell {
     const raw = cell.raw === null ? null : own_text(cell.raw);
     return { ...cell, raw, formatted: raw !== null && cell.formatted === cell.raw ? raw : own_text(cell.formatted) };
 }
+
+const ascending = (rows: readonly number[]) => [...rows].sort((left, right) => left - right);
 
 /** Consecutive grid rows showing consecutive source-display rows. */
 interface RowRun {
@@ -510,12 +529,19 @@ class RowReader {
         return this.indexed(projected);
     }
 
-    private indexed(projected: readonly number[]): ReadRow[] {
-        const { source } = this;
-        const { sheetIndex } = this.request;
-        const source_rows = read_source_row_indices(source, sheetIndex, projected);
-        return read_source_rows_indexed(source, sheetIndex, projected).rows
-            .map((cells, i) => this.as_sent(cells, source_rows[i]));
+    /** The same, or undefined when they are too heavy to read together, or could not be. */
+    read_ahead(projected: readonly number[]): ReadRow[] | undefined {
+        this.memo.clear();
+        const read = this.source.read_rows_ahead?.(this.request.sheetIndex, projected, READ_AHEAD_BYTES);
+        return read && this.indexed(projected, read.rows);
+    }
+
+    private indexed(
+        projected: readonly number[],
+        rows = read_source_rows_indexed(this.source, this.request.sheetIndex, projected).rows,
+    ): ReadRow[] {
+        const source_rows = read_source_row_indices(this.source, this.request.sheetIndex, projected);
+        return rows.map((cells, i) => this.as_sent(cells, source_rows[i]));
     }
 
     private window(first: number, count: number, indices: Uint32Array | undefined): ReadRow[] {

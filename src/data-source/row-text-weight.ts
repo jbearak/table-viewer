@@ -14,6 +14,9 @@ export const GRID_PAGE_ROWS = 100;
 /** The bytes one grid page should carry at most (see webview/row-loader.ts). */
 export const MAX_SOURCE_BYTES_PER_PAGE = 8 * 1024 * 1024;
 
+/** The text that rows read ahead of a page hold at most (see `DataSource.read_rows_ahead`). */
+export const READ_AHEAD_BYTES = 8 * 1024 * 1024;
+
 /** A row heavier than this is not posted when the grid asks for it alone
  * (a one-row page, which only a heavy sheet gets). A row at Excel's limits
  * (256 columns of 32,767 characters, raw and formatted) weighs about

@@ -753,6 +753,10 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         return sheet_index === 0 && this.unreadable_rows.has(source_row);
     }
 
+    override rows_weigh_alike(_sheet_index: number): boolean {
+        return this.plans.every(({ fixed, cell }) => fixed || cell === 'decimal');
+    }
+
     private mark_unreadable(row: number, column: number): void {
         let rows = this.unreadable.get(column);
         if (rows === undefined) this.unreadable.set(column, rows = new Set());

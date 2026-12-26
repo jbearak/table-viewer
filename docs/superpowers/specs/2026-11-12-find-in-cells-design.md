@@ -132,10 +132,14 @@ shows that row empty after all, as in a damaged Parquet file, the walk goes on.
   file's order, keeping the match that comes first as shown. Once a piece took
   about a quarter of the reads the whole file would, all that is left is searched
   the same way at once. So a near match takes a few reads, and a far one little
-  more than reading the file. Where a view shows one row in eight or fewer, only
-  the rows shown are read, 256 together, or up to 1,024 while that is quick, as
-  the grid reads ahead; so are rows heavy enough for the
-  grid to page them by fewer, as many together as the grid reads.
+  more than reading the file. A stretch of 256 rows is read whole when a view
+  shows more than one row in eight of it, which is quicker than reading them
+  apart. Where a column can hold text of any length (`rows_weigh_alike`), a row
+  the view hides, or shows much further on, could be far heavier than those
+  wanted, so there only a stretch all of whose rows are wanted is. Otherwise only
+  the rows shown are read, 256 together, or up to 1,024 while that is quick and
+  their text is within the 8 MB the grid reads ahead. Rows heavy enough for the
+  grid to page them by fewer are read as many together as the grid reads.
 - **Others**: rows are read as the grid's pages are, in larger blocks.
 
 A row too heavy to post, and a page the source cannot read, show no text, as the

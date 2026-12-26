@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import {
     MISSING,
     openDta,
+    writeDta,
     writeParquet,
     type Missing,
     type ValueLabels,
@@ -274,6 +275,39 @@ function labels(entries: [number | Missing, string][]): ValueLabels {
 async function source_of(data: WriteDataset): Promise<ParquetDataSource> {
     return ParquetDataSource.create(writeParquet(data));
 }
+
+it('says that one row can hold much more than another only of text of any length', async () => {
+    const values = ['a', 'b'];
+    const alike = async (...variables: WriteVariable[]) => {
+        const source = await source_of({ variables: [{ name: 'n', type: 'double', values: [1, 2] }, ...variables] });
+        try {
+            return source.rows_weigh_alike(0);
+        } finally {
+            source.close();
+        }
+    };
+    expect(await alike(
+        { name: 'day', type: 'date', values: [1, 2] },
+        { name: 'seen', type: 'timestamp', unit: 'us', values: [1, 2] },
+        { name: 'flag', type: 'bool', values: [1, 0] },
+        { name: 'big', type: 'int64', values: [1n, 2n] },
+    )).toBe(true);
+    expect(await alike({ name: 'text', type: 'string', values })).toBe(false);
+    expect(await alike({ name: 'level', type: 'categorical', levels: values, values: [0, 1] })).toBe(false);
+    expect(await alike({ name: 'bytes', type: 'binary', values: [Uint8Array.of(1), null] })).toBe(false);
+    const decimals = await ParquetDataSource.create(
+        fs.readFileSync(path.join(FIXTURES, 'parquet-testing', 'fixed_length_decimal.parquet')),
+    );
+    expect(decimals.rows_weigh_alike(0)).toBe(true);
+    decimals.close();
+    for (const [type, expected] of [['str9', true], ['strL', false]] as const) {
+        const stata = await DtaDataSource.create(writeDta({ variables: [
+            { name: 'n', type: 'double', values: [1, 2] }, { name: 'text', type, values },
+        ] }));
+        expect(stata.rows_weigh_alike(0)).toBe(expected);
+        stata.close();
+    }
+});
 
 describe('Parquet cells', () => {
     it('shows each column kind raw and formatted', async () => {

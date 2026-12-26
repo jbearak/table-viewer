@@ -59,6 +59,7 @@ import {
     MAX_SOURCE_BYTES_PER_PAGE,
     MEASURED_PAGE_GATE_BYTES,
     page_rows_for_row_bytes,
+    READ_AHEAD_BYTES,
     rendered_cell_weight,
     TextUnitMemo,
 } from './data-source/row-text-weight';
@@ -308,11 +309,10 @@ function allocate_transform_operation_token(): TransformOperationToken {
 const DEFAULT_MAX_CACHED_PAGES = 64;
 const DEFAULT_MAX_CACHED_ROW_CELLS = 1_000_000;
 const DEFAULT_MAX_CACHED_ROW_BYTES = 64 * 1024 * 1024;
-/** Rows, and bytes, one read of a page with pages past it takes at most (see `read_ahead`). */
+/** Rows one read of a page with pages past it takes at most (see `read_ahead`). */
 const READ_AHEAD_ROWS = 1_000;
 /** Far fewer than the cache holds, so short pages do not push each other out before they are asked for. */
 const READ_AHEAD_PAGES = 16;
-const READ_AHEAD_BYTES = 8 * 1024 * 1024;
 const DEFAULT_MAX_CACHED_HISTOGRAM_BYTES = 16 * 1024 * 1024;
 const CACHE_ARRAY_OVERHEAD_BYTES = 64;
 const CACHE_OBJECT_OVERHEAD_BYTES = 64;

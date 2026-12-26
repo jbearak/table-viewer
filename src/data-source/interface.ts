@@ -353,6 +353,9 @@ export interface DataSource {
      * could not read it (a value too large to decode or show). A sheet paged
      * by measured text treats it as a row too heavy to post. */
     row_unreadable?(sheet_index: number, source_row: number): boolean;
+    /** Whether no row can hold much more than the others, as text of any length
+     * can, so that rows read along with those wanted cost little. */
+    rows_weigh_alike?(sheet_index: number): boolean;
     /** Which rows cannot hold a cell containing `query`, folded for `locale`,
      * told without parsing them (see text-screen.ts). Only for a source whose
      * rows are its canonical source rows and show the text of its file. */
