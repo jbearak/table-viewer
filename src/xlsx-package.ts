@@ -221,7 +221,7 @@ function assert_utf8_part(bytes: Uint8Array, path: string): void {
     if (declared.toLowerCase() === 'utf-8') return;
     throw new Error(
         `Cannot save this workbook: its part ${path.replace(/^\//, '')} is encoded as `
-        + `${declared}, and Frames can only rewrite UTF-8 parts. `
+        + `${declared}, and Table Viewer can only rewrite UTF-8 parts. `
         + 'Re-saving the file in Excel will normally fix it.',
     );
 }
@@ -252,7 +252,7 @@ function assert_rewritable_utf8(stored: Uint8Array, path: string): void {
     } catch {
         throw new Error(
             `Cannot save this workbook: its part ${path.replace(/^\//, '')} is not valid UTF-8, `
-            + 'and Frames can only rewrite UTF-8 parts. '
+            + 'and Table Viewer can only rewrite UTF-8 parts. '
             + 'Re-saving the file in Excel will normally fix it.',
         );
     }
@@ -640,7 +640,7 @@ function worksheet_note_rows(zip: ZipPackage, sheet_path: string): ReadonlySet<n
 }
 
 function unreadable_notes(): never {
-    throw new Error('Frames could not read the notes on this worksheet.');
+    throw new Error('Table Viewer could not read the notes on this worksheet.');
 }
 
 /** The part's bytes, refused unless they are UTF-8 the scanners can read. */
@@ -853,7 +853,7 @@ function annotation_reader<T>(zip: ZipPackage, scan: (bytes: Uint8Array) => T[] 
         required(path: string, sheet: string) {
             const part = read(path);
             if (part instanceof Error) {
-                throw new Error(`Frames could not read the notes on "${sheet}" in ${path}. ${part.message}`);
+                throw new Error(`Table Viewer could not read the notes on "${sheet}" in ${path}. ${part.message}`);
             }
             return part;
         },
@@ -1061,7 +1061,7 @@ function moved_note_parts(
     }
     if (moved.size === 0) return [];
     const unreadable = (origin: string, what: string): never =>
-        refuse(origin, `is kept in ${what} Frames can't read`);
+        refuse(origin, `is kept in ${what} Table Viewer can't read`);
     const first = moved.keys().next().value as string;
     // Excel draws each note's box from the worksheet's VML drawing; a notes
     // part with no drawing has only its refs to move.
@@ -1075,7 +1075,7 @@ function moved_note_parts(
         : `/${resolve_target(part.path, vml_relationship.target)}`;
     const drawing = vml_path === undefined ? undefined : reader.drawing(vml_path);
     if (drawing instanceof Error) {
-        return refuse(first, `is kept in a drawing (${vml_path}) Frames can't read. ${drawing.message.replace(/\.$/, '')}`);
+        return refuse(first, `is kept in a drawing (${vml_path}) Table Viewer can't read. ${drawing.message.replace(/\.$/, '')}`);
     }
     const vml_bytes = drawing?.bytes;
     const shapes = drawing?.records ?? [];
@@ -1100,10 +1100,10 @@ function moved_note_parts(
     for (const origin of moved.keys()) {
         const problem = unresolved.get(origin);
         if (problem) refuse(origin, `can't move because ${problem}`);
-        if (repeated.has(origin)) refuse(origin, "is stored twice, so Frames can't tell which one to move");
+        if (repeated.has(origin)) refuse(origin, "is stored twice, so Table Viewer can't tell which one to move");
     }
     if ([...relationships.values()].some((link) => link.external && link.type === THREADED_COMMENT_RELATIONSHIP)) {
-        refuse(first, "has an external threaded-comment link that Frames can't read");
+        refuse(first, "has an external threaded-comment link that Table Viewer can't read");
     }
     if (comments.size !== 1) unreadable(first, 'notes parts');
     const [{ path: comments_path, bytes: comments_bytes }] = comments;
@@ -1191,7 +1191,7 @@ function moved_note_parts(
             if (values) {
                 const box = moved_note_box(values, sheet_layout(), font.digit_width, from, next);
                 if (box === 'font') {
-                    return refuse(origin, `can't be placed on ${a1(path[hop])}: Frames doesn't know how wide columns are `
+                    return refuse(origin, `can't be placed on ${a1(path[hop])}: Table Viewer doesn't know how wide columns are `
                         + `in the workbook's font, ${font.font}`);
                 }
                 if (!box) return unreadable(origin, 'a drawing');
@@ -2876,7 +2876,7 @@ export function write_xlsx_workbook_cell_edits(
             const unreadable = (): never => {
                 throw new Error(
                     `Can't save this cut: worksheet "${sheet_names[sheet_index]}" contains an Excel table `
-                    + 'Frames cannot read, so it cannot tell whether the table\'s formulas refer to the moved cells.',
+                    + 'Table Viewer cannot read, so it cannot tell whether the table\'s formulas refer to the moved cells.',
                 );
             };
             const tables = read_worksheet_excel_tables(
@@ -2896,7 +2896,7 @@ export function write_xlsx_workbook_cell_edits(
                     : table.last_row - table.totals_rows - first_data_row + 1;
                 const stranded = (): never => {
                     throw new Error(
-                        `Can't save this cut: the formula of ${what} refers to cells it moves in a way Frames `
+                        `Can't save this cut: the formula of ${what} refers to cells it moves in a way Table Viewer `
                         + 'can\'t follow. Undo the cut, or move the cells in Excel.',
                     );
                 };
@@ -2917,7 +2917,7 @@ export function write_xlsx_workbook_cell_edits(
                 if (result.skipped.some((formula) => retarget_formula(formula, sheet_index) !== formula)) {
                     throw new Error(
                         `Can't save this cut: the formula of ${what} refers to cells it moves, `
-                        + 'and Frames can\'t read where the table keeps it. Undo the cut, or move the cells in Excel.',
+                        + 'and Table Viewer can\'t read where the table keeps it. Undo the cut, or move the cells in Excel.',
                     );
                 }
                 // The part's name as stored: parts the package tells apart are
@@ -2959,7 +2959,7 @@ export function write_xlsx_workbook_cell_edits(
             const stranded_name = (): never => {
                 throw new Error(
                     `Can't save this cut: the defined name "${name.name}" refers to cells it moves through a relative `
-                    + 'reference or a spelling Frames can\'t move. Undo the cut, or move the cells in Excel.',
+                    + 'reference or a spelling Table Viewer can\'t move. Undo the cut, or move the cells in Excel.',
                 );
             };
             if (!name.rewritable) {
@@ -2970,7 +2970,7 @@ export function write_xlsx_workbook_cell_edits(
                 onStranded: () => {
                     throw new Error(
                         `Can't save this cut: the defined name "${name.name}" refers to cells it moves through a relative `
-                        + 'reference or a range spelling Frames can\'t move. Undo the cut, or move the cells in Excel.',
+                        + 'reference or a range spelling Table Viewer can\'t move. Undo the cut, or move the cells in Excel.',
                     );
                 },
             });
@@ -3071,7 +3071,7 @@ export function write_xlsx_workbook_cell_edits(
                     () => {
                         throw new Error(
                             `Cannot rename this column: worksheet "${sheet_names[sheet_index]}" contains an Excel table `
-                            + 'Frames cannot read, so it cannot tell which formulas belong to the table.',
+                            + 'Table Viewer cannot read, so it cannot tell which formulas belong to the table.',
                         );
                     },
                 );
@@ -3862,7 +3862,7 @@ function assert_no_table_header_edits(
     // The header rows start at the `ref`'s first row as written.
     const tables = read_worksheet_excel_tables(zip, sheet_path, xml, () => {
         throw new Error(
-            'Cannot edit this worksheet: it contains an Excel table Frames cannot read, '
+            'Cannot edit this worksheet: it contains an Excel table Table Viewer cannot read, '
             + 'so it cannot tell which cells are table headers.',
         );
     });

@@ -259,6 +259,32 @@ describe('Parquet block cache and bounded reads', () => {
         }
     });
 
+    it('reads the text of a table too wide to keep whole windows of for the rows asked for', async () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-parquet-wide-'));
+        const file = path.join(directory, 'wide.parquet');
+        fs.writeFileSync(file, writeParquet({
+            variables: [
+                { name: 'zone', type: 'string', values: Array.from({ length: 600 }, (_, row) => `zone ${row % 4}`) },
+                ...Array.from({ length: 299 }, (_, k) => ({
+                    name: `n${k}`, type: 'double', values: Array.from({ length: 600 }, (_, row) => row + k),
+                })),
+            ],
+        }));
+        const source = await FileParquetDataSource.open(file);
+        try {
+            expect(source.bound(0, 0, 256)).toBe(Number.POSITIVE_INFINITY);
+            const calls = spy_read_columns();
+            const rows = source.read_rows(0, 230, 40).rows;
+            expect(calls.filter((call) => call.columns.includes(0)))
+                .toEqual([{ columns: [0], start: 230, count: 26 }, { columns: [0], start: 256, count: 14 }]);
+            expect(rows.map((row) => [row[0]!.raw, row[299]!.raw]))
+                .toEqual(Array.from({ length: 40 }, (_, i) => [`zone ${(230 + i) % 4}`, String(230 + i + 298)]));
+        } finally {
+            source.close();
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
     it('reads a DELTA_BYTE_ARRAY text column alone for each window', async () => {
         const file = path.join(FIXTURES, 'pyarrow_delta.parquet');
         const source = await FileParquetDataSource.open(file);

@@ -1,6 +1,6 @@
 # Third-party notices
 
-Frames is licensed under the [GPL-3.0](LICENSE). This file covers the
+Table Viewer is licensed under the [GPL-3.0](LICENSE). This file covers the
 third-party assets that are not npm packages — the bundled color themes, which
 are ports/adaptations of the palettes below into this app's own
 `--vscode-*` variable set (see `desktop/main/theme-definitions.ts`). No upstream
@@ -70,5 +70,5 @@ one, and otherwise the license identifier from the package metadata — some
 packages publish a license identifier without shipping the text. It is generated
 from `package-lock.json` by `desktop/collect-licenses.mjs` at build time and is
 therefore not checked in; the packaged app puts it in `Contents/Resources`, and
-the About window (**About Frames**) opens it. Electron's own license and
+the About window (**About Table Viewer**) opens it. Electron's own license and
 the Chromium third-party notices ship alongside it.

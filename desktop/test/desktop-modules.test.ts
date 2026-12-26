@@ -74,7 +74,7 @@ import {
 } from '../main/windows-file-associations';
 
 describe('portable Windows file associations', () => {
-    const executable = 'C:\\Tools\\Frames Portable.exe';
+    const executable = 'C:\\Tools\\Table Viewer Portable.exe';
 
     it('registers every supported extension without replacing its default handler', () => {
         const commands = portable_file_association_commands(executable);

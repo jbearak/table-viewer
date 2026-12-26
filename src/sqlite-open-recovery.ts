@@ -295,7 +295,7 @@ export interface SqliteInitializeOptions extends SqliteOpenRecoveryHooks {
     readonly gate?: SqliteSharedReaderGate | SqliteExclusiveRecoveryGate;
 }
 
-/** Schema adapter for another Frames SQLite basename that uses the same
+/** Schema adapter for another Table Viewer SQLite basename that uses the same
  * no-clobber, recovery-gate, sidecar, permission, and durability protocol. */
 export interface SqliteCustomDatabaseSpec {
     readonly applicationId: number;
@@ -1602,7 +1602,7 @@ function is_candidate_member_name(paths: GatePaths, name: string): boolean {
  * residue and clearing it is our responsibility. The basename set lives in the
  * user's `state/` directory, and a folder or link occupying one of its names was
  * put there by someone else — a sync client, a restore, a hand-edit. Moving it
- * would be Frames silently touching state it did not create.
+ * would be Table Viewer silently touching state it did not create.
  *
  * So no action is offered rather than an action that fails: `obstructed` is
  * excluded from `can_preserve` in desktop/main/state-recovery-dialog.ts, and the
@@ -2144,7 +2144,7 @@ async function build_custom_candidate(
     }
 }
 
-/** Initialize another Frames-owned SQLite basename with the same durable
+/** Initialize another Table Viewer-owned SQLite basename with the same durable
  * candidate/no-clobber protocol as canonical file state. */
 export async function initialize_custom_sqlite_database_no_clobber(
     canonicalPath: string,
