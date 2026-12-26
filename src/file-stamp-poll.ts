@@ -153,8 +153,9 @@ export class FileStampPoll {
     /**
      * Report an event the native watcher saw, with the file's stamp recorded
      * first. Every event is reported, even one whose stamp matches: the stamp
-     * only tells the poll what has already been reported. Without a `kind`,
-     * whether the file exists decides between 'create' and 'delete'.
+     * only tells the poll what has already been reported. Those that wait for
+     * one stat are reported together. Without a `kind`, whether the file exists
+     * decides between 'create' and 'delete'.
      */
     report_native(kind?: FileRefreshWatcherEventKind): void {
         if (this.may_block()) {
