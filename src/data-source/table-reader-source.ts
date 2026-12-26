@@ -240,6 +240,8 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
     private window_cache_bytes = 0;
     private reader_handle?: R;
     private lifecycle_epoch = 0;
+    /** Whether `checked_once` is running, which checks the file for the reads in it. */
+    private check_later = false;
     private readonly binaries = new Map<string, TableBinaryIdentity>();
     private binary_bytes = 0;
     /** The missing values the reader's value label sets are keyed by. */
@@ -749,7 +751,7 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
 
     /** Read table `columns` (the reader's variables of the same index). */
     protected decode(columns: readonly number[], start: number, count: number): TableColumn[] {
-        return this.reading(() => this.open_reader().readColumns(columns, { start, count }));
+        return this.reading(() => this.held_reader().readColumns(columns, { start, count }));
     }
 
     /**
@@ -778,8 +780,29 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
                 : this.naming.failed;
             throw new Error(`${what}: ${detail}`, { cause: error });
         }
-        this.assert_source_current();
+        if (!this.check_later) this.assert_source_current();
         return result;
+    }
+
+    /**
+     * Run `read`, which reads the reader many times for one answer, and look
+     * at the file once, after the last: a write before or during any of them
+     * has moved its change time by then (see `SourceFile.assert_unchanged`).
+     * What the reads kept on the way is safe too, since a source whose file
+     * changed answers nothing more.
+     */
+    protected checked_once(read: () => void): void {
+        this.check_later = true;
+        try {
+            read();
+        } catch (error) {
+            // As in `reading`: what failed may be a mix of two files.
+            if (this.reader_handle !== undefined) this.assert_source_current();
+            throw error;
+        } finally {
+            this.check_later = false;
+        }
+        this.assert_source_current();
     }
 
     /** Canonical raw representation shared by rendered and raw-only reads. */

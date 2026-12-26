@@ -147,6 +147,23 @@ describe('formulas that use a #REF! formula', () => {
         ]);
     });
 
+    it('counts what uses a loop of pending formulas, though one too deep to calculate leads into it', async () => {
+        // Summary!A1 reads the deep chain in B, then the loop of A2 and A3.
+        const chain = Array.from({ length: 5_000 }, (_, index) => index === 4_999 ? '=1' : `=B${index + 2}+1`);
+        const source = await prices(['=B1+A3+Data!D6', '=1', '=1', '=A2+2'], 4, chain);
+        const review = review_formula_divergence(source, [
+            { sheetIndex: 1, row: 1, column: 0, value: '=A3', writesFormula: true },
+            { sheetIndex: 1, row: 2, column: 0, value: '=Data!D6+A2', writesFormula: true },
+        ], price_deleted(source));
+        expect(listed(review)).toEqual([
+            '0!5:2 =SUM(C2:C5) ref',
+            '1!1:0 =A3 ref',
+            '1!2:0 =Data!C6+A2 ref',
+            '1!3:0 =A2+2 ref',
+            '1!0:0 =B1+A3+Data!C6 unchecked',
+        ]);
+    });
+
     it('passes nothing on through a pending formula that catches errors', async () => {
         const source = await prices(['=Data!D6', '=A1*2']);
         const review = review_formula_divergence(source, [
