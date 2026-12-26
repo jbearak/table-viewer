@@ -61,8 +61,8 @@ describe('extension runtime manifest', () => {
         expect(manifest.devDependencies?.['@types/node']).toBe('26.1.2');
     });
 
-    it('is named Frames without changing the IDs installs and settings depend on', () => {
-        expect(manifest.displayName).toMatch(/^Frames\b/u);
+    it('is named Table Viewer without changing the IDs installs and settings depend on', () => {
+        expect(manifest.displayName).toMatch(/^Table Viewer\b/u);
         expect(`${manifest.publisher}.${manifest.name}`).toBe('jbearak.table-viewer');
     });
 
@@ -86,7 +86,7 @@ describe('extension runtime manifest', () => {
             type: 'number',
             default: 256,
             minimum: 1,
-            description: 'File-size threshold in MiB above which Frames asks for confirmation before opening an xlsx, xls, csv, tsv, parquet, or dta file. For xls files, it applies to the file size or estimated memory.',
+            description: 'File-size threshold in MiB above which Table Viewer asks for confirmation before opening an xlsx, xls, csv, tsv, parquet, or dta file. For xls files, it applies to the file size or estimated memory.',
         });
     });
 

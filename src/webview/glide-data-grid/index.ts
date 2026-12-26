@@ -1,6 +1,6 @@
 // Public surface of the vendored glide-data-grid fork — deliberately narrow.
 // Unlike upstream src/index.ts (a library entry point exporting every
-// renderer and helper), this facade exports only what Frames and the
+// renderer and helper), this facade exports only what Table Viewer and the
 // ported test suite consume: the DataEditor component, the grid type
 // universe (data-grid-types), the mouse/key event types, and the theme.
 // Internals stay importable by path for tests. See UPSTREAM.json.

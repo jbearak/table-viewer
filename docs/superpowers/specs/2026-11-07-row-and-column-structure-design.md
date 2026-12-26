@@ -1256,7 +1256,9 @@ This matches Excel's defaults, using the append template capture:
 - Moved rows and columns carry all their own attributes and cells.
 
 Insertion admission captures the row template through the existing
-`capture_xlsx_append_row_format`, generalized to take an anchor row. Column
+`capture_xlsx_append_row_format`, generalized to take an anchor row. The
+support scan at open notes where each row is (`rowElements`), so a capture
+reads only the rows it needs from the package it has just verified. Column
 formatting is resolved at write time against the Structural Basis, which the
 save planner has just verified, so it needs no capture. The display reads the
 neighbor's rendered formatting from the row loader.

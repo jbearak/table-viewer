@@ -60,7 +60,7 @@ describe('open supported formats', () => {
             assert.strictEqual(
                 has_custom_tab('tableViewer.editor'),
                 false,
-                'Frames must not treat .tsx as the supported .tsv format',
+                'Table Viewer must not treat .tsx as the supported .tsv format',
             );
         } finally {
             await fs.rm(directory, { recursive: true, force: true });
@@ -85,7 +85,7 @@ describe('open supported formats', () => {
                 await vscode.commands.executeCommand('vscode.open', target);
 
                 const opened = await wait_for(() => has_custom_tab('tableViewer.editor'));
-                assert.ok(opened, `expected Frames to be discovered for ${target_name}`);
+                assert.ok(opened, `expected Table Viewer to be discovered for ${target_name}`);
                 if (target_name === 'selector.DtA' || target_name === 'selector.PaRqUeT') {
                     const loaded = await vscode.commands.executeCommand<boolean>(
                         'tableViewer.openWorkbookAtSheet',
@@ -103,7 +103,7 @@ describe('open supported formats', () => {
                     () => has_custom_tab('tableViewer.editor') === false,
                     5000,
                 );
-                assert.ok(closed, `expected Frames to close after testing ${target_name}`);
+                assert.ok(closed, `expected Table Viewer to close after testing ${target_name}`);
             }
         } finally {
             await close_all_editors();

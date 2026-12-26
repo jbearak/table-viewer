@@ -354,7 +354,7 @@ describe('scan_xlsx_structural_support', () => {
             });
             const reason = refused(formula);
             expect(reason).toMatchObject({ code: 'conditional-formatting-threshold', sqref: 'A1:A5', value: 'INDEX(A:A,1)' });
-            expect(reason.message).toBe("Can't insert, delete, or move rows on this sheet: the conditional formatting on A1:A5 has a threshold formula Frames can't adjust (INDEX(A:A,1)).");
+            expect(reason.message).toBe("Can't insert, delete, or move rows on this sheet: the conditional formatting on A1:A5 has a threshold formula Table Viewer can't adjust (INDEX(A:A,1)).");
             expect(refused(cell_value)).toMatchObject({ code: 'conditional-formatting-threshold', value: '$B$1' });
             expect_supported(number);
         });
@@ -476,7 +476,7 @@ describe('scan_xlsx_structural_support', () => {
             [`${OD}/connections`, 'connections.xml', 'the workbook has data connections'],
             [`${MS}/2007/relationships/slicerCache`, 'slicerCaches/slicerCache1.xml', 'the workbook has slicers'],
             [`${MS}/2011/relationships/timelineCache`, 'timelineCaches/timelineCache1.xml', 'the workbook has timelines'],
-            ['urn:example:workbook-thing', 'thing.xml', "the workbook has content Frames doesn't recognize (urn:example:workbook-thing)"],
+            ['urn:example:workbook-thing', 'thing.xml', "the workbook has content Table Viewer doesn't recognize (urn:example:workbook-thing)"],
         ])('refuses every worksheet for workbook relationship %s', (type, target, clause) => {
             const supports = scan({
                 sheets: [sheet('One'), sheet('Two')],
@@ -741,7 +741,7 @@ describe('scan_xlsx_structural_support', () => {
             });
             const reason = refused(data);
             expect(reason).toEqual(expect.objectContaining({ code: 'unclassified-reference', part: 'xl/worksheets/sheet2.xml' }));
-            expect(reason.message).toBe("Can't insert, delete, or move rows on this sheet: xl/worksheets/sheet2.xml refers to it in a way Frames can't adjust.");
+            expect(reason.message).toBe("Can't insert, delete, or move rows on this sheet: xl/worksheets/sheet2.xml refers to it in a way Table Viewer can't adjust.");
             expect(refused(report)).toMatchObject({ code: 'unsupported-extension' });
             expect_supported(other);
         });
@@ -861,7 +861,7 @@ describe('scan_xlsx_structural_support', () => {
             for (const support of supports) {
                 const reason = refused(support);
                 expect(reason).toMatchObject({ code: 'unreadable-part', part: 'xl/vendor/thing.xml' });
-                expect(reason.message).toBe("Can't insert, delete, or move rows on this sheet: Frames can't read xl/vendor/thing.xml.");
+                expect(reason.message).toBe("Can't insert, delete, or move rows on this sheet: Table Viewer can't read xl/vendor/thing.xml.");
             }
         });
 
@@ -1119,7 +1119,7 @@ describe('scan_xlsx_structural_support', () => {
                 construct: 'INDEX(A:A,1):B5',
                 location: { kind: 'cell', cell: 'C4' },
             });
-            expect(reason.message).toBe("Can't insert, delete, or move rows on this sheet: Frames can't adjust the formula in cell C4 (INDEX(A:A,1):B5).");
+            expect(reason.message).toBe("Can't insert, delete, or move rows on this sheet: Table Viewer can't adjust the formula in cell C4 (INDEX(A:A,1):B5).");
         });
 
         it('refuses through a formula on another sheet that references it', () => {
@@ -1160,7 +1160,7 @@ describe('scan_xlsx_structural_support', () => {
             expect(refused(cf)).toMatchObject({ location: { kind: 'conditional-formatting', sqref: 'A1:A5' } });
             expect(refused(dv)).toMatchObject({ location: { kind: 'data-validation', sqref: 'B2' } });
             expect(refused(link)).toMatchObject({ location: { kind: 'hyperlink', cell: 'C3' } });
-            expect(refusal(link.columns).message).toBe("Can't insert, delete, or move columns on this sheet: Frames can't adjust the link in cell C3 (INDEX(A:A,1):B5).");
+            expect(refusal(link.columns).message).toBe("Can't insert, delete, or move columns on this sheet: Table Viewer can't adjust the link in cell C3 (INDEX(A:A,1):B5).");
         });
 
         it('checks only formulas that may reference the sheet', () => {
