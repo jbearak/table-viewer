@@ -309,11 +309,6 @@ function allocate_transform_operation_token(): TransformOperationToken {
 const DEFAULT_MAX_CACHED_PAGES = 64;
 const DEFAULT_MAX_CACHED_ROW_CELLS = 1_000_000;
 const DEFAULT_MAX_CACHED_ROW_BYTES = 64 * 1024 * 1024;
-/**
- * A page weighs two bytes or more a character, and one packed string can hold
- * just under 2^29 characters: twice what a page this heavy has.
- */
-const MAX_PACKED_PAGE_BYTES = 512 * 1024 * 1024;
 const DEFAULT_MAX_CACHED_TRANSFORM_CELLS = 1_000_000;
 const DEFAULT_MAX_CACHED_TRANSFORM_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_CACHED_HISTOGRAM_BYTES = 16 * 1024 * 1024;
@@ -2380,11 +2375,11 @@ export class ViewerPanelCore {
         // contract is uniform regardless of source.)
         const start_row = Math.max(0, msg.startRow);
 
-        // A sheet that is already known to be heavier than this request's page
-        // size: say so before decoding anything (a request in flight when the
-        // grid's pages shrank, or a remounted grid).
+        // A sheet paged by measured text that is already known to be heavier
+        // than this request's page size: say so before decoding anything (a
+        // request in flight when the grid's pages shrank, or a remounted grid).
         const measured = this.source.meta().sheets[msg.sheetIndex]?.pagedByMeasuredText === true;
-        const floor = this.row_bytes_floor.get(msg.sheetIndex) ?? 0;
+        const floor = measured ? this.row_bytes_floor.get(msg.sheetIndex) ?? 0 : 0;
         if (floor > 0 && msg.count > page_rows_for_row_bytes(floor)) {
             await this.post_row_page_size(msg, floor, receiver_epoch);
             return;
@@ -2434,13 +2429,7 @@ export class ViewerPanelCore {
             const unreadable = measured && row_unreadable !== undefined
                 ? window.sourceRows.map((row) => row_unreadable(msg.sheetIndex, row))
                 : undefined;
-            // Other sheets are paged by columns alone, until a page holds more
-            // text than can be packed.
-            const whole = measured ? undefined : this.row_window_weight(window);
-            const too_heavy_to_pack = msg.count > 1 && whole !== undefined && whole.bytes > MAX_PACKED_PAGE_BYTES;
-            const measure = measured || too_heavy_to_pack
-                ? measure_window(window, msg.count, floor, unreadable)
-                : undefined;
+            const measure = measured ? measure_window(window, msg.count, floor, unreadable) : undefined;
             if (measure?.kind === 'pageSize') {
                 // Not cached: a request at the smaller size is answered from
                 // the source's own decoded-window cache.
@@ -2461,7 +2450,7 @@ export class ViewerPanelCore {
                 this.on_row_withheld?.(msg.sheetIndex, window.sourceRows[0]);
             }
             if (measure?.kind === 'raise') this.row_bytes_floor.set(msg.sheetIndex, measure.rowBytes);
-            const weight = whole ?? this.row_window_weight(window);
+            const weight = this.row_window_weight(window);
             // A one-row page is the smallest the grid asks for; a row
             // this heavy is not sent. A short window at the end of a
             // sheet is a different request and is sent as it is.

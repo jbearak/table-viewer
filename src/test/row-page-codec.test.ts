@@ -110,6 +110,20 @@ describe.each(TRANSPORTS)('a row page carried %s', (_name, carry) => {
         expect(round_trip([])).toStrictEqual([]);
     });
 
+    it.each([1, 7, 64, 1_000])('keeps text packed in strings of at most %i characters', (most) => {
+        const texts = ['', 'a', 'bc', 'x'.repeat(7), '', 'é中', 'y'.repeat(70), '\ud83d\ude00', 'z'.repeat(63), 'w'.repeat(64), ''];
+        const rows = Array.from({ length: 30 }, (_, r) => texts.map((_text, c): RenderedCell | null => (
+            (r + c) % 11 === 0 ? null : { ...cell(texts[(3 * r + c) % texts.length]), formula: texts[(r + 5 * c) % texts.length] }
+        )));
+        const packed = pack_row_page(rows, most);
+        for (const { texts: joined } of [packed.raw, packed.formula!]) {
+            expect(joined.length).toBeGreaterThan(1);
+            // Only a cell longer than that is in a longer one, alone.
+            expect(joined.every((text) => text.length <= most || texts.includes(text))).toBe(true);
+        }
+        expect(page_cells(carry(packed))).toStrictEqual(rows);
+    });
+
     it('keeps more kinds of cell than one byte counts', () => {
         const rows = [Array.from({ length: 700 }, (_, i) => ({ ...cell('v'), numberFormat: { code: `0.${i % 350}` } }))];
         expect(round_trip(rows)).toStrictEqual(rows);
@@ -151,6 +165,7 @@ describe('open_row_page', () => {
         const rows = [[cell('one'), { ...plain, raw: '2', formatted: 'two', formula: '=1+1', numericRaw: 2 }, null]];
         const good = pack_row_page(rows);
         expect(open_row_page(good)).toBeDefined();
+        expect(good.raw.texts).toEqual(['one2']);
         const number_kind = good.kinds.length - 1;
         const damaged: Record<string, unknown> = {
             'not a page': undefined,
@@ -167,12 +182,17 @@ describe('open_row_page', () => {
             'too few kinds': { ...good, kinds: good.kinds.slice(0, 2) },
             'too few cells': { ...good, cellKinds: good.cellKinds.slice(0, 2) },
             'no raw text': { ...good, raw: undefined },
-            'raw text cut short': { ...good, raw: { ...good.raw, text: good.raw.text.slice(1) } },
-            'too much raw text': { ...good, raw: { ...good.raw, text: `${good.raw.text}!` } },
+            'raw text cut short': { ...good, raw: { ...good.raw, texts: ['one'] } },
+            'too much raw text': { ...good, raw: { ...good.raw, texts: ['one2!'] } },
+            'a raw text too many': { ...good, raw: { ...good.raw, texts: ['one2', ''] } },
+            'raw texts cut within a cell': { ...good, raw: { ...good.raw, texts: ['on', 'e2'] } },
+            'an empty raw text between two': { ...good, raw: { ...good.raw, texts: ['one', '', '2'] } },
+            'no raw texts': { ...good, raw: { ...good.raw, texts: [] } },
             'too few raw lengths': { ...good, raw: { ...good.raw, lengths: good.raw.lengths.slice(0, 2) } },
-            'text that is not a string': { ...good, raw: { ...good.raw, text: 4 } },
+            'text that is not a string': { ...good, raw: { ...good.raw, texts: [4] } },
+            'texts that are not a list': { ...good, raw: { ...good.raw, texts: 'one2' } },
             'no formatted text': { ...good, formatted: undefined },
-            'formatted text cut short': { ...good, formatted: { ...good.formatted!, text: 'tw' } },
+            'formatted text cut short': { ...good, formatted: { ...good.formatted!, texts: ['tw'] } },
             'no formulas': { ...good, formula: undefined },
             'no numbers': { ...good, numbers: undefined },
             'a number too few': { ...good, numbers: { ...good.numbers!, values: new Float64Array() } },

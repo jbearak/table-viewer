@@ -385,7 +385,7 @@ describe('RowLoader', () => {
         const { raw } = whole.rows;
 
         // Text cut short would shift every later cell's.
-        const cut = { ...whole, rows: { ...whole.rows, raw: { ...raw, text: raw.text.slice(0, -1) } } };
+        const cut = { ...whole, rows: { ...whole.rows, raw: { ...raw, texts: [raw.texts[0].slice(0, -1)] } } };
         expect(loader.on_row_data(cut)).toBe(false);
         expect(loader.on_row_data({ ...whole, rows: undefined } as never)).toBe(false);
         expect(loader.on_row_data({ ...whole, rows: make_page(0, 3) } as never)).toBe(false);

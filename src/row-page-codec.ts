@@ -5,7 +5,7 @@ import type { RenderedCell } from './data-source/interface';
  *
  * A wide sheet's page holds up to 65,536 cells and the grid shows a few hundred
  * of them. With an object a cell, each step of the way into the window built
- * every one again. Here a cell is a piece of one long string and a number or
+ * every one again. Here a cell is a piece of a long string and a number or
  * two in typed arrays, all copied whole, and is built when it is read
  * ({@link LoadedRow.cell}).
  *
@@ -38,9 +38,13 @@ export interface PackedRowPage {
 /** Whole numbers, in the narrowest array that holds the largest. */
 type PackedIntegers = Uint8Array | Uint16Array | Uint32Array;
 
-/** One field's text for every cell, end to end, and the UTF-16 length of each (0 for a cell without it). */
+/**
+ * One field's text for every cell, end to end, and the UTF-16 length of each
+ * (0 for a cell without it). One string, or several cut between two cells when
+ * there is more text than one can hold.
+ */
 interface PackedTexts {
-    readonly text: string;
+    readonly texts: readonly string[];
     readonly lengths: PackedIntegers;
 }
 
@@ -78,6 +82,9 @@ function own_text(text: string): string {
     return text.length < MIN_SHARED_SUBSTRING ? text : (' ' + text).slice(1);
 }
 
+/** Half of what one string can hold. A cell longer than this is a string by itself. */
+const MAX_JOINED_LENGTH = 2 ** 28;
+
 function narrowest(values: Uint32Array): PackedIntegers {
     let max = 0;
     for (const value of values) if (value > max) max = value;
@@ -86,25 +93,34 @@ function narrowest(values: Uint32Array): PackedIntegers {
 
 /** One field's texts, gathered cell by cell. */
 class TextPacker {
-    private readonly parts: string[] = [];
+    private readonly texts: string[] = [];
+    private parts: string[] = [];
+    /** Of `parts` together. */
+    private length = 0;
     private readonly lengths: Uint32Array;
 
-    constructor(cells: number) {
+    constructor(cells: number, private readonly max_length: number) {
         this.lengths = new Uint32Array(cells);
     }
 
     set(cell: number, text: string): void {
         if (text === '') return;
+        if (this.length > 0 && this.length + text.length > this.max_length) this.join();
         this.parts.push(text);
+        this.length += text.length;
         this.lengths[cell] = text.length;
     }
 
+    private join(): void {
+        // Joining one part gives that same string back.
+        this.texts.push(this.parts.length === 1 ? own_text(this.parts[0]) : this.parts.join(''));
+        this.parts = [];
+        this.length = 0;
+    }
+
     pack(): PackedTexts {
-        return {
-            // Joining one part gives that same string back.
-            text: this.parts.length === 1 ? own_text(this.parts[0]) : this.parts.join(''),
-            lengths: narrowest(this.lengths),
-        };
+        this.join();
+        return { texts: this.texts, lengths: narrowest(this.lengths) };
     }
 }
 
@@ -186,12 +202,16 @@ class KindPacker {
     }
 }
 
-export function pack_row_page(rows: readonly (readonly (RenderedCell | null)[])[]): PackedRowPage {
+export function pack_row_page(
+    rows: readonly (readonly (RenderedCell | null)[])[],
+    max_joined_length = MAX_JOINED_LENGTH,
+): PackedRowPage {
     const widths = Uint32Array.from(rows, (row) => row.length);
     const count = widths.reduce((total, width) => total + width, 0);
     const cell_kinds = new Uint32Array(count);
     const kinds = new KindPacker();
-    const raw = new TextPacker(count);
+    const text_packer = () => new TextPacker(count, max_joined_length);
+    const raw = text_packer();
     let formatted: TextPacker | undefined;
     let formula: TextPacker | undefined;
     const numbered: number[] = [];
@@ -208,11 +228,11 @@ export function pack_row_page(rows: readonly (readonly (RenderedCell | null)[])[
             }
             if (cell.formatted !== (cell.raw ?? '')) {
                 has |= HAS_FORMATTED;
-                (formatted ??= new TextPacker(count)).set(index, cell.formatted);
+                (formatted ??= text_packer()).set(index, cell.formatted);
             }
             if (cell.formula !== undefined) {
                 has |= HAS_FORMULA;
-                (formula ??= new TextPacker(count)).set(index, cell.formula);
+                (formula ??= text_packer()).set(index, cell.formula);
             }
             if (cell.numericRaw !== undefined) {
                 has |= HAS_NUMBER;
@@ -243,21 +263,40 @@ export interface LoadedRow {
 
 /** One field's texts, each found by where it ends. */
 class TextReader {
-    private constructor(private readonly text: string, private readonly ends: Uint32Array) {}
+    private constructor(private readonly texts: readonly string[], private readonly ends: Uint32Array) {}
 
-    /** Undefined unless there is a length for each of `count` cells and they add up to the text. */
+    /**
+     * Undefined unless there is a length for each of `count` cells, and they
+     * add up to the texts with none of them in two.
+     */
     static open(value: unknown, count: number): TextReader | undefined {
         if (typeof value !== 'object' || value === null) return undefined;
-        const { text, lengths } = value as Partial<PackedTexts>;
-        if (typeof text !== 'string' || !is_integers(lengths) || lengths.length !== count) return undefined;
+        const { texts, lengths } = value as Partial<PackedTexts>;
+        if (!Array.isArray(texts) || !texts.every((text) => typeof text === 'string')) return undefined;
+        if (!is_integers(lengths) || lengths.length !== count) return undefined;
         const ends = new Uint32Array(count);
         let end = 0;
-        for (let index = 0; index < count; index++) ends[index] = end += lengths[index];
-        return end === text.length ? new TextReader(text, ends) : undefined;
+        let text = 0;
+        // Where the texts up to the one of the cell end.
+        let texts_end = texts[0]?.length ?? 0;
+        for (let index = 0; index < count; index++) {
+            if (lengths[index] > 0 && end === texts_end) texts_end += texts[++text]?.length ?? 0;
+            ends[index] = end += lengths[index];
+            if (end > texts_end) return undefined;
+        }
+        return end === texts_end && text >= texts.length - 1 ? new TextReader(texts, ends) : undefined;
     }
 
     at(index: number): string {
-        return own_text(this.text.slice(index === 0 ? 0 : this.ends[index - 1], this.ends[index]));
+        let start = index === 0 ? 0 : this.ends[index - 1];
+        let end = this.ends[index];
+        if (start === end) return '';
+        let text = 0;
+        for (; start >= this.texts[text].length; text++) {
+            start -= this.texts[text].length;
+            end -= this.texts[text].length;
+        }
+        return own_text(this.texts[text].slice(start, end));
     }
 }
 
