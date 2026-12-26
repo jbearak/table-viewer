@@ -918,6 +918,8 @@ interface ShownFirstRows {
     /** Settles once the renderer has the whole workbook. */
     readonly whole: Promise<void>;
     readonly settle: () => void;
+    /** Whether the renderer was told to take them away. */
+    withdrawn?: true;
 }
 
 /** A postSave refresh in flight: its load and the bytes it reads. */
@@ -10011,6 +10013,7 @@ export function attach_viewer(
     /** The read failed: they must not pass for the file. */
     function withdraw_first_rows(): void {
         if (first_rows === undefined || source_observation !== undefined) return;
+        first_rows.withdrawn = true;
         void post_to_receiver({ type: 'firstRowsWithdrawn' });
     }
 
@@ -10326,6 +10329,7 @@ export function attach_viewer(
             if (initial) {
                 await options.requestClose?.();
             } else {
+                withdraw_first_rows();
                 // Nothing will be adopted, so a header result waiting on this
                 // reload is settled now, as a failed reload settles it.
                 settle_header_on_failure(error.estimatedOpenBytes === undefined
@@ -15914,6 +15918,9 @@ export function attach_viewer(
                     needs_initial_source = ready.type === 'needsInitialSource';
                 }
                 if (needs_initial_source) await send_initial_data();
+                // The first rows of a workbook that failed to load were shown
+                // again, and nothing else is to load the rest.
+                else if (!disposed && first_rows?.withdrawn) await refresh_panel_source(true, 'recovery');
                 return;
             }
             case 'snapshotApplied':

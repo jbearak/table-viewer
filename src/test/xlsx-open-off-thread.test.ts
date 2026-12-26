@@ -436,7 +436,8 @@ describe('an .xlsx whose first rows are shown while it parses', () => {
         expect(second.opener.jobs[0]!.firstRowsOf).toBeUndefined();
     });
 
-    it('reads the workbook again, still showing first rows, when another window changes the header row', async () => {
+    /** A viewer showing first rows, reading the workbook again since another window changed its header row. */
+    async function headed_elsewhere(): Promise<Viewer> {
         // The file is known already, so the change is to the very revision shown.
         const loaded = async (store?: Viewer['store']) => {
             const viewer = attach({ bytes: long_workbook(), store });
@@ -461,6 +462,11 @@ describe('an .xlsx whose first rows are shown while it parses', () => {
         await other.send({ type: 'setExcelFirstRowHeader', requestId: 'header', sheetIndex: 0, sheetName: 'Data', enabled: true,
             generation: shown.generation, sourceGeneration: shown.sourceGeneration } as WebviewMessage);
         await parsing(viewer, 2);
+        return viewer;
+    }
+
+    it('reads the workbook again, still showing first rows, when another window changes the header row', async () => {
+        const viewer = await headed_elsewhere();
         expect(viewer.opener.jobs[0]!.signal.aborted).toBe(true);
         await idle();
         expect(viewer.snapshots().at(-1)!.configuration.firstRowsOf).toBe(0);
@@ -520,6 +526,17 @@ describe('an .xlsx whose first rows are shown while it parses', () => {
         expect(viewer.messages()).toContainEqual({ type: 'firstRowsWithdrawn' });
         expect((await viewer.store.store.read(FILE)).revision).toBe(0);
         expect(viewer.messages().some(({ type }) => type === 'transformInstalled')).toBe(false);
+    });
+
+    it('loads the workbook again for a window that reloads after a load failed', async () => {
+        const viewer = await headed_elsewhere();
+        viewer.opener.jobs[1]!.fail(Object.assign(new Error('no memory'), { code: 'ERR_WORKER_OUT_OF_MEMORY' }));
+        await vi.waitFor(() => expect(viewer.messages()).toContainEqual({ type: 'firstRowsWithdrawn' }));
+        void viewer.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
+        await parsing(viewer, 3);
+        await viewer.applied();
+        const last = await whole(viewer, 2);
+        expect(last.meta.sheets[0]).toMatchObject({ rowCount: LONG - 1, excelFirstRowHeader: { active: true } });
     });
 
     it('stops the worker when the panel closes over them, and stores nothing', async () => {
