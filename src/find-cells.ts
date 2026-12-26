@@ -351,6 +351,8 @@ class RowReader {
 
     /** Display rows, ascending or descending, in the order given. */
     read(display_rows: readonly number[]): ReadRow[] {
+        // A text can be a slice of all that was decoded with it, and keep it.
+        this.memo.clear();
         const { source, indices } = this;
         const { sheetIndex } = this.request;
         const count = display_rows.length;
@@ -376,6 +378,7 @@ class RowReader {
 
     /** Rows in the source's own order. */
     read_projected(first: number, count: number): ReadRow[] {
+        this.memo.clear();
         return this.window(first, count, undefined);
     }
 

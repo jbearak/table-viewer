@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { writeParquet } from 'dta-parser-1.1';
 import { ParquetDataSource } from '../data-source/parquet-source';
 import { page_rows_for_row_bytes } from '../data-source/row-text-weight';
+import { find_cells } from '../find-cells';
 import { ViewerPanelCore } from '../panel-core';
 
 v8.setFlagsFromString('--expose-gc');
@@ -47,6 +48,30 @@ describe('a Parquet sheet paged down for heavy rows', () => {
         const released = used();
         // Twenty cells of 100,000 characters are 2 MB; the read was 30 MB.
         expect(held - released).toBeLessThan(6_000_000);
+    });
+
+    it('is searched without keeping the text of one read while the next is made', async () => {
+        const count = 600;
+        const source = await ParquetDataSource.create(writeParquet({
+            variables: [{
+                name: 'doc', type: 'string',
+                values: Array.from({ length: count }, (_, i) => `${i}:`.padEnd(50_000 + i, 'x')),
+            }],
+        }, { rowGroupSize: 100 }));
+        const read_rows = source.read_rows.bind(source);
+        const kept: number[] = [];
+        source.read_rows = (sheet, start, rows) => {
+            kept.push(used());
+            return read_rows(sheet, start, rows);
+        };
+        const answer = await find_cells(source, undefined, {
+            sheetIndex: 0, query: 'zz', locale: 'en-US', formatted: true, columns: [0], rowRuns: [0, 0, count],
+            changed: [], pageRows: 20, from: { row: 0, column: 0 }, to: { row: count - 1, column: 0 }, direction: 1,
+        }, () => false);
+        expect(answer!.cells).toEqual([]);
+        expect(kept.length).toBeGreaterThan(5);
+        // All of the text is 30 MB; one read, of 200 rows at most, is 10.
+        expect(Math.max(...kept) - kept[0]!).toBeLessThan(15_000_000);
     });
 
     it('gives a one-row page that raises the row weight cells of their own, before any floor is set', async () => {

@@ -75,7 +75,7 @@ function memory_source(rows: (RenderedCell | null)[][], sheet: object = {}, extr
 }
 
 describe('text_fold', () => {
-    it('folds every character as toLocaleLowerCase does in the locale, but Latin-1 text the same everywhere', () => {
+    it('folds every character as toLocaleLowerCase does in the locale, but Latin-1 text and the Turkish i', () => {
         // Apart, and in the contexts Unicode lower-cases differently.
         const characters = Array.from({ length: 0x110000 }, (_, code) => code)
             .filter((code) => code < 0xd800 || code > 0xdfff);
@@ -90,20 +90,25 @@ describe('text_fold', () => {
             [...letters].flatMap((first) => [...letters].map((second) => first + second)),
         );
         expect(locales.length).toBeGreaterThan(100);
+        // In Turkish and Azeri every i is one letter, whichever of the two ways V8 lower-cases it.
+        const one_i = (folded: string, locale: string) =>
+            (/^(tr|az)\b/.test(locale) ? folded.replace(/[ıi]\u0307?/g, 'i') : folded);
         for (const locale of [...locales, 'tr-TR', 'az-Latn-AZ', 'lt-LT', 'en-US-u-nu-latn']) {
-            expect(text_fold(locale)(contexts), locale).toBe(contexts.toLocaleLowerCase(locale));
+            expect(text_fold(locale)(contexts), locale).toBe(one_i(contexts.toLocaleLowerCase(locale), locale));
         }
         for (const locale of ['en-US', 'el', 'de', 'nl', 'hy', 'tr', 'az', 'lt']) {
-            expect(text_fold(locale)(all) === all.toLocaleLowerCase(locale), locale).toBe(true);
+            expect(text_fold(locale)(all) === one_i(all.toLocaleLowerCase(locale), locale), locale).toBe(true);
         }
         const latin_1 = String.fromCharCode(...Array.from({ length: 256 }, (_, code) => code));
         for (const locale of ['en-US', 'tr', 'az', 'lt']) {
             expect(text_fold(locale)(latin_1)).toBe(latin_1.toLowerCase());
         }
-        // In a Turkish window, as `toLocaleLowerCase()` has always done there.
-        expect(find_matcher('istanbul', 'tr')!('ISTANBUL')).toBe(true);
-        expect(find_matcher('ışık', 'tr')!('IŞIK')).toBe(true);
-        expect(find_matcher('işık', 'tr')!('IŞIK')).toBe(false);
+        for (const [query, text] of [
+            ['istanbul', 'ISTANBUL'], ['istanbul', 'İSTANBUL'], ['ısparta', 'ISPARTA'], ['isparta', 'ISPARTA'],
+            ['ışık', 'IŞIK'], ['İ', 'i'], ['I\u0307', 'İ'],
+        ] as const) {
+            expect(find_matcher(query, 'tr')!(text), `${query} in ${text}`).toBe(true);
+        }
     });
 });
 
