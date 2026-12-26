@@ -27,6 +27,8 @@ const SCAN_ROWS_PER_CHECKPOINT = 128;
 const CODE_ROWS_PER_CHECKPOINT = 65_536;
 /** Once this many values were seen, half of them new, repeats are too few to look for. */
 const MOSTLY_DISTINCT_VALUES = 32_768;
+/** Repeats are not looked for past this many values. V8 has no room for 16.7 million in a map. */
+const MAX_KNOWN_VALUES = 1_048_576;
 const STRING_OVERHEAD_BYTES = 64;
 /**
  * What the strings a column scan keeps may hold, as the source counts them
@@ -397,8 +399,8 @@ export async function acquire_column_analysis(
             }
         }
         if (
-            value_count > MOSTLY_DISTINCT_VALUES
-            && value_count > (start + rows.length) / 2
+            value_count > MAX_KNOWN_VALUES
+            || (value_count > MOSTLY_DISTINCT_VALUES && value_count > (start + rows.length) / 2)
         ) known_values = undefined;
         await cancellation_checkpoint(is_cancelled);
     }

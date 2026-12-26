@@ -341,6 +341,25 @@ describe('the budget for kept columns', () => {
         expect(source.take_scans()).toEqual([]);
     });
 
+    it('keeps the text it has when that of another column is over the budget', async () => {
+        // Column 0 fits whole, and beside the codes and order of column 1, but never the text of that one.
+        const source = new Source([
+            Array.from({ length: ROWS }, (_, row) => text(`Name ${(row * 37) % ROWS}`)),
+            Array.from({ length: ROWS }, (_, row) => text(`${'x'.repeat(60)}${row}`)),
+        ]);
+        const cache = cache_of(RANKED * 2 + ROWS * 14);
+        const contains = (...columns: number[]): SheetTransformState => ({
+            sort: [], filters: columns.map((column) => filter(column, 'contains', '1')),
+        });
+        await order_of(source, contains(0), cache);
+        await order_of(source, contains(0, 1), cache);
+        expect(cache.get(0, 1)).toBeDefined();
+        expect(cache.get(0, 1)?.texts).toBeUndefined();
+        source.take_scans();
+        await order_of(source, contains(0), cache);
+        expect(source.take_scans()).toEqual([]);
+    });
+
     it('holds every open viewer to one total, and takes from the one used longest ago', async () => {
         const source = table();
         const viewers = [0, 1, 2].map(() => cache_of(undefined, RANKED * 2));

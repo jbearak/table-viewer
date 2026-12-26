@@ -3,11 +3,11 @@ import { Buffer } from 'node:buffer';
 const PAGE_BITS = 12;
 const TEXTS_PER_PAGE = 1 << PAGE_BITS;
 /**
- * Past this, 64 characters a text, a page's texts stay strings of their own:
- * their overhead matters less, and one the source holds anyway, as an Excel
- * file's shared strings are, costs nothing however many rows repeat it.
+ * Texts longer than this on a page's average stay strings of their own: their
+ * overhead matters less, and one the source holds anyway, as an Excel file's
+ * shared strings are, costs nothing however many rows repeat it.
  */
-const MAX_PAGE_CHARACTERS = TEXTS_PER_PAGE * 64;
+const MAX_PACKED_LENGTH = 64;
 const LONG_TEXT_OVERHEAD_BYTES = 24;
 
 type Page =
@@ -54,7 +54,7 @@ export class TextPool {
         const characters = this.open_characters;
         this.open_page = [];
         this.open_characters = 0;
-        if (characters > MAX_PAGE_CHARACTERS) {
+        if (characters > texts.length * MAX_PACKED_LENGTH) {
             this.pages.push(texts);
             this.page_bytes += characters * 2 + texts.length * LONG_TEXT_OVERHEAD_BYTES;
             return;

@@ -54,18 +54,18 @@ export class ColumnAnalysisLruCache implements ColumnAnalysisCache {
                 };
             }
         }
-        // One too big to keep must not push out the ones that fit. That counts
-        // the order a sort is about to add: without it, a column gets only room
+        // What does not fit by itself must not push out what others keep: not
+        // this column's text, and not the column. That counts the order a sort
+        // is about to add. A column that fits only without it gets only room
         // that nothing else uses.
+        const limit = Math.min(this.max_bytes, this.max_total_bytes);
         const smallest = text_is_worth_dropping(analysis) ? without_texts(analysis) : analysis;
         const bytes = column_analysis_bytes(smallest);
         const order_bytes = analysis.ranks.number === undefined && analysis.ranks.text === undefined
             ? analysis.valueKinds.length * Uint32Array.BYTES_PER_ELEMENT
             : 0;
-        if (bytes + order_bytes > Math.min(this.max_bytes, this.max_total_bytes)) {
-            if (bytes > this.unused_bytes(previous)) return;
-            analysis = smallest;
-        }
+        if (bytes + order_bytes > limit && bytes > this.unused_bytes(previous)) return;
+        if (column_analysis_bytes(analysis) + order_bytes > limit) analysis = smallest;
         if (previous !== undefined) this.remove(previous);
         const kept: KeptColumn = {
             cache: this, sheet_index, key, analysis, bytes: column_analysis_bytes(analysis),
