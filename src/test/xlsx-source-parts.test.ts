@@ -25,13 +25,14 @@ describe('an .xlsx source as parts', () => {
         expect(sheets.some(({ store }) => 'inner' in store)).toBe(true);
     });
 
-    it('names every string rightly when there are too many to look up', () => {
+    it('names every string once and rightly when there are very many', () => {
         const strings = new SharedStrings();
         const texts = Array.from({ length: 100_010 }, (_, index) => `text ${index}`);
-        const named = [...texts, ...texts].map((text) => strings.add(text));
-        expect(named.every((index, position) => strings.list[index] === texts[position % texts.length])).toBe(true);
-        // Only the few past the limit are listed again.
-        expect(strings.list).toHaveLength(texts.length + 10);
+        const last = [...texts].reverse().concat('only on the last sheet');
+        const named = [strings.add(texts, false), strings.add(texts, false), strings.add(last, true)];
+        expect([texts, texts, last].every((pool, sheet) =>
+            pool.every((text, at) => strings.list[named[sheet]![at]!] === text))).toBe(true);
+        expect(strings.list).toHaveLength(texts.length + 1);
     });
 
     it('reads the same once it has been copied and put together again', async () => {

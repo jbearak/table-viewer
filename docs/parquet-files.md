@@ -1,9 +1,9 @@
 # Parquet files
 
-Frames opens `.parquet` files as read-only tables, in the VS Code
+Table Viewer opens `.parquet` files as read-only tables, in the VS Code
 extension and in the desktop app. You can sort, filter, hide columns,
-highlight cells, and compare two files, as with any other table.
-Frames never writes to a Parquet file.
+highlight cells, and compare two files, as with any other table. Table
+Viewer never writes to a Parquet file.
 
 ## What you see
 
@@ -67,8 +67,8 @@ row, rather than a wrong date.
 
 ## Large files
 
-Opening reads the file's footer, then hashes the file once so
-Frames can tell later whether it changed. Scrolling reads only the pages
+Opening reads the file's footer, then hashes the file once so Table
+Viewer can tell later whether it changed. Scrolling reads only the pages
 the visible rows need. Sorting, filtering, and comparing read whole
 columns, in chunks you can cancel between.
 
@@ -86,9 +86,10 @@ Wide files (hundreds of columns) scroll more slowly than the same data
 as `.dta`: Parquet stores each column in compressed pages, so every
 visible row needs a page from each column.
 
-Sorted and filtered views of long files are slower still. Their rows
-are scattered through the file, and each needs a page from every column.
-On a file of a million rows, or of a few hundred thousand rows with many
-columns, a screenful can take a few tenths of a second to appear (about
-0.4 s for 1,000,000 rows by 26 columns, and 0.3 s for 200,000 rows by
-100 columns, on an Apple silicon Mac).
+Sorted and filtered views of long files are slower than the file's own
+order. Their rows are scattered through the file, and a screenful needs
+pages from every column. After a jump it can take a few tenths of a
+second to appear on a file of a million rows and many columns (about
+0.1 s for 1,000,000 rows by 20 columns, and 0.4 s for 1,000,000 rows by
+100 columns, on an Apple silicon Mac). Scrolling on from there is
+quicker, because the next rows are read along with the ones on screen.

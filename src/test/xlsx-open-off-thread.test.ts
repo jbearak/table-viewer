@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as vscode from 'vscode';
 import { attach_viewer, profile_for, type ViewerController } from '../viewer-controller';
 import { with_in_memory_authority_transactions } from '../state-authority';
+import { content_digest } from '../content-digest';
 import { page_rows_for_row_bytes } from '../data-source/row-text-weight';
 import { XlsxDataSource } from '../data-source/xlsx-source';
 import { transform_schema_for_sheet, type HostMessage, type PerFileState, type WebviewMessage } from '../types';
@@ -91,6 +92,7 @@ function attach(options: { compare?: boolean; opener?: ReturnType<typeof held_op
     const send = (message: WebviewMessage) => panel.__receive(message);
     return {
         file, files, opener, panel, controller, messages, snapshots, send, store,
+        stored: () => store.get_state(FILE),
         applied: () => send({ type: 'snapshotApplied', identity: snapshots().at(-1)!.identity, disposition: 'applied' }),
         change(bytes: Uint8Array) {
             file.bytes = bytes;
@@ -113,6 +115,12 @@ function attach(options: { compare?: boolean; opener?: ReturnType<typeof held_op
             return answer.rows.map((row) => row[0]?.raw);
         },
     };
+}
+
+function deferred() {
+    let resolve!: () => void;
+    const promise = new Promise<void>((settle) => { resolve = settle; });
+    return { promise, resolve };
 }
 
 type Viewer = ReturnType<typeof attach>;
@@ -179,8 +187,9 @@ describe('an .xlsx parsed off the main thread', () => {
         await viewer.send({ type: 'requestEditSession', requestId: 'edit' });
         const { editSessionId } = viewer.messages().find((message) => message.type === 'editSessionResult') as { editSessionId: string };
         viewer.opener.hold();
+        // A saved value would go over the open workbook. A formula takes a parse.
         const save = viewer.send({ type: 'saveCsv', operation: { editSessionId, saveRequestId: 'save', worksheets: [{
-            sheetIndex: 0, sheetName: 'Data', edits: { '0:0': 'saved' }, dirtyEdits: { '0:0': { value: 'saved', base: 'b' } },
+            sheetIndex: 0, sheetName: 'Data', edits: { '0:0': '=1+1' }, dirtyEdits: { '0:0': { value: '=1+1', base: 'b' } },
         }] } });
         await parsing(viewer, 2);
         const reads = vi.fn();
@@ -197,7 +206,236 @@ describe('an .xlsx parsed off the main thread', () => {
         await vi.waitFor(() => expect(viewer.snapshots().at(-1)!.reason).toBe('save'));
         await viewer.applied();
         expect(viewer.opener.jobs).toHaveLength(2);
-        expect(await viewer.column('saved')).toEqual(['saved', 'a', 'c']);
+        expect(await viewer.column('saved')).toEqual(['2', 'a', 'c']);
+    });
+
+    it.each([
+        ['begins an edit asked for while a save is parsed on what was saved', false],
+        ['saves an edit begun before a save was parsed once that is on screen', true],
+    ])('%s', async (_what, early) => {
+        const viewer = await opened();
+        const session = (requestId: string) => viewer.messages().find((message) => (
+            message.type === 'editSessionResult' && message.requestId === requestId && message.granted
+        )) as { editSessionId: string } | undefined;
+        const save = (requestId: string, key: string, value: string, base: string) => viewer.send({
+            type: 'saveCsv', operation: {
+                editSessionId: session(requestId)!.editSessionId, saveRequestId: requestId, worksheets: [{
+                    sheetIndex: 0, sheetName: 'Data', edits: { [key]: value }, dirtyEdits: { [key]: { value, base } },
+                }],
+            },
+        });
+        const results = () => viewer.messages().flatMap((message) => (message.type === 'saveResult' ? [message.success] : []));
+        let read_back!: () => void;
+        const gate = new Promise<void>((resolve) => { read_back = resolve; });
+        vscode_mock.__setReadFileImplementation(async () => {
+            if (early && results().length > 0) await gate;
+            return viewer.file.bytes;
+        });
+        await viewer.send({ type: 'requestEditSession', requestId: 'first' });
+        viewer.opener.hold();
+        // A formula, which takes a parse to show.
+        await save('first', '0:0', '=1+1', 'b');
+        let second: Promise<unknown>;
+        if (early) {
+            await viewer.column('settled');
+            await viewer.send({ type: 'requestEditSession', requestId: 'second' });
+            expect(session('second')).toBeDefined();
+            read_back();
+            await parsing(viewer, 2);
+            second = save('second', '1:0', 'typed', 'a');
+        } else {
+            await parsing(viewer, 2);
+            second = viewer.send({ type: 'requestEditSession', requestId: 'second' });
+        }
+        expect(await viewer.column('meanwhile')).toEqual(['b', 'a', 'c']);
+        expect(results()).toEqual([true]);
+        if (!early) expect(session('second')).toBeUndefined();
+        viewer.opener.hold(false);
+        viewer.panel.__autoAckSnapshots = false;
+        viewer.opener.jobs[1]!.finish();
+        await vi.waitFor(() => expect(viewer.snapshots().at(-1)!.reason).toBe('save'));
+        await viewer.column('unacknowledged');
+        expect(results()).toEqual([true]);
+        viewer.panel.__autoAckSnapshots = true;
+        await viewer.applied();
+        await second;
+        if (!early) await save('second', '1:0', 'typed', 'a');
+        await viewer.controller.drain();
+        expect(results()).toEqual([true, true]);
+    });
+
+    it.each([
+        ['another program moved its rows', 'refused'],
+        ['the window reloaded', 'dropped'],
+        ['more was typed', 'refused'],
+    ])('does not run a save that waited for a parse when %s meanwhile', async (what, how) => {
+        const viewer = await opened({ bytes: workbook('Open', 'Open', 'Open') });
+        const session = async (requestId: string) => {
+            await viewer.send({ type: 'requestEditSession', requestId });
+            return (viewer.messages().find((message) => (
+                message.type === 'editSessionResult' && message.requestId === requestId && message.granted
+            )) as { editSessionId: string }).editSessionId;
+        };
+        const save = (editSessionId: string, saveRequestId: string, key: string, value: string) => viewer.send({
+            type: 'saveCsv', operation: { editSessionId, saveRequestId, worksheets: [{
+                sheetIndex: 0, sheetName: 'Data', edits: { [key]: value }, dirtyEdits: { [key]: { value, base: 'Open' } },
+            }] },
+        });
+        const publish = (editSessionId: string, sequence: number, value: string) => viewer.send({
+            type: 'pendingEditsChanged', editSessionId, sequence, sheetIndex: 0, sheetName: 'Data',
+            edits: { '1:0': { value, base: 'Open' } },
+        });
+        let read_back!: () => void;
+        const gate = new Promise<void>((resolve) => { read_back = resolve; });
+        vscode_mock.__setReadFileImplementation(async () => {
+            if (viewer.messages().some(({ type }) => type === 'saveResult')) await gate;
+            return viewer.file.bytes;
+        });
+        const first = await session('first');
+        viewer.opener.hold();
+        await save(first, 'first', '2:0', '=1+1');
+        await viewer.column('settled');
+        const second = await session('second');
+        await publish(second, 1, 'Paid');
+        read_back();
+        await parsing(viewer, 2);
+        const saving = save(second, 'second', '1:0', 'Paid');
+        viewer.opener.hold(false);
+        if (what === 'the window reloaded') {
+            await viewer.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
+            viewer.opener.jobs[1]!.finish();
+        } else if (what === 'more was typed') {
+            await publish(second, 2, 'Paid twice');
+            viewer.opener.jobs[1]!.finish();
+        } else await viewer.change(workbook('Open', 'Open', 'Open', 'Open'));
+        const written = viewer.file.bytes;
+        await saving;
+        await viewer.controller.drain();
+        expect(viewer.file.bytes).toBe(written);
+        expect(viewer.messages().flatMap((message) => (message.type === 'saveResult' ? [message.success] : [])))
+            .toEqual(how === 'refused' ? [true, false] : [true]);
+        // The edit is still there to be saved.
+        expect(JSON.stringify(viewer.stored())).toContain('Paid');
+    });
+
+    /** Sessions and saves of the first worksheet, and whether each save went through. */
+    const saving = (viewer: Viewer) => ({
+        async session(requestId: string) {
+            await viewer.send({ type: 'requestEditSession', requestId });
+            return (viewer.messages().find((message) => (
+                message.type === 'editSessionResult' && message.requestId === requestId && message.granted
+            )) as { editSessionId: string }).editSessionId;
+        },
+        /** Save one cell, edited on the rows of the file as it was in `shown`. */
+        save: (editSessionId: string, saveRequestId: string, key: string, value: string, shown = viewer.file.bytes) => viewer.send({
+            type: 'saveCsv', operation: { editSessionId, saveRequestId, worksheets: [{
+                sheetIndex: 0, sheetName: 'Data', edits: { [key]: value },
+                dirtyEdits: { [key]: { value, base: 'Open', baseDigest: content_digest(shown) } },
+            }] },
+        }),
+        results: () => viewer.messages().flatMap((message) => (message.type === 'saveResult' ? [message.success] : [])),
+    });
+
+    it('refuses a save made on another program\'s rows while the file goes back to what was saved before', async () => {
+        const viewer = await opened({ bytes: workbook('Alice', 'Bob', 'Open', 'Open') });
+        const { session, save, results } = saving(viewer);
+        viewer.opener.hold();
+        await save(await session('first'), 'first', '3:0', '=1+1');
+        await parsing(viewer, 2);
+        const saved = viewer.file.bytes;
+        viewer.opener.hold(false);
+        const swapped = workbook('Bob', 'Alice', 'Open', '2');
+        await viewer.change(swapped);
+        expect(await viewer.column('swapped')).toEqual(['Bob', 'Alice', 'Open', '2']);
+        await viewer.applied();
+        const second = await session('second');
+        viewer.opener.hold();
+        const back = viewer.change(saved);
+        await parsing(viewer, 4);
+        const held = save(second, 'second', '2:0', 'Paid', swapped);
+        viewer.opener.hold(false);
+        viewer.opener.jobs.at(-1)!.finish();
+        await Promise.all([back, held]);
+        await viewer.controller.drain();
+        expect(results()).toEqual([true, false]);
+        expect(viewer.file.bytes).toBe(saved);
+    });
+
+    it('refuses a save made on rows another program wrote while the one before it was written', async () => {
+        const viewer = await opened({ bytes: workbook('Alice', 'Bob', 'Open', 'Open') });
+        const { session, save, results } = saving(viewer);
+        const first = await session('first');
+        // A report of a change is being looked at when the save begins.
+        const looking = deferred();
+        const writing = deferred();
+        const read = deferred();
+        const stat = vi.fn(async () => {
+            if (stat.mock.calls.length === 1) await looking.promise;
+            return { size: viewer.file.bytes.length, mtime: viewer.file.mtime };
+        });
+        vscode_mock.__setStatImplementation(stat);
+        const watched = vscode_mock.__getActiveWatchers()[0]!.__fireChange();
+        await vi.waitFor(() => expect(stat).toHaveBeenCalled());
+        const swapped = workbook('Bob', 'Alice', 'Open', 'Open');
+        const put = (bytes: Uint8Array) => { viewer.file.bytes = bytes; viewer.file.mtime += 1; };
+        let saved: Uint8Array | undefined;
+        vscode_mock.__setWriteFileImplementation(async (_resource, bytes) => {
+            if (saved !== undefined) return put(bytes);
+            saved = bytes;
+            put(swapped);
+            looking.resolve();
+            await writing.promise;
+        });
+        const saved_first = save(first, 'first', '3:0', '=1+1');
+        await vi.waitFor(() => expect(saved).toBeDefined());
+        await watched;
+        await vi.waitFor(async () => expect(await viewer.column(`swapped ${viewer.messages().length}`)).toEqual(['Bob', 'Alice', 'Open', 'Open']));
+        await viewer.applied();
+        vscode_mock.__setReadFileImplementation(async () => {
+            if (results().length > 0) await read.promise;
+            return viewer.file.bytes;
+        });
+        const jobs = viewer.opener.jobs.length;
+        viewer.opener.hold();
+        put(saved!);
+        writing.resolve();
+        await saved_first;
+        expect(results()).toEqual([true]);
+        // Still the other program's rows, until the save is read back.
+        expect(await viewer.column('settled')).toEqual(['Bob', 'Alice', 'Open', 'Open']);
+        const second = await session('second');
+        read.resolve();
+        await parsing(viewer, jobs + 1);
+        const held = save(second, 'second', '2:0', 'Paid', swapped);
+        viewer.opener.hold(false);
+        viewer.opener.jobs.at(-1)!.finish();
+        await held;
+        await viewer.controller.drain();
+        expect(results()).toEqual([true, false]);
+        expect(viewer.file.bytes).toBe(saved);
+    });
+
+    it('loads a save again on a report after its parse failed and the file stopped answering', async () => {
+        const viewer = await opened();
+        await viewer.send({ type: 'requestEditSession', requestId: 'edit' });
+        const { editSessionId } = viewer.messages().find((message) => message.type === 'editSessionResult') as { editSessionId: string };
+        viewer.opener.hold();
+        await viewer.send({ type: 'saveCsv', operation: { editSessionId, saveRequestId: 'save', worksheets: [{
+            sheetIndex: 0, sheetName: 'Data', edits: { '0:0': '=1+1' }, dirtyEdits: { '0:0': { value: '=1+1', base: 'b' } },
+        }] } });
+        await parsing(viewer, 2);
+        const stat = vi.fn();
+        const { size, mtime } = { size: viewer.file.bytes.length, mtime: viewer.file.mtime };
+        vscode_mock.__setStatImplementation(() => {
+            stat();
+            return stat.mock.calls.length === 1 ? new Promise(() => {}) : Promise.resolve({ size, mtime });
+        });
+        viewer.opener.hold(false);
+        viewer.opener.jobs[1]!.fail(new Error('parse failed'));
+        await vi.waitFor(() => expect(stat).toHaveBeenCalledOnce());
+        await vscode_mock.__getActiveWatchers()[0]!.__fireChange();
+        await vi.waitFor(() => expect(viewer.snapshots().at(-1)!.reason).toBe('save'));
+        expect(viewer.opener.jobs).toHaveLength(3);
     });
 
     it('keeps an edit and a sort made while a reload parses, and parses once', async () => {
@@ -242,7 +480,7 @@ describe('an .xlsx parsed off the main thread', () => {
         expect(warning).not.toHaveBeenCalled();
     });
 
-    it('says there is not enough memory after one try', async () => {
+    it('says there is not enough memory after one try of a file that has settled', async () => {
         const viewer = await opened();
         const error = vi.spyOn(vscode_mock.window, 'showErrorMessage');
         viewer.opener.hold();

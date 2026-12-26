@@ -41,9 +41,10 @@ test('a large XLSX workbook opens and saves on worker threads', async () => {
             + `<c r="B${r}"><v>${r}</v></c><c r="C${r}" t="inlineStr"><is><t>c${r}</t></is></c>`
             + `<c r="D${r}"><v>${r * 0.5}</v></c><c r="E${r}" t="inlineStr"><is><t>note ${r % 997}</t></is></c></row>`);
     }
-    fs.writeFileSync(file, build_fixture_xlsx({
+    const workbook = () => build_fixture_xlsx({
         sheets: [{ name: 'Sheet1', body: `<sheetData>${rows.join('')}</sheetData>` }],
-    }));
+    });
+    fs.writeFileSync(file, workbook());
 
     app = await launch_app(isolated_user_data('tv-xlsx-save-worker-data-'), [file]);
     let stderr = '';
@@ -102,17 +103,21 @@ test('a large XLSX workbook opens and saves on worker threads', async () => {
         description: probe.max_gap.toFixed(1),
     });
     expect(probe.workers.filter((script) => script.endsWith('xlsx-workbook-write-worker.js'))).toHaveLength(1);
-    // The reload after the save.
-    await expect.poll(() => app!.evaluate(() => (globalThis as unknown as { __xlsx_save_probe: { workers: string[] } })
-        .__xlsx_save_probe.workers.filter((script) => script.endsWith('xlsx-workbook-open-worker.js')).length),
-    { timeout: 60_000 }).toBeGreaterThan(0);
     expect(stderr).not.toContain('The XLSX write worker failed');
-    // Neither at launch nor since.
-    expect(stderr).not.toContain('The XLSX open worker failed');
 
     // The file holds the edit, read back the way the viewer reads it.
     await expect.poll(async () => {
         const { data } = await parse_xlsx(new Uint8Array(fs.readFileSync(file)));
         return [data.sheets[0]!.rows[0]![0]!.raw, data.sheets[0]!.rows[ROWS - 1]![0]!.raw, data.sheets[0]!.rows.length];
     }, { timeout: 60_000 }).toEqual([saved, `n${ROWS}`, ROWS]);
+
+    // Another program's change is parsed on a worker as well.
+    rows[0] = rows[0]!.replace('n1', 'from outside');
+    fs.writeFileSync(file, workbook());
+    await expect(cell(1, 0)).toHaveText('from outside', { timeout: 60_000 });
+    expect(await app.evaluate(() => (globalThis as unknown as { __xlsx_save_probe: { workers: string[] } })
+        .__xlsx_save_probe.workers.filter((script) => script.endsWith('xlsx-workbook-open-worker.js')).length))
+        .toBeGreaterThan(0);
+    // Neither at launch nor since.
+    expect(stderr).not.toContain('The XLSX open worker failed');
 });

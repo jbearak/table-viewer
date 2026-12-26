@@ -66,7 +66,7 @@ class ControllerIntegrationSession implements TableViewerIntegrationSession {
 
     async receive(message: WebviewMessage): Promise<void> {
         if (this.#receive === undefined) {
-            throw new Error('The Frames integration session is not ready.');
+            throw new Error('The Table Viewer integration session is not ready.');
         }
         await this.#receive(message);
     }
@@ -163,7 +163,7 @@ export class TableViewerEditorProvider
                     ));
                     if (this.#tab_is_open(tab)) {
                         if (!await vscode.window.tabGroups.close(tab)) {
-                            throw new Error('VS Code declined to close a Frames tab.');
+                            throw new Error('VS Code declined to close a Table Viewer tab.');
                         }
                     } else {
                         for (const controller of controllers) {
@@ -198,7 +198,7 @@ export class TableViewerEditorProvider
     async openCustomDocument(uri: vscode.Uri): Promise<TableViewerDocument> {
         const diff = table_diff_document_uris(uri);
         if (uri.scheme === TABLE_DIFF_SCHEME && uri.query && !diff) {
-            throw new Error('The Frames comparison URI is invalid.');
+            throw new Error('The Table Viewer comparison URI is invalid.');
         }
         return new TableViewerDocument(uri, diff);
     }
@@ -238,7 +238,7 @@ export class TableViewerEditorProvider
             await opening;
             controller = this.#normal_controller_for(resource);
             if (!controller) {
-                throw new Error('Frames did not open the requested workbook.');
+                throw new Error('Table Viewer did not open the requested workbook.');
             }
         }
         this.#panels.get(controller)?.reveal();

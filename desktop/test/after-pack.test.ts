@@ -49,7 +49,7 @@ describe('desktop after-pack validation', () => {
         const { default: after_pack } = await load_after_pack();
         await expect(after_pack({
             electronPlatformName: 'win32', appOutDir: root, arch,
-            packager: { appInfo: { productFilename: 'Frames' } },
+            packager: { appInfo: { productFilename: 'Table Viewer' } },
         })).resolves.toBeUndefined();
     });
 
@@ -59,7 +59,7 @@ describe('desktop after-pack validation', () => {
         const { default: after_pack } = await load_after_pack();
         await expect(after_pack({
             electronPlatformName: 'win32', appOutDir: root, arch: 1,
-            packager: { appInfo: { productFilename: 'Frames' } },
+            packager: { appInfo: { productFilename: 'Table Viewer' } },
         })).rejects.toThrow(worker);
     });
 
@@ -87,7 +87,7 @@ describe('desktop after-pack validation', () => {
         const { default: after_pack } = await load_after_pack();
         const result = after_pack({
             electronPlatformName: 'win32', appOutDir: root, arch: 1,
-            packager: { appInfo: { productFilename: 'Frames' } },
+            packager: { appInfo: { productFilename: 'Table Viewer' } },
         });
         if (error === undefined) await expect(result).resolves.toBeUndefined();
         else await expect(result).rejects.toThrow(error);
@@ -98,7 +98,7 @@ describe('desktop after-pack validation', () => {
         const { default: after_pack } = await load_after_pack();
         await expect(after_pack({
             electronPlatformName: 'win32', appOutDir: root, arch: 1,
-            packager: { appInfo: { productFilename: 'Frames' } },
+            packager: { appInfo: { productFilename: 'Table Viewer' } },
         })).rejects.toThrow('expected PE machine 0x8664, found PE machine 0xaa64');
     });
 
@@ -118,7 +118,7 @@ describe('desktop after-pack validation', () => {
         const { default: after_pack } = await load_after_pack();
         await expect(after_pack({
             electronPlatformName: 'win32', appOutDir: root, arch: 1,
-            packager: { appInfo: { productFilename: 'Frames' } },
+            packager: { appInfo: { productFilename: 'Table Viewer' } },
         })).rejects.toThrow('found an invalid PE file');
     });
 });

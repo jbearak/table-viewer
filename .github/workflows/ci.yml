@@ -257,7 +257,7 @@ jobs:
         env:
           ELECTRON_RUN_AS_NODE: '1'
         run: >-
-          "dist/desktop-packages/win-unpacked/Frames.exe"
+          "dist/desktop-packages/win-unpacked/Table Viewer.exe"
           desktop/packaged-xlsx-worker-probe.mjs
           "dist/desktop-packages/win-unpacked/resources/app.asar"
           src/test/fixtures/basic.xlsx
