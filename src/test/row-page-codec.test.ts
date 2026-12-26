@@ -6,7 +6,7 @@ import {
     DEFERRED_FILTER_IDENTITY,
     type RenderedCell,
 } from '../data-source/interface';
-import { open_row_page, pack_row_page, type PackedRowPage } from '../row-page-codec';
+import { BuiltCells, open_row_page, pack_row_page, type PackedRowPage } from '../row-page-codec';
 import { page_cells } from './helpers/row-page';
 
 v8.setFlagsFromString('--expose-gc');
@@ -217,6 +217,29 @@ describe('open_row_page', () => {
         const screen = () => rows.slice(0, 60).flatMap((row) => Array.from({ length: 80 }, (_, c) => row.cell(c)));
         const first = screen();
         expect(screen().every((read, i) => read === first[i])).toBe(true);
+    });
+
+    it.each([
+        ['as many as a few screens show', '', 30_000, 8_192],
+        ['fewer when their texts are long', 'x'.repeat(2_000), 9_000, 2_048],
+    ])('keeps %s, whatever reads them', (_which, text, count, turn) => {
+        const built = new BuiltCells();
+        const pages = Array.from({ length: count / 1_000 }, () => open_row_page(
+            pack_row_page(Array.from({ length: 10 }, () => Array.from({ length: 100 }, (_, c) => cell(`${c} ${text}`)))), built)!);
+        const rows = pages.flat();
+        const screen = rows.splice(0, 10);
+        const painted = screen.map((row) => row.cell(0));
+        const read = rows.map((row) => {
+            // Painting goes on during a pass over every cell.
+            for (const shown of screen) shown.cell(0);
+            return Array.from({ length: 100 }, (_, c) => row.cell(c));
+        });
+        expect(screen.map((row) => row.cell(0)).every((shown, i) => shown === painted[i])).toBe(true);
+        const kept = rows.map((row) => (row as unknown as { kept: { cells: unknown[] } }).kept.cells);
+        const cells = kept.reduce((sum, { length }) => sum + length, 0);
+        expect(cells).toBeGreaterThanOrEqual(turn);
+        expect(cells).toBeLessThanOrEqual(2 * turn + 100);
+        expect(kept.at(-1)![99]).toBe(read.at(-1)![99]);
     });
 
     it('keeps no cell that is only looked at', () => {

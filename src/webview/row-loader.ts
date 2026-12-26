@@ -4,7 +4,7 @@ import type { HostMessage, WebviewMessage } from '../types';
 import type { CompareRowStatus } from '../diff-compare/compare-source';
 import { PAGE_SIZE, get_needed_page_starts } from './grid-model';
 import { page_rows_for_row_bytes } from '../data-source/row-text-weight';
-import { open_row_page, type LoadedRow } from '../row-page-codec';
+import { BuiltCells, open_row_page, type LoadedRow } from '../row-page-codec';
 import { row_with_cells } from './loaded-row';
 
 type PostFn = (msg: WebviewMessage) => void;
@@ -105,6 +105,7 @@ function page_size_for(column_count: number, row_bytes: number): number {
  */
 export class RowLoader {
     private readonly pages = new Map<number, CachedPage>();
+    private built_cells = new BuiltCells();
     /**
      * Reverse index: canonical source row → the resident page (and offset within
      * it) that currently claims it. Durable CSV edit keys are source-keyed, so
@@ -505,7 +506,7 @@ export class RowLoader {
             this.notify();
             return true;
         }
-        const rows = open_row_page(msg.rows);
+        const rows = open_row_page(msg.rows, this.built_cells);
         if (rows === undefined || !Array.isArray(msg.sourceRows)) return false;
         if (rows.length !== msg.sourceRows.length) return false;
         for (let i = 0; i < rows.length; i++) {
@@ -845,6 +846,7 @@ export class RowLoader {
         this.saved_cells = undefined;
         this.anchors.reset(this.page_size, this.row_count);
         this.pages.clear();
+        this.built_cells = new BuiltCells();
         this.source_to_page.clear();
         this.pending.clear();
         // Drop every pin. The pages they protected are gone, so keeping them would

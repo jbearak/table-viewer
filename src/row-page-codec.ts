@@ -339,26 +339,80 @@ function is_kind(value: unknown): value is CellKind | null {
  * far fewer than a wide row holds.
  */
 const BUILT_CELLS_PER_ROW = 128;
+/**
+ * How many cells are built, over all rows, before those of rows not read
+ * meanwhile are let go, or fewer once their texts are this long together. A
+ * pass over many cells would else hold their texts twice, packed and built.
+ * Each is more than a screen shows.
+ */
+const BUILT_CELLS_PER_TURN = 8_192;
+const BUILT_TEXT_PER_TURN = 4_000_000;
+const MIN_BUILT_CELLS_PER_TURN = 2_048;
+
+/** The cells a row keeps. */
+interface RowCells {
+    cells: (RenderedCell | null)[];
+    /** The column of each. */
+    columns: number[];
+    /** The turn in which the row was last read. */
+    turn: number;
+}
+
+/** The rows that keep cells, of pages opened with it. */
+export class BuiltCells {
+    private turn = 0;
+    /** Rows read in this turn, and those read in the one before, some of them in this one too. */
+    private rows: RowCells[] = [];
+    private rows_before: RowCells[] = [];
+    private count = 0;
+    private text = 0;
+
+    /** A cell of `row` is read. */
+    read(row: RowCells): void {
+        if (row.turn === this.turn) return;
+        row.turn = this.turn;
+        this.rows.push(row);
+    }
+
+    /** `cell` was built, and its row keeps it. */
+    add(cell: RenderedCell | null): void {
+        this.count += 1;
+        if (cell !== null) this.text += (cell.raw?.length ?? 0) + (cell.formatted === cell.raw ? 0 : cell.formatted.length);
+        if (this.count < (this.text < BUILT_TEXT_PER_TURN ? BUILT_CELLS_PER_TURN : MIN_BUILT_CELLS_PER_TURN)) return;
+        for (const row of this.rows_before) {
+            if (row.turn === this.turn) continue;
+            row.cells = [];
+            row.columns = [];
+        }
+        this.rows_before = this.rows;
+        this.rows = [];
+        this.turn += 1;
+        this.count = 0;
+        this.text = 0;
+    }
+}
 
 class PackedRow implements LoadedRow {
-    private readonly built: (RenderedCell | null)[] = [];
-    /** The column of each cell in `built`. */
-    private readonly built_columns: number[] = [];
+    private readonly kept: RowCells = { cells: [], columns: [], turn: -1 };
 
     constructor(
         private readonly page: PageReader,
         private readonly first: number,
         private readonly width: number,
+        private readonly built: BuiltCells,
     ) {}
 
     cell(column: number): RenderedCell | null | undefined {
         if (column < 0 || column >= this.width) return undefined;
+        const { kept } = this;
+        this.built.read(kept);
         const slot = column % BUILT_CELLS_PER_ROW;
-        if (this.built_columns[slot] !== column) {
-            this.built[slot] = this.page.cell(this.first + column);
-            this.built_columns[slot] = column;
-        }
-        return this.built[slot];
+        if (kept.columns[slot] === column) return kept.cells[slot];
+        const cell = this.page.cell(this.first + column);
+        kept.cells[slot] = cell;
+        kept.columns[slot] = column;
+        this.built.add(cell);
+        return cell;
     }
 
     peek(column: number): RenderedCell | null | undefined {
@@ -395,9 +449,10 @@ class PageReader {
 
 /**
  * A posted page's rows, or undefined unless `value` is a whole page: every
- * array there, and each agreeing with the others.
+ * array there, and each agreeing with the others. `built` limits the cells
+ * kept by the rows of all pages opened with it.
  */
-export function open_row_page(value: unknown): LoadedRow[] | undefined {
+export function open_row_page(value: unknown, built = new BuiltCells()): LoadedRow[] | undefined {
     if (typeof value !== 'object' || value === null) return undefined;
     const page = value as Partial<PackedRowPage>;
     const { widths, cellKinds, kinds, numbers } = page;
@@ -428,7 +483,7 @@ export function open_row_page(value: unknown): LoadedRow[] | undefined {
     const rows: LoadedRow[] = [];
     let first = 0;
     for (const width of widths) {
-        rows.push(new PackedRow(reader, first, width));
+        rows.push(new PackedRow(reader, first, width, built));
         first += width;
     }
     return first === count ? rows : undefined;

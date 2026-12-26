@@ -9735,7 +9735,7 @@ export function GridShell({
         const cells = sample.map(({ cells: row, source_row }) => {
             const visible_cells: Partial<Record<number, MeasurableCell | null>> = {};
             for (const source_column of fit_columns) {
-                const loaded = row.cell(source_column) ?? null;
+                const loaded = row.peek(source_column) ?? null;
                 const measurable = measurable_from_rendered(loaded, show_formatting);
                 visible_cells[source_column] = measurable;
                 if (source_row === undefined) continue;
