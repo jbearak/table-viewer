@@ -332,6 +332,24 @@ describe('an .xlsx whose first rows are shown while it parses', () => {
         expect(viewer.opener.jobs).toHaveLength(1);
     });
 
+    it('gives the other worksheets their row heights once their rows are here', async () => {
+        // Row heights are shown before the file is digested only if it was open before.
+        const before = attach({ bytes: long_workbook() });
+        void before.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
+        await vi.waitFor(() => expect(before.snapshots().at(-1)?.configuration).not.toHaveProperty('firstRowsOf'));
+        await before.applied();
+        const { generation, sourceGeneration } = before.snapshots().at(-1)!;
+        for (const [sheetIndex, row, height] of [[0, 2, 50], [1, 1, 60]] as const) {
+            await before.send({ type: 'setRowHeights', sheetIndex, rows: [{ start: row, end: row }], height, generation, sourceGeneration });
+        }
+        before.panel.dispose();
+        await before.controller.drain();
+
+        const viewer = await previewed({ store: before.store });
+        expect(viewer.snapshots()[0]!.rowHeightProjection[0]).toEqual({ 2: 50 });
+        expect((await whole(viewer)).rowHeightProjection).toEqual([{ 2: 50 }, { 1: 60 }]);
+    });
+
     it('stores the layout sent with the whole workbook, and only a change to it', async () => {
         const viewer = await previewed();
         const last = await whole(viewer);

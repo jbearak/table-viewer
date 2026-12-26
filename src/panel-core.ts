@@ -937,28 +937,14 @@ export class ViewerPanelCore {
         this.column_analysis_cache.clear();
         this.clear_row_cache();
         this.row_bytes_floor.clear();
-        // Unfalsifiable, and said so rather than dressed up as a fix: the `_generation`
-        // bump above already makes the memo's key miss, so no test can tell this line from
-        // its absence — probed by deleting it, and nothing failed. Kept on the precedent
-        // `may_reserve_claim` and `edit_cleanup_blocked` set in `viewer-controller`,
-        // because a new source can also change the *sheet count*, and a cache entry that
-        // outlives the source it was projected against is what a later narrowing of the
-        // memo key would get wrong silently. Dropped beside every other per-source cache
-        // so it is invalidated by the same reflex.
+        // Needed when the generations stay (`completes_first_rows`): the other sheets had
+        // no rows to project heights onto until now. Otherwise the `_generation` bump
+        // above already makes the memo's key miss.
         this.row_height_projection_memo = undefined;
-        // That narrowing now exists, and the per-sheet cache is dropped with it — also
-        // unfalsifiable, and for a reason worth writing down rather than repeating the
-        // line above, because the narrowing is exactly the change that could have made it
-        // load-bearing and did not. Its entries are keyed by sheet index and by the
-        // sheet's `mapping_generation`, so the question is whether an adopted source can
-        // land a *different* workbook's sheet at an index whose cached mapping generation
-        // still matches. It cannot: the floor two lines up is set to `_generation` *after*
-        // the bump, so every sheet now reports a mapping generation strictly greater than
-        // any this cache could hold, and every entry misses. Probed by deleting this line,
-        // and nothing failed, exactly as that argument predicts. Kept because the argument
-        // rests on the bump and the floor staying in this order, which nothing else here
-        // enforces, and because a stale entry would be a height painted on another
-        // workbook's row — the one failure this projection exists to prevent.
+        // The same. Its entries are keyed by sheet index and by the sheet's
+        // `mapping_generation`, and a bump moves the floor two lines up past any this
+        // cache could hold. A stale entry would be a height painted on another workbook's
+        // row, the one failure this projection exists to prevent.
         this.row_height_projection_per_sheet.clear();
         return { type: 'adopted' };
     }
