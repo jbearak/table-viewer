@@ -16,7 +16,7 @@ import {
     recover_stale_sqlite_coordination,
 } from '../sqlite-file-state-persistence';
 import { SqliteFileStateError } from '../sqlite-file-state-errors';
-import { inspect_sqlite_recovery_gate } from '../sqlite-open-recovery';
+import { inspect_sqlite_recovery_gate, recognize_sqlite_initialization_candidate } from '../sqlite-open-recovery';
 import { file_state_store_contract } from './file-state-store-contract';
 import { stringify_stored_per_file_state, type PerFileState } from '../types';
 import { split_draft } from '../sqlite-draft-pages';
@@ -127,13 +127,13 @@ function reader_protocol(database: DatabaseSync) {
     return database.prepare('SELECT min_reader_protocol FROM state_meta').get()!.min_reader_protocol;
 }
 
-function large_draft() {
+function large_draft(count = 6000) {
     const versions = new XlsxCellVersions();
     const raw = build_fixture_xlsx({ sheets: [{ name: 'Data', body: '<sheetData/>' }] });
     const cell = versions.pin(raw, { t: 'e', v: '#DIV/0!' });
     const over = versions.pin(raw, { v: '1' });
     const entry = { value: '#DIV/0!', base: '1', storedValue: { value: '#DIV/0!', cell, over } };
-    const cells = Object.fromEntries(Array.from({ length: 6000 }, (_, row) => [row + ':0', entry]));
+    const cells = Object.fromEntries(Array.from({ length: count }, (_, row) => [row + ':0', entry]));
     return versions.durable({ pendingEdits: [{ sheetName: 'Data', cells }] });
 }
 
@@ -316,11 +316,13 @@ describe('SQLite file-state persistence', () => {
         } finally { direct.close(); await opened.close(); }
     });
 
-    it.each(['lost', 'changed', 'extra', 'reordered', 'detached', 'incomplete'])('refuses to read or overwrite a draft with %s pages', async (damage) => {
+    it.each(['lost', 'changed', 'extra', 'reordered', 'detached', 'incomplete', 'no'])('refuses to read or overwrite a draft with %s pages', async (damage) => {
         const database = freshDatabase();
         const opened = await open_sqlite_file_state_store(database.databasePath, database.options);
         const direct = new DatabaseSync(database.databasePath);
         const file = '/draft.xlsx';
+        const other = '/healthy.xlsx';
+        const healthy = large_draft(1);
         try {
             const first = await opened.store.compare_and_set(file, 0, large_draft());
             expect(reader_protocol(direct)).toBe(3);
@@ -330,6 +332,7 @@ describe('SQLite file-state persistence', () => {
             const manifest = JSON.parse(json);
             const pages = manifest.pendingEdits.pages;
             expect(pages.length).toBeGreaterThan(2);
+            if (damage === 'no') direct.exec('DELETE FROM draft_pages');
             if (damage === 'lost') direct.prepare('DELETE FROM draft_pages WHERE digest=?').run(pages[0]);
             if (damage === 'changed') {
                 // Leave the revision, metadata and page length intact.
@@ -353,9 +356,77 @@ describe('SQLite file-state persistence', () => {
             await expect(opened.store.read(file)).rejects.toMatchObject({ category: 'malformed-state' });
             await expect(opened.store.compare_and_set(file, revision, {})).rejects.toMatchObject({ category: 'malformed-state' });
             expect(direct.prepare('SELECT state_revision FROM entries').get()!.state_revision).toBe(revision);
+            await opened.store.compare_and_set(other, 0, healthy);
         } finally { direct.close(); await opened.close(); }
-        await expect(open_sqlite_file_state_store(database.databasePath, database.options))
-            .rejects.toMatchObject({ category: 'malformed-state' });
+        expect(recognize_sqlite_initialization_candidate(database.databasePath, database.options.identity).recognized).toBe(false);
+        const reader = new DatabaseSync(database.databasePath);
+        const stored = () => [reader.prepare('SELECT * FROM entries WHERE path = ?').get(file),
+            reader.prepare('SELECT * FROM draft_pages').all()];
+        const before = stored();
+        const fresh = await open_sqlite_file_state_store(database.databasePath, database.options, () => 1);
+        try {
+            const { store } = fresh;
+            const lease = await store.lease_entry!(other, key => key);
+            const restored = await store.read(other);
+            expect(restored.state).toEqual(healthy);
+            const edit = await store.compare_and_set(other, restored.revision, large_draft(2));
+            expect(edit.type).toBe('committed');
+            await store.stage_authority_transaction(other, {
+                id: 'save', kind: 'physical', ordinal: 0, expectedStateRevision: edit.snapshot.revision,
+                expectedCommitSequence: 0, nextState: {},
+            });
+            const save = await store.finalize_authority_transaction(other, 'save');
+            expect(save.type).toBe('finalized');
+            const again = await store.compare_and_set(other, save.snapshot.revision, healthy);
+            expect(again.type).toBe('committed');
+            expect((await store.compare_and_set(other, again.snapshot.revision, {})).type).toBe('committed');
+            await lease.release();
+            expect((await store.compare_and_set('/new', (await store.read('/new')).revision, {})).type).toBe('committed');
+            await expect(fresh.store.lease_entry!(file, key => key)).rejects.toThrow("can't read the unsaved edits");
+            const paths = [file];
+            expect((await fresh.maintenance.preview({ kind: 'paths', paths })).pendingEditPaths).toEqual(paths);
+            expect((await fresh.maintenance.trim({ paths, confirmedPendingEditPaths: [] })).skippedUnconfirmedPaths).toEqual(paths);
+            expect(stored()).toEqual(before);
+            expect((await fresh.maintenance.trim({ paths, confirmedPendingEditPaths: paths })).deletedPaths).toEqual(paths);
+        } finally { reader.close(); await fresh.close(); }
+    });
+
+    it('rechecks inline version references after a different payload replaces verified bytes at the same revision', async () => {
+        const database = freshDatabase();
+        const opened = await open_sqlite_file_state_store(database.databasePath, database.options);
+        const direct = new DatabaseSync(database.databasePath);
+        const file = '/inline.xlsx';
+        try {
+            const draft = large_draft(2200);
+            const { snapshot } = await opened.store.compare_and_set(file, 0, draft);
+            expect(reader_protocol(direct)).toBe(2);
+            await opened.store.read(file);
+            const { cellVersionPages: _versions, ...broken } = draft;
+            direct.prepare('UPDATE entries SET state_json = ?').run(stringify_stored_per_file_state(broken));
+            await expect(opened.store.read(file)).rejects.toThrow("can't read the unsaved edits");
+            await expect(opened.store.compare_and_set(file, snapshot.revision, {})).rejects.toMatchObject({ category: 'malformed-state' });
+        } finally { direct.close(); await opened.close(); }
+    });
+
+    it.each(['entry', 'stage'])('retains the reader requirement on malformed %s JSON when discarding another draft', async kind => {
+        const database = freshDatabase();
+        const opened = await open_sqlite_file_state_store(database.databasePath, database.options);
+        const direct = new DatabaseSync(database.databasePath);
+        try {
+            const draft = large_draft(1);
+            const { store } = opened;
+            await store.compare_and_set('/a', 0, draft);
+            const { snapshot } = await store.compare_and_set('/b', 0, draft);
+            direct.exec('PRAGMA ignore_check_constraints = ON');
+            if (kind === 'entry') direct.exec("UPDATE entries SET state_json = '{' WHERE path = '/a'");
+            else {
+                await store.compare_and_set('/a', (await store.read('/a')).revision, {});
+                direct.prepare("INSERT INTO authority_stages VALUES ('/a', 's', 'physical', 0, 1, 0, '{', NULL, ?)").run(Date.now());
+            }
+            expect(reader_protocol(direct)).toBe(2);
+            expect((await store.compare_and_set('/b', snapshot.revision, {})).type).toBe('committed');
+            expect(reader_protocol(direct)).toBe(2);
+        } finally { direct.close(); await opened.close(); }
     });
 
     it('keeps the prior reader live on another workbook and retries paging after it closes', async () => {

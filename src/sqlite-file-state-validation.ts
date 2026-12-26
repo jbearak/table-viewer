@@ -211,16 +211,6 @@ function validate_schema_objects(
     return paged;
 }
 
-/**
- * Every row that could hold unsaved work, as `state_has_pending_edits` counts
- * it, even if damage cleared its flag or broke its text. Those rows get the full
- * check at launch, so a damaged one can't pass for an ordinary view and be
- * deleted, and a reset is never offered for them.
- */
-export const POSSIBLE_UNSAVED_WORK = `(has_pending_edits IS NOT 0
-    OR instr(state_json, 'pendingEdits') OR instr(state_json, 'structuralRekeyIntent')
-    OR instr(state_json, '\\u'))`;
-
 function validate_pragmas(database: DatabaseSync, identity: SqliteFileStateIdentity): void {
     const expectedUserVersion = sqlite_file_state_schema_identity(identity).userVersion;
     if (safe_number(row(database, 'PRAGMA application_id')?.application_id)
@@ -240,10 +230,10 @@ function validate_pragmas(database: DatabaseSync, identity: SqliteFileStateIdent
     }
 }
 
-function validate_integer_storage(database: DatabaseSync, entryFilter: string): void {
+function validate_integer_storage(database: DatabaseSync, deferred: boolean): void {
     for (const [tableName, columns] of Object.entries(INTEGER_COLUMNS)) {
-        const filter = tableName === 'entries' ? entryFilter : '';
-        for (const value of rows(database, `SELECT ${columns.join(', ')} FROM ${tableName}${filter}`)) {
+        if (deferred && (tableName === 'entries' || tableName === 'authority_stages')) continue;
+        for (const value of rows(database, `SELECT ${columns.join(', ')} FROM ${tableName}`)) {
             for (const column of columns) {
                 if (value[column] !== null) bigint_value(value[column]);
             }
@@ -271,10 +261,9 @@ function validate_entries(
     requiresRecovery: boolean,
     nextRevision: number,
     paged: boolean,
-    entryFilter: string,
 ): Map<string, boolean> {
     const pendingByPath = new Map<string, boolean>();
-    const entryRows = rows(database, `SELECT * FROM entries${entryFilter} ORDER BY path`);
+    const entryRows = rows(database, `SELECT * FROM entries ORDER BY path`);
     for (const entry of entryRows) {
         const path = text(entry.path);
         const payload = paged ? read_draft_pages(database, path, text(entry.state_json)) : undefined;
@@ -431,7 +420,7 @@ function validate_legacy(
     database: DatabaseSync,
     identity: SqliteFileStateIdentity,
     meta: SqliteRow,
-    pending: Map<string, boolean>,
+    pending: Map<string, boolean> | undefined,
 ): void {
     const importRows = rows(database, 'SELECT * FROM legacy_imports');
     const sourceRows = rows(database, 'SELECT * FROM legacy_sources ORDER BY source_ordinal');
@@ -502,7 +491,9 @@ function validate_legacy(
             ))) throw sqlite_file_state_malformed_error({ rowCount: sourceRows.length });
             if (safe_number(source.source_had_pending_edits) === 1) {
                 text(source.pending_survival_kind);
-                if (!pending.get(destination)) {
+                const survived = pending ? pending.get(destination) : prepared(database,
+                    'SELECT 1 FROM entries WHERE path = ? AND has_pending_edits = 1').get(destination);
+                if (!survived) {
                     throw sqlite_file_state_malformed_error({ rowCount: sourceRows.length });
                 }
             }
@@ -572,25 +563,22 @@ function validate_snapshot(
 ): ValidatedSqliteFileStateMetadata {
     validate_pragmas(database, options.identity);
     const paged = validate_schema_objects(database, options.identity);
-    // This finds unsaved edits through the index on their flag, and
-    // validate_entries finds them in the rows. Either can be damaged alone.
-    validate_integer_storage(database, options.deferSavedViews ? ' WHERE has_pending_edits = 1' : '');
+    validate_integer_storage(database, !!options.deferSavedViews);
     validate_foreign_keys(database);
     validate_migration_history(database, options.identity);
     const { meta, entryCount } = validate_identity_and_counters(database, options);
     const nextRevision = safe_number(meta.next_revision) as number;
-    const requiresPendingEditRecovery = options.requiresPendingEditRecovery ?? false;
     const requiresPages = meta.min_reader_protocol === 3n && meta.max_reader_protocol === 3n
         && meta.min_writer_protocol === 1n && meta.max_writer_protocol === 1n;
-    if (paged !== requiresPages || (paged && !row(database, 'SELECT 1 FROM draft_pages LIMIT 1'))) {
-        throw sqlite_file_state_schema_error();
+    if (paged !== requiresPages) throw sqlite_file_state_schema_error();
+    let pending: Map<string, boolean> | undefined;
+    if (!options.deferSavedViews) {
+        if (paged && !row(database, 'SELECT 1 FROM draft_pages LIMIT 1')) throw sqlite_file_state_schema_error();
+        if (paged && row(database, `SELECT 1 FROM draft_pages p JOIN entries e ON e.path = p.entry_path
+            WHERE e.has_pending_edits = 0 LIMIT 1`)) throw sqlite_file_state_malformed_error();
+        pending = validate_entries(database, options.requiresPendingEditRecovery ?? false, nextRevision, paged);
+        validate_stages(database, nextRevision);
     }
-    // A detached draft must not disappear behind the ordinary-view filter.
-    if (paged && row(database, `SELECT 1 FROM draft_pages p JOIN entries e ON e.path = p.entry_path
-        WHERE e.has_pending_edits = 0 LIMIT 1`)) throw sqlite_file_state_malformed_error();
-    const pending = validate_entries(database, requiresPendingEditRecovery, nextRevision, paged,
-        options.deferSavedViews ? ` WHERE ${POSSIBLE_UNSAVED_WORK}` : '');
-    validate_stages(database, nextRevision);
     validate_coordination(database, meta);
     validate_legacy(database, options.identity, meta, pending);
 
