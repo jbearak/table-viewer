@@ -854,7 +854,8 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
             const [from_row, row_count] = this.reads === undefined || this.keeps_block(columns, block_start)
                 ? [block_start, this.block_rows]
                 : [start, count];
-            for (const { first, part } of this.parts(columns, from_row, row_count)) {
+            const held = this.block?.start === block_start ? this.block.columns : undefined;
+            for (const { first, part } of this.parts(columns, from_row, row_count, held)) {
                 this.read_window(start, count, part, (k, column, from, at, n) => {
                     bytes += this.render_column(
                         rows, first + k, part[k], labels[first + k], column, from, at, n, start,
@@ -878,17 +879,19 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
      * `columns` in parts to read one after another. A part is read in batches
      * and then a column at a time, going back over the same stretch of the
      * file, so each needs no more of the file for rows [start, start + count)
-     * than `reads` keeps.
+     * than `reads` keeps. Columns already `held` need none.
      */
     private *parts(
         columns: readonly number[],
         start: number,
         count: number,
+        held?: ReadonlyMap<number, unknown>,
     ): Generator<{ first: number; part: readonly number[] }> {
         let first = 0;
         let bytes = 0;
         if (this.reads !== undefined) {
             for (let k = 0; k < columns.length; k++) {
+                if (held?.has(columns[k])) continue;
                 const needed = this.reads.needed_bytes(this.plans[columns[k]].reader_index, [[start, count]]);
                 if (k > first && bytes + needed > PARQUET_READ_BYTES) {
                     yield { first, part: columns.slice(first, k) };

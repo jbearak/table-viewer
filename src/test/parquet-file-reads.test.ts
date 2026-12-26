@@ -141,6 +141,19 @@ describe('reading a window of a Parquet file', () => {
         }
     });
 
+    it('works out what columns need only until it has them', async () => {
+        const source = await FileParquetDataSource.open(write_file(table()));
+        const asked = vi.spyOn(ParquetFileReads.prototype, 'needed_bytes');
+        source.read_rows(0, 0, 256);
+        expect(asked).toHaveBeenCalledTimes(COLUMNS);
+        // Some are read for every window, and not held.
+        const { alone } = (source as unknown as { block: { alone: Set<number> } }).block;
+        expect(alone.size).toBeLessThan(COLUMNS);
+        source.read_rows(0, 256, 256);
+        expect(asked).toHaveBeenCalledTimes(COLUMNS + alone.size);
+        source.close();
+    });
+
     it('reads what scattered rows need once, when that is more than it keeps', async () => {
         let seed = 7;
         const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
