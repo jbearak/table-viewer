@@ -287,7 +287,8 @@ type CanonicalOpenToken = readonly [
     boolean,
 ];
 
-interface AppendStyleTables {
+/** The styles part as `append_style_dependency_fingerprint` reads it: plain data. */
+export interface AppendStyleTables {
     readonly present: boolean;
     readonly xfs: readonly StyleElement[];
     readonly fonts: readonly StyleElement[];
@@ -540,12 +541,7 @@ export function xlsx_append_style_dependency_fingerprint(
 }
 
 /** Retain only the styles part needed to re-key a reconciled append template. */
-export function create_xlsx_append_style_dependency_fingerprinter(
-    raw: Uint8Array,
-): (
-    cell_style_indexes: readonly (number | null)[],
-    row_style_index?: number,
-) => string {
+export function read_xlsx_append_style_tables(raw: Uint8Array): AppendStyleTables {
     let zip: ZipPackage;
     try {
         zip = ZipPackage.open(raw);
@@ -553,16 +549,16 @@ export function create_xlsx_append_style_dependency_fingerprinter(
         throw new Error('Not a valid .xlsx file');
     }
     const styles = read_part_bytes(zip, '/xl/styles.xml');
-    const styles_text = styles === null ? null : Buffer.from(styles).toString('utf8');
-    const style_tables = parse_append_style_tables(styles_text);
-    return (cell_style_indexes, row_style_index) => {
-        assert_valid_append_style_request(cell_style_indexes, row_style_index);
-        return append_style_dependency_fingerprint(
-            style_tables,
-            cell_style_indexes,
-            row_style_index,
-        );
-    };
+    return parse_append_style_tables(styles === null ? null : Buffer.from(styles).toString('utf8'));
+}
+
+export function append_style_dependency_fingerprint_from(
+    style_tables: AppendStyleTables,
+    cell_style_indexes: readonly (number | null)[],
+    row_style_index?: number,
+): string {
+    assert_valid_append_style_request(cell_style_indexes, row_style_index);
+    return append_style_dependency_fingerprint(style_tables, cell_style_indexes, row_style_index);
 }
 
 function parse_append_style_index(raw: string, message: string): number {

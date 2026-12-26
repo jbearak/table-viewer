@@ -250,9 +250,9 @@ jobs:
           node ../../scripts/validate-update-metadata.mjs latest-portable.yml "$VERSION" "table-viewer-${VERSION}-x64-portable.exe" --strict
           node ../../scripts/validate-update-metadata.mjs latest-portable-arm64.yml "$VERSION" "table-viewer-${VERSION}-arm64-portable.exe" --strict
 
-      # The app starts its XLSX write worker by path inside app.asar. Run it
-      # there with the packaged binary, which reads the archive as the app does.
-      - name: Packaged XLSX write worker
+      # The app starts its XLSX workers by path inside app.asar. Run them there
+      # with the packaged binary, which reads the archive as the app does.
+      - name: Packaged XLSX workers
         shell: bash
         env:
           ELECTRON_RUN_AS_NODE: '1'

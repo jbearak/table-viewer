@@ -15,7 +15,7 @@ import {
     type ViewerProfile,
 } from '../viewer-controller';
 import { transform_schema_for_sheet } from '../types';
-import { read_source_raw_columns } from '../data-source/interface';
+import { read_source_raw_columns, type StoredTextRows } from '../data-source/interface';
 import { CompareDataSource } from '../diff-compare/compare-session';
 import { with_in_memory_authority_transactions } from '../state-authority';
 import { versioned_state_store } from './helpers/versioned-state-store';
@@ -827,6 +827,8 @@ describe('compare mode controller', () => {
                 const built = await base_profile.build_source(...args);
                 return new Proxy(built, {
                     get(target, property, receiver) {
+                        // Compared by its raw cells, as an .xlsx pair is.
+                        if (property === 'stored_rows') return undefined;
                         if (property !== 'read_raw_columns_async') {
                             return Reflect.get(target, property, receiver);
                         }
@@ -878,6 +880,70 @@ describe('compare mode controller', () => {
         await expect(first).resolves.toBe(false);
         await expect(second).resolves.toBe(true);
         expect(stale_read_cancelled).toBe(true);
+        await vi.waitFor(() => expect(posted(panel, 'workbookSnapshot')).toHaveLength(2));
+    });
+
+    it('stops an alignment of stored rows a refresh has already superseded', async () => {
+        const original = 'h\nbase\n';
+        let revision = 1;
+        const modified = () => `h\nrevision-${revision}\n`;
+        vscode_mock.__setStatImplementation(async (uri) =>
+            (String(uri.fsPath ?? uri).includes('original')
+                ? { size: original.length, mtime: 1 }
+                : { size: modified().length, mtime: revision }));
+        vscode_mock.__setReadFileImplementation(async (uri) =>
+            enc.encode(String(uri.fsPath ?? uri).includes('original')
+                ? original
+                : modified()));
+
+        // Supersede the load from inside its alignment, as its first row is
+        // read, and see how often that alignment reads a row after that.
+        let on_first_row: (() => void) | undefined;
+        let superseded: string | undefined;
+        let stale_reads = 0;
+        const base_profile = csv_table_profile();
+        const { controller, panel } = open_compare_controller('/tmp/original.csv', {
+            ...base_profile,
+            async build_source(...args) {
+                const built = await base_profile.build_source(...args);
+                const text = new TextDecoder().decode(args[0]);
+                return new Proxy(built, {
+                    get(target, property, receiver) {
+                        if (property !== 'stored_rows') return Reflect.get(target, property, receiver);
+                        return (sheet_index: number) => {
+                            const rows = target.stored_rows!(sheet_index) as StoredTextRows;
+                            return {
+                                ...rows,
+                                row_start(row: number) {
+                                    if (text === superseded) stale_reads += 1;
+                                    if (text === modified() && on_first_row !== undefined) {
+                                        superseded = text;
+                                        const supersede = on_first_row;
+                                        on_first_row = undefined;
+                                        supersede();
+                                    }
+                                    return rows.row_start(row);
+                                },
+                            };
+                        };
+                    },
+                });
+            },
+        });
+        await panel.__receive({ type: 'ready' });
+        await vi.waitFor(() => expect(posted(panel, 'workbookSnapshot')).toHaveLength(1));
+
+        const second = deferred<boolean>();
+        on_first_row = () => {
+            revision = 3;
+            void controller.refresh_if_changed().then(second.resolve);
+        };
+        revision = 2;
+        await expect(controller.refresh_if_changed()).resolves.toBe(false);
+        await expect(second.promise).resolves.toBe(true);
+        expect(superseded).toBe('h\nrevision-2\n');
+        // Its one row was hashed, and never compared.
+        expect(stale_reads).toBe(0);
         await vi.waitFor(() => expect(posted(panel, 'workbookSnapshot')).toHaveLength(2));
     });
 

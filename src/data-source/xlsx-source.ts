@@ -9,7 +9,6 @@
 // representations of the same sheet — the transient 2× peak is gone.
 
 import { parse_xlsx_streaming } from '../parse-xlsx';
-import { ColumnarStore } from './columnar-store';
 import type {
     ColumnWindow,
     DataSource,
@@ -23,13 +22,17 @@ import type {
     SheetMeta,
 } from './interface';
 import type { MergeRange } from '../types';
-import { create_xlsx_append_style_dependency_fingerprinter } from '../xlsx-package';
-import { MergeIndex } from '../webview/merge-index';
+import {
+    append_style_dependency_fingerprint_from,
+    read_xlsx_append_style_tables,
+    type AppendStyleTables,
+} from '../xlsx-package';
 import { MAX_SAVED_CELLS, type XlsxSavedCells } from '../xlsx-saved-cells';
 import type { FormattedCell } from './cell-fill';
+import { SharedStrings } from './columnar-store';
 import { OverlaidSheetStore } from './overlaid-sheet-store';
 import { rendered_cell_weight } from './row-text-weight';
-import type { SheetStore } from './sparse-row-store';
+import { sheet_store_from_parts, type SheetStore } from './sparse-row-store';
 import { weighed_sheet_store } from './weighed-store';
 
 interface SheetEntry {
@@ -51,6 +54,32 @@ interface SheetEntry {
     store: SheetStore;
 }
 
+/** A read workbook as plain data, for another thread to rebuild its source from. */
+export interface XlsxSourceParts {
+    readonly sheets: readonly (Omit<SheetEntry, 'store'> & { readonly store: ReturnType<SheetStore['parts']> })[];
+    /** What the sheets' pools index. */
+    readonly strings: readonly string[];
+    readonly formattedCell: FormattedCell | undefined;
+    readonly warnings: string[];
+    readonly styleTables: AppendStyleTables;
+}
+
+/** A smaller buffer takes longer to move to another thread than to copy, some 20 microseconds. */
+const MIN_MOVED_BYTES = 1024;
+
+/** The buffers of `parts` to move to another thread instead of copying them. */
+export function xlsx_source_buffers(parts: XlsxSourceParts): ArrayBuffer[] {
+    const arrays = parts.sheets.flatMap(({ store }) => {
+        const { pool, columns, flags, types } = 'inner' in store ? store.inner : store;
+        return [
+            pool, flags, types, ...('inner' in store ? [store.populatedRows] : []),
+            ...columns.flatMap((column) => Object.values(column) as (Int32Array | Float64Array | undefined)[]),
+        ];
+    });
+    return arrays.flatMap((array) =>
+        array === undefined || array.byteLength < MIN_MOVED_BYTES ? [] : [array.buffer as ArrayBuffer]);
+}
+
 export class XlsxDataSource implements DataSource {
     private readonly sheets: SheetEntry[];
     /** Structurally immutable after construction; built once (see constructor). */
@@ -62,10 +91,7 @@ export class XlsxDataSource implements DataSource {
         /** A cell that makes the workbook-level `hasFormatting` true. */
         private readonly formatted_cell: FormattedCell | undefined,
         warnings: string[],
-        private readonly style_dependency_fingerprint: (
-            indexes: readonly (number | null)[],
-            row_style_index?: number,
-        ) => string,
+        private readonly style_tables: AppendStyleTables,
     ) {
         this.sheets = sheets;
         this.warnings = warnings;
@@ -138,9 +164,32 @@ export class XlsxDataSource implements DataSource {
             };
         });
         return new XlsxDataSource(
-            sheets, parsed.formattedCell, [...parsed.warnings, ...sheet_warnings],
-            create_xlsx_append_style_dependency_fingerprinter(buf),
+            sheets, parsed.formattedCell, [...parsed.warnings, ...sheet_warnings], read_xlsx_append_style_tables(buf),
         );
+    }
+
+    /** The source `parts` was taken from, on the thread the parts were sent to. */
+    static from_parts({ sheets, strings, formattedCell, warnings, styleTables }: XlsxSourceParts): XlsxDataSource {
+        return new XlsxDataSource(
+            sheets.map((sheet) => ({ ...sheet, store: sheet_store_from_parts(sheet.store, sheet.merges, strings) })),
+            formattedCell, warnings, styleTables,
+        );
+    }
+
+    /** This source's own arrays, not copies: once they are moved, it can no longer be read. */
+    parts(): XlsxSourceParts {
+        const strings = new SharedStrings();
+        const stores = new Map<SheetEntry, ReturnType<SheetStore['parts']>>();
+        // The sheet with the most strings last: no other has to find them.
+        [...this.sheets].sort((left, right) => left.store.poolSize - right.store.poolSize)
+            .forEach((sheet, at, { length }) => stores.set(sheet, sheet.store.parts(strings, at === length - 1)));
+        return {
+            sheets: this.sheets.map((sheet) => ({ ...sheet, store: stores.get(sheet)! })),
+            strings: strings.list,
+            formattedCell: this.formatted_cell,
+            warnings: this.warnings,
+            styleTables: this.style_tables,
+        };
     }
 
     /**
@@ -186,7 +235,7 @@ export class XlsxDataSource implements DataSource {
         formatted ??= newly_formatted;
         // Another cell may be formatted still, and only a parse finds it.
         if (formatted === undefined && this.formatted_cell !== undefined) return undefined;
-        return new XlsxDataSource(sheets, formatted, this.warnings, this.style_dependency_fingerprint);
+        return new XlsxDataSource(sheets, formatted, this.warnings, this.style_tables);
     }
 
     meta(): WorkbookMeta {
@@ -197,7 +246,7 @@ export class XlsxDataSource implements DataSource {
         cell_style_indexes: readonly (number | null)[],
         row_style_index?: number,
     ): string {
-        return this.style_dependency_fingerprint(cell_style_indexes, row_style_index);
+        return append_style_dependency_fingerprint_from(this.style_tables, cell_style_indexes, row_style_index);
     }
 
     read_rows(sheet_index: number, start_row: number, count: number): RowWindow {
