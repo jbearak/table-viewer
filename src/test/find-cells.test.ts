@@ -519,9 +519,10 @@ describe('find_cells', () => {
                 { rows: Array.from(wanted, (row) => cells[row]) }
             ));
             source.read_rows_indexed = read_rows_indexed;
-            source.read_rows_ahead = (sheet_index, wanted) => (
-                Array.from(wanted).some(heavy) ? undefined : read_rows_indexed(sheet_index, wanted)
-            );
+            source.read_rows_ahead = (sheet_index, wanted, max_text_bytes) => {
+                expect(max_text_bytes).toBe(8 * 1024 * 1024);
+                return Array.from(wanted).some(heavy) ? undefined : read_rows_indexed(sheet_index, wanted);
+            };
             source.rows_weigh_alike = () => alike;
             return { source, read_rows, read_rows_indexed };
         };
