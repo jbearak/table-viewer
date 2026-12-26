@@ -412,6 +412,36 @@ describe('ParquetFileReads', () => {
         }
     });
 
+    it('joins pages of two columns only when it reads all that either needs at once', () => {
+        const [kb, mb] = [1024, 1024 * 1024];
+        /** The planned reads for columns one after another in the file, each of these pages. */
+        const planned = (columns: readonly (readonly number[])[]) => {
+            const { reads, close } = without_index(64 * mb);
+            let at = 0;
+            const ranges = columns.map((pages) => pages.map((length) => ({ start: at, end: at += length })));
+            const inside = reads as unknown as { map: unknown; planned: { start: number; end: number }[] };
+            inside.map = { ranges: (column: number) => ranges[column] };
+            reads.expect([{ columns: columns.map((_pages, column) => column), rows: [[0, 1]] }]);
+            close();
+            // Every page is in one read, and none has a gap.
+            expect(inside.planned.reduce((sum, { start, end }) => sum + end - start, 0)).toBe(at);
+            return inside.planned.map(({ start, end }) => ranges.flatMap((of, column) => (
+                of.some((page) => page.start < end && page.end > start) ? [column] : []
+            )));
+        };
+        // A dictionary, used with the first rows, and pages, the last with the last rows.
+        const large = [128 * kb, mb, mb, 700 * kb];
+        const alone = planned(Array.from({ length: 8 }, () => large));
+        expect(alone.every((columns) => columns.length === 1)).toBe(true);
+        // Small columns between large ones still come together.
+        const small = [10 * kb, 20 * kb];
+        expect(planned([large, small, small, small, large, large, large])).toEqual(
+            expect.arrayContaining([[1, 2, 3]]),
+        );
+        // And all do when everything is kept.
+        expect(planned([small, small, [mb]])).toEqual([[0, 1, 2]]);
+    });
+
     it('gives the bytes of the file for any mix of reads, planned or not', () => {
         const content = new Uint8Array(5_000_000).map((_, i) => (i * 2_654_435_761) >>> 24);
         const file = write_file(content);

@@ -99,7 +99,7 @@ export class ParquetFileReads {
         this.planned = [];
         this.spare = 0;
         if (this.map === undefined) return;
-        const needed: ByteRange[] = [];
+        const needed: (ByteRange & { readonly column: number })[] = [];
         let column_count = 0;
         for (const { columns, rows } of reads) {
             column_count += columns.length;
@@ -107,17 +107,38 @@ export class ParquetFileReads {
                 for (const range of this.map.ranges(column, rows)) {
                     // A larger page is read for the reader alone (see `read`).
                     if (range.end - range.start > PARQUET_READ_BYTES || range.end > this.size) continue;
-                    if (!this.holds(range)) needed.push(range);
+                    if (!this.holds(range)) needed.push({ ...range, column });
                 }
             }
         }
         needed.sort((a, b) => a.start - b.start);
         const bytes = needed.reduce((sum, { start, end }) => sum + end - start, 0);
+        if (bytes <= PARQUET_READ_BYTES) {
+            this.planned = joined(needed, PARQUET_READ_BYTES);
+            return;
+        }
         // The reader goes from column to column for each run of rows. When not
         // all of it can be kept until used, what each column has read ahead must.
-        this.planned = joined(needed, bytes <= PARQUET_READ_BYTES
-            ? PARQUET_READ_BYTES
-            : Math.min(PARQUET_READ_BYTES, PARQUET_HELD_BYTES / (2 * column_count)));
+        const most = Math.min(PARQUET_READ_BYTES, PARQUET_HELD_BYTES / (2 * column_count));
+        // Nor may a column's first pages, used with the first rows, come with
+        // the last ones of the column before it, used with the last.
+        const by_column = new Map<number, ByteRange[]>();
+        for (const range of needed) {
+            const ranges = by_column.get(range.column);
+            if (ranges === undefined) by_column.set(range.column, [range]);
+            else ranges.push(range);
+        }
+        const split = new Set<number>();
+        for (const [column, ranges] of by_column) if (joined(ranges, most).length > 1) split.add(column);
+        const together: ByteRange[][] = [];
+        let before: number | undefined;
+        for (const range of needed) {
+            if (range.column === before || (before !== undefined && !split.has(before) && !split.has(range.column))) {
+                together.at(-1)!.push(range);
+            } else together.push([range]);
+            before = range.column;
+        }
+        this.planned = together.flatMap((ranges) => joined(ranges, most));
     }
 
     /** Fill `into` from `offset` of the file: what the reader calls for every byte it uses. */
