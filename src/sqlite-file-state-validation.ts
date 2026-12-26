@@ -211,6 +211,15 @@ function validate_schema_objects(
     return paged;
 }
 
+/**
+ * Every row that could hold unsaved work, as `state_has_pending_edits` counts
+ * it, even if damage cleared its flag or broke its text. Those rows get the full
+ * check, so a damaged one can't pass for an ordinary view and be deleted.
+ */
+const POSSIBLE_UNSAVED_WORK = ` WHERE has_pending_edits IS NOT 0
+    OR instr(state_json, 'pendingEdits') OR instr(state_json, 'structuralRekeyIntent')
+    OR instr(state_json, '\\u')`;
+
 function validate_pragmas(database: DatabaseSync, identity: SqliteFileStateIdentity): void {
     const expectedUserVersion = sqlite_file_state_schema_identity(identity).userVersion;
     if (safe_number(row(database, 'PRAGMA application_id')?.application_id)
@@ -562,8 +571,9 @@ function validate_snapshot(
 ): ValidatedSqliteFileStateMetadata {
     validate_pragmas(database, options.identity);
     const paged = validate_schema_objects(database, options.identity);
-    const entryFilter = options.deferSavedViews ? ' WHERE has_pending_edits = 1' : '';
-    validate_integer_storage(database, entryFilter);
+    // This finds unsaved edits through the index on their flag, and
+    // validate_entries finds them in the rows, so damage to either one shows.
+    validate_integer_storage(database, options.deferSavedViews ? ' WHERE has_pending_edits = 1' : '');
     validate_foreign_keys(database);
     validate_migration_history(database, options.identity);
     const { meta, entryCount } = validate_identity_and_counters(database, options);
@@ -574,22 +584,11 @@ function validate_snapshot(
     if (paged !== requiresPages || (paged && !row(database, 'SELECT 1 FROM draft_pages LIMIT 1'))) {
         throw sqlite_file_state_schema_error();
     }
-    // The filter relies on this flag, so a damaged one must not hide unsaved work
-    // (see `state_has_pending_edits`): retention and clearing would then delete
-    // it. NOT INDEXED reads the rows themselves, not the index on the same flag.
-    if (row(database, `SELECT 1 FROM entries NOT INDEXED WHERE CASE has_pending_edits
-        WHEN 1 THEN 0
-        WHEN 0 THEN CASE WHEN json_valid(state_json)
-            THEN COALESCE(json_type(state_json, '$.pendingEdits'),
-                json_type(state_json, '$.structuralRekeyIntent')) IS NOT NULL
-            ELSE instr(state_json, 'pendingEdits') + instr(state_json, 'structuralRekeyIntent') > 0 END
-        ELSE 1 END LIMIT 1`)) {
-        throw sqlite_file_state_malformed_error();
-    }
     // A detached draft must not disappear behind the ordinary-view filter.
     if (paged && row(database, `SELECT 1 FROM draft_pages p JOIN entries e ON e.path = p.entry_path
         WHERE e.has_pending_edits = 0 LIMIT 1`)) throw sqlite_file_state_malformed_error();
-    const pending = validate_entries(database, requiresPendingEditRecovery, nextRevision, paged, entryFilter);
+    const pending = validate_entries(database, requiresPendingEditRecovery, nextRevision, paged,
+        options.deferSavedViews ? POSSIBLE_UNSAVED_WORK : '');
     validate_stages(database, nextRevision);
     validate_coordination(database, meta);
     validate_legacy(database, options.identity, meta, pending);
