@@ -191,7 +191,8 @@ export function create_sqlite_file_state_maintenance(
                 }, DRIVE_PATIENCE_MS);
             });
             const exists = await Promise.race([
-                on_drive(file_path, () => file_exists(file_path)),
+                // Its turn can come once nobody waits for the answer any more.
+                on_drive(file_path, async () => silent.has(drive) || await file_exists(file_path)),
                 silence,
             ]);
             clearTimeout(timer);

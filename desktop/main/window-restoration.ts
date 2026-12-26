@@ -93,11 +93,11 @@ export class PreviousWindows {
         this.reopening = this.reopening.then(async () => {
             const answers = new Map(this.waiting.map((file_path) => [file_path, is_gone(file_path)]));
             while (this.waiting.length > 0) {
-                const [file_path, ...rest] = this.waiting;
+                const [file_path] = this.waiting;
                 const gone = await answers.get(file_path);
                 if (!this.may_open()) return;
                 if (this.waiting[0] !== file_path) continue; // Left out meanwhile.
-                this.waiting = rest;
+                this.waiting = this.waiting.slice(1);
                 if (!gone) this.open(file_path);
             }
         });

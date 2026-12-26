@@ -211,19 +211,22 @@ describe('reopening the previous session', () => {
         expect(left_at_open).toEqual([rest, rest.slice(1), []]);
     });
 
-    it('leaves out files opened meanwhile, so that one closed again stays closed', async () => {
-        const files = ['first.csv', 'second.csv', 'third.csv'].map(local_file);
+    it.each([
+        ['the file being asked about', 0], ['a later file', 1],
+    ])('leaves out %s when it is opened meanwhile, so that it stays closed once closed', async (_which, index) => {
+        const files = [`${DEAD}/silent.csv`, ...['first.csv', 'second.csv', 'third.csv'].map(local_file)];
         const opened: string[] = [];
         const windows = new PreviousWindows(() => true, (file) => {
             opened.push(file);
-            if (file === files[1]) windows.leave_out([files[2]]);
+            if (file === files[2]) windows.leave_out([files[3]]);
         });
-        const reopened = windows.reopen([`${DEAD}/silent.csv`, ...files]);
-        // Its drive is being asked.
-        windows.leave_out([`${DEAD}/silent.csv`, files[0]]);
-        expect(windows.waiting).toEqual(files.slice(1));
+        const reopened = windows.reopen(files);
+        await vi.waitFor(() => expect(dead.held).toHaveLength(1));
+        windows.leave_out([files[index]]);
+        const rest = files.filter((_file, at) => at !== index);
+        expect(windows.waiting).toEqual(rest);
         await reopened;
-        expect(opened).toEqual([files[1]]);
+        expect(opened).toEqual(rest.slice(0, 2));
         expect(windows.waiting).toEqual([]);
     });
 
@@ -268,10 +271,13 @@ it('lists the stored files though a drive is silent, and calls none of its files
     // Asked about a few of its files, and then about no more.
     expect(held.length).toBeLessThan(16);
     vi.useRealTimers();
+    const asked = held.length;
     await vi.waitFor(() => {
-        for (const answer of held.splice(0)) answer();
+        for (const answer of held) answer();
         expect(drive_calls_out()).toBe(0);
     });
+    // Nor once the drive answers again.
+    expect(held.length).toBe(asked);
     await close();
     await database.close();
 });
