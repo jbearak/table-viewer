@@ -59,7 +59,10 @@ export interface XlsxSourceParts {
     readonly styleTables: AppendStyleTables;
 }
 
-/** The buffers of `parts` that can move to another thread instead of being copied. */
+/** A smaller buffer takes longer to move to another thread than to copy, some 20 microseconds. */
+const MIN_MOVED_BYTES = 1024;
+
+/** The buffers of `parts` to move to another thread instead of copying them. */
 export function xlsx_source_buffers(parts: XlsxSourceParts): ArrayBuffer[] {
     const arrays = parts.sheets.flatMap(({ store }) => {
         const { pool, columns, flags, types } = 'inner' in store ? store.inner : store;
@@ -68,7 +71,8 @@ export function xlsx_source_buffers(parts: XlsxSourceParts): ArrayBuffer[] {
             ...columns.flatMap((column) => Object.values(column) as (Int32Array | Float64Array | undefined)[]),
         ];
     });
-    return arrays.flatMap((array) => array === undefined ? [] : [array.buffer as ArrayBuffer]);
+    return arrays.flatMap((array) =>
+        array === undefined || array.byteLength < MIN_MOVED_BYTES ? [] : [array.buffer as ArrayBuffer]);
 }
 
 export class XlsxDataSource implements DataSource {
