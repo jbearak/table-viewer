@@ -596,6 +596,30 @@ describe('find_cells', () => {
             }
         });
 
+        it('finds a near match in a filtered sheet without reading on, either way, from anywhere', async () => {
+            const kept = Uint32Array.from({ length: rows / 2 }, (_, row) => row * 2);
+            // Few rows of the first 256 are left to search, the match among them, and all of the next.
+            for (const [from, found, direction, pageRows] of [
+                [125, 127, 1, 100], [10_242, 10_240, -1, 100], [19_000, 19_001, 1, 1], [900, 899, -1, 1],
+            ] as const) {
+                const near = sheet(new Set([kept[found]]));
+                let now = 0;
+                const clock = vi.spyOn(performance, 'now').mockImplementation(() => now += 0.001);
+                try {
+                    expect(await search(near.source, {
+                        rowRuns: [0, 0, kept.length], direction, pageRows,
+                        from: { row: from, column: direction === 1 ? 0 : 2 },
+                        to: { row: direction === 1 ? kept.length - 1 : 0, column: direction === 1 ? 2 : 0 },
+                    }, kept)).toMatchObject({ reached: { row: found } });
+                } finally {
+                    clock.mockRestore();
+                }
+                expect(alone(near) + near.read_rows.mock.calls.reduce((sum, [, , count]) => sum + count, 0)).toBeLessThan(520);
+                // It looks at the clock for every stretch of the file it passes by.
+                expect(now).toBeLessThan(0.1);
+            }
+        });
+
         it('lets other work in while it passes by rows that cannot come first', async () => {
             const order = shuffled();
             // Past the rows read as shown, but near the start of the file.

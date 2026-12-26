@@ -131,7 +131,8 @@ shows that row empty after all, as in a damaged Parquet file, the walk goes on.
   file's order, keeping the match that comes first as shown. A filter alone keeps
   the file's order, so it is read that way from the start. Where a filter shows
   one row in eight or fewer, only the rows shown are read, a grid page or more
-  together; so are rows heavy enough for the grid to page them by fewer.
+  together, still in the file's order; so are rows heavy enough for the grid to page
+  them by fewer.
 - **Others**: rows are read as the grid's pages are, in larger blocks.
 
 A row too heavy to post, and a page the source cannot read, show no text, as the

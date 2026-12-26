@@ -246,8 +246,15 @@ class CellSearch {
     private async in_file_order(from_row: number): Promise<FindCellsAnswer | undefined> {
         const { rowRuns, columns, direction, formatted, pageRows, to } = this.request;
         const grid_rows = new Int32Array(this.sheet.rowCount).fill(-1);
+        let low = grid_rows.length - 1;
+        let high = 0;
         for (const run of runs_between(rowRuns, from_row, to.row, direction)) {
-            for (let i = 0; i < run.count; i += 1) grid_rows[this.indices![run.display + i]] = run.grid + i;
+            for (let i = 0; i < run.count; i += 1) {
+                const row = this.indices![run.display + i];
+                grid_rows[row] = run.grid + i;
+                if (row < low) low = row;
+                if (row > high) high = row;
+            }
         }
         let best: { position: Position; row: ReadRow; cell: RenderedCell | null } | undefined;
         const comes_first = (grid_row: number) => (
@@ -266,11 +273,14 @@ class CellSearch {
             }
         });
         const window_rows = this.on_demand_rows;
-        const windows = Math.ceil(grid_rows.length / window_rows);
+        const first_window = Math.floor((direction === 1 ? low : high) / window_rows);
+        const last_window = Math.floor((direction === 1 ? high : low) / window_rows);
         const ascending = is_ascending(this.indices!);
         const sparse_rows = pageRows < GRID_PAGE_ROWS ? 1 : SPARSE_ROWS;
         // Rows of sparse windows, read together: a page of the grid or more,
         // because some files take as long to read one row as to read that many.
+        // The rows of any window after them join them, so that all are read in
+        // the file's order, and a match near by is found first.
         let few: number[] = [];
         let few_together = Math.min(pageRows, window_rows);
         const read_few = () => {
@@ -282,20 +292,20 @@ class CellSearch {
             if (performance.now() - began < READ_MS / 2) few_together = Math.min(window_rows, few_together * 2);
         };
         try {
-            for (let i = 0; i < windows; i += 1) {
-                const start = (direction === 1 ? i : windows - 1 - i) * window_rows;
+            for (let window = first_window; (last_window - window) * direction >= 0; window += direction) {
+                const start = window * window_rows;
                 const shown = grid_rows.subarray(start, start + window_rows);
                 const wanted: number[] = [];
                 shown.forEach((grid_row, offset) => { if (comes_first(grid_row)) wanted.push(start + offset); });
-                if (wanted.length * sparse_rows <= shown.length) {
-                    if (few.length + wanted.length > window_rows) read_few();
+                if (few.length + wanted.length > window_rows) read_few();
+                if (few.length > 0 || wanted.length * sparse_rows <= shown.length) {
                     few.push(...wanted);
                     if (few.length >= few_together) read_few();
                 } else {
                     test(this.rows.read_projected(start, shown.length), (offset) => shown[offset]);
                 }
                 if (this.slice_over()) await this.pause();
-                // The file has its rows in the order shown: only those put off can still come first.
+                // The file has its rows in the order shown.
                 if (best !== undefined && ascending) break;
             }
             read_few();
