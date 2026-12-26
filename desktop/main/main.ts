@@ -682,8 +682,6 @@ function submit_window_request(request: DesktopWindowRequest, source?: BrowserWi
                     openedAt: Date.now(),
                 });
             }
-            // The dialog is done the moment the comparison is on screen.
-            close_compare_window();
             const launcher = source && welcome_windows.has(source) ? source : undefined;
             if (launcher && launcher_steps_aside(true, true) && !launcher.isDestroyed()) {
                 launcher.close();
@@ -844,6 +842,8 @@ function remember_recent(entry: RecentEntry): void {
 
 async function show_open_dialog(source?: BrowserWindow): Promise<void> {
     const folder = await open_dialog_directory(config_store.settings().lastOpenDirectory);
+    // Closed while the drive was asked.
+    if (source?.isDestroyed()) return;
     const options: Electron.OpenDialogOptions = {
         ...(folder ? { defaultPath: folder } : {}),
         properties: ['openFile', 'multiSelections'],
@@ -852,7 +852,7 @@ async function show_open_dialog(source?: BrowserWindow): Promise<void> {
             { name: 'All Files', extensions: ['*'] },
         ],
     };
-    const { canceled, filePaths } = await (source && !source.isDestroyed()
+    const { canceled, filePaths } = await (source
         ? dialog.showOpenDialog(source, options)
         : dialog.showOpenDialog(options));
     if (!canceled) {
@@ -1460,7 +1460,7 @@ function register_ipc(): void {
                 app.getPath('home'),
             );
             // Cancelled while the drive was asked.
-            if (event.sender.isDestroyed()) return undefined;
+            if (BrowserWindow.fromWebContents(event.sender) !== compare_window) return undefined;
             const options: Electron.OpenDialogOptions = {
                 title: side === 'original'
                     ? 'Choose the original file'
@@ -1507,7 +1507,7 @@ function register_ipc(): void {
             is_supported_file,
         );
         // Cancelled while the drives were asked.
-        if (event.sender.isDestroyed()) return { accepted: false };
+        if (BrowserWindow.fromWebContents(event.sender) !== compare_window) return { accepted: false };
         // The fresh verdicts go back either way. Returning silently on failure
         // left the dialog showing its stale successful checks, with Compare
         // enabled and every further click doing nothing visible.
@@ -1534,6 +1534,8 @@ function register_ipc(): void {
             },
             launcher && !launcher.isDestroyed() ? launcher : undefined,
         );
+        // The dialog is done the moment the comparison is on screen.
+        close_compare_window();
         return { accepted: true, checks };
     });
     ipcMain.on(CHANNEL_COMPARE_CANCEL, () => close_compare_window());
