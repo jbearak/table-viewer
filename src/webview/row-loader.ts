@@ -989,5 +989,6 @@ export class RowLoader {
             }
             if (!removed) break; // everything left is protected by the viewport
         }
+        this.keep_cells_in_view(); // of merge anchors, whose pages may have gone
     }
 }

@@ -90,6 +90,24 @@ describe('RowLoader', () => {
         expect([7, 100].map(kept)).toEqual([false, false]);
     });
 
+    it('lets go of the cells of a merge anchor whose page is evicted', () => {
+        const post = vi.fn();
+        const loader = new RowLoader(post, vi.fn(), 1);
+        loader.configure(0, 1000, 1);
+        loader.ensure_row_intervals([{ start: 100, end: 120 }], [{ row: 7, column: 1 }]);
+        loader.on_row_data(reply_for(post, 0, 100, 1));
+        const pin = loader.pin_rows(0, 99);
+        void loader.ensure_rows_loaded(0, 99);
+        loader.on_row_data(reply_for(post, 0, 0, 1));
+        const anchor = loader.get_row(7)!;
+        expect(anchor.cell(1)).toBe(anchor.cell(1));
+        loader.unpin_rows(pin);
+        loader.trim();
+        expect(loader.get_row(7)).toBeUndefined();
+        expect(loader.get_merge_anchor(7, 1)?.cell?.raw).toBe('r7c1');
+        expect(anchor.cell(1)).not.toBe(anchor.cell(1));
+    });
+
     it('requests the first page when the viewport opens', () => {
         const post = vi.fn();
         const loader = new RowLoader(post, () => {});
