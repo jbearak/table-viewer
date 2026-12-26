@@ -183,6 +183,59 @@ describe('an .xlsx parsed off the main thread', () => {
         expect(await viewer.column('saved')).toEqual(['saved', 'a', 'c']);
     });
 
+    it('begins an edit asked for while a save is parsed on what was saved', async () => {
+        const viewer = await opened();
+        const session = (requestId: string) => viewer.messages().find((message) =>
+            message.type === 'editSessionResult' && message.requestId === requestId) as { editSessionId: string } | undefined;
+        const save = (requestId: string, key: string, value: string, base: string) => viewer.send({
+            type: 'saveCsv', operation: {
+                editSessionId: session(requestId)!.editSessionId, saveRequestId: requestId, worksheets: [{
+                    sheetIndex: 0, sheetName: 'Data', edits: { [key]: value }, dirtyEdits: { [key]: { value, base } },
+                }],
+            },
+        });
+        await viewer.send({ type: 'requestEditSession', requestId: 'first' });
+        viewer.opener.hold();
+        // A formula, which takes a parse to show.
+        await save('first', '0:0', '=1+1', 'b');
+        await parsing(viewer, 2);
+        const second = viewer.send({ type: 'requestEditSession', requestId: 'second' });
+        expect(await viewer.column('meanwhile')).toEqual(['b', 'a', 'c']);
+        expect(session('second')).toBeUndefined();
+        viewer.opener.hold(false);
+        viewer.opener.jobs[1]!.finish();
+        await second;
+        await vi.waitFor(() => expect(viewer.snapshots().at(-1)!.reason).toBe('save'));
+        await viewer.applied();
+        await save('second', '1:0', 'typed', 'a');
+        await viewer.controller.drain();
+        expect(viewer.messages().filter((message) => message.type === 'saveResult'))
+            .toEqual([expect.objectContaining({ success: true }), expect.objectContaining({ success: true })]);
+    });
+
+    it('loads a save again on a report after its parse failed and the file stopped answering', async () => {
+        const viewer = await opened();
+        await viewer.send({ type: 'requestEditSession', requestId: 'edit' });
+        const { editSessionId } = viewer.messages().find((message) => message.type === 'editSessionResult') as { editSessionId: string };
+        viewer.opener.hold();
+        await viewer.send({ type: 'saveCsv', operation: { editSessionId, saveRequestId: 'save', worksheets: [{
+            sheetIndex: 0, sheetName: 'Data', edits: { '0:0': '=1+1' }, dirtyEdits: { '0:0': { value: '=1+1', base: 'b' } },
+        }] } });
+        await parsing(viewer, 2);
+        const stat = vi.fn();
+        const { size, mtime } = { size: viewer.file.bytes.length, mtime: viewer.file.mtime };
+        vscode_mock.__setStatImplementation(() => {
+            stat();
+            return stat.mock.calls.length === 1 ? new Promise(() => {}) : Promise.resolve({ size, mtime });
+        });
+        viewer.opener.hold(false);
+        viewer.opener.jobs[1]!.fail(new Error('parse failed'));
+        await vi.waitFor(() => expect(stat).toHaveBeenCalledOnce());
+        await vscode_mock.__getActiveWatchers()[0]!.__fireChange();
+        await vi.waitFor(() => expect(viewer.snapshots().at(-1)!.reason).toBe('save'));
+        expect(viewer.opener.jobs).toHaveLength(3);
+    });
+
     it('keeps an edit and a sort made while a reload parses, and parses once', async () => {
         const viewer = await opened();
         await viewer.send({ type: 'requestEditSession', requestId: 'edit' });

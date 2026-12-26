@@ -52,9 +52,6 @@ export interface ColumnarStoreParts {
     readonly extras: ReadonlyMap<number, CellExtras>;
 }
 
-/** Looking a string up costs more memory than most strings: past this many, new ones are listed each time. */
-const MAX_LOOKED_UP_STRINGS = 100_000;
-
 /**
  * The strings of a workbook's sheets, listed once. The sheets share them, but
  * a string copied to another thread is a new one every time it is named.
@@ -63,12 +60,16 @@ export class SharedStrings {
     readonly list: string[] = [];
     private readonly index = new Map<string, number>();
 
-    add(text: string): number {
-        const known = this.index.get(text);
-        if (known !== undefined) return known;
-        const index = this.list.push(text) - 1;
-        if (index < MAX_LOOKED_UP_STRINGS) this.index.set(text, index);
-        return index;
+    /** The place in the list of each string of one sheet's pool, which holds none twice. */
+    add(pool: readonly string[], is_last_sheet: boolean): Int32Array {
+        return Int32Array.from(pool, (text) => {
+            const known = this.index.get(text);
+            if (known !== undefined) return known;
+            const index = this.list.push(text) - 1;
+            // Looking a string up costs more memory than most strings do.
+            if (!is_last_sheet) this.index.set(text, index);
+            return index;
+        });
     }
 }
 
@@ -93,10 +94,9 @@ export class ColumnarStore {
     }
 
     /** The store's own arrays, not copies: once they are moved to another thread, this store is empty. */
-    parts(strings: SharedStrings): ColumnarStoreParts {
+    parts(strings: SharedStrings, is_last_sheet: boolean): ColumnarStoreParts {
         const { rows, cols, columns, flags, types, extras } = this;
-        const pool = Int32Array.from(this.pool, (text) => strings.add(text));
-        return { rows, cols, pool, columns, flags, types, extras };
+        return { rows, cols, pool: strings.add(this.pool, is_last_sheet), columns, flags, types, extras };
     }
 
     get poolSize(): number { return this.pool.length; }

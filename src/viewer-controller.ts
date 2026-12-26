@@ -3903,6 +3903,13 @@ export function attach_viewer(
      * own write while it reads the saved bytes does not supersede it.
      */
     let post_save_refresh: PostSaveRefresh | undefined;
+    /**
+     * Settles when every worker parsing one of this panel's files has answered;
+     * undefined when none is. Until then the file is newer than the source on
+     * screen: an edit begun on that could not be saved, nor an undo checked
+     * against the file. So both wait, as they did when a parse held the thread.
+     */
+    let worker_parses: Promise<unknown> | undefined;
     let disposed = false;
     /**
      * What a replay lease retains, so a commit mutates only what preparation
@@ -9711,6 +9718,8 @@ export function attach_viewer(
                 },
             );
         } catch (error) {
+            // What follows a failed parse reads the file, and may never return.
+            load_request.on_build_stage?.('reading');
             void original_promise
                 .then((original) => original?.source.close())
                 .catch(() => {});
@@ -9837,7 +9846,18 @@ export function attach_viewer(
         if (opener === undefined) return {};
         return {
             async openXlsx(raw) {
-                const opened = await opener.open({ raw, structure }, { signal, ...(on_worker ? { on_worker } : {}) });
+                let answered: (() => void) | undefined;
+                const opened = await opener.open({ raw, structure }, {
+                    signal,
+                    on_worker: () => {
+                        const parses = Promise.all([
+                            worker_parses, new Promise<void>((resolve) => { answered = resolve; }),
+                        ]);
+                        worker_parses = parses;
+                        void parses.then(() => { if (worker_parses === parses) worker_parses = undefined; });
+                        on_worker?.();
+                    },
+                }).finally(() => answered?.());
                 on_structure?.(opened.structure);
                 return opened.source;
             },
@@ -16240,9 +16260,10 @@ export function attach_viewer(
                 // gesture behind the request would otherwise be dropped for a
                 // reason about timing rather than about the document.
                 const own_release = active_edit_release;
-                if (own_release !== undefined) {
+                if (own_release !== undefined || worker_parses !== undefined) {
                     const receiver_epoch = session.current_receiver_epoch;
-                    await own_release.completion.catch(() => undefined);
+                    await own_release?.completion.catch(() => undefined);
+                    while (worker_parses !== undefined) await worker_parses;
                     // The renderer that asked was replaced while this waited:
                     // a grant now would go to one that never asked for it.
                     if (session.current_receiver_epoch !== receiver_epoch) return;
@@ -18660,6 +18681,7 @@ export function attach_viewer(
         receiver_epoch: number,
         refuse: (reason: HistoryReplayPrepareRefused['reason']) => void,
     ): Promise<void> {
+        while (worker_parses !== undefined) await worker_parses;
         // Every edit the host has already admitted becomes durable before
         // anything is compared against durable state. A message still in the
         // renderer's own queue is not covered, and does not need to be: it will

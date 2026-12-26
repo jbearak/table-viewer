@@ -10,10 +10,10 @@ import { MergeIndex } from '../webview/merge-index';
 import type { SparseCellSink } from './cell-fill';
 
 /** The reads a workbook source makes of a sheet's cells. */
-export type SheetStore = Pick<ColumnarStore, 'rowCount' | 'read_window' | 'read_rows_indexed' | 'read_columns'> & {
+export type SheetStore = Pick<ColumnarStore, 'rowCount' | 'poolSize' | 'read_window' | 'read_rows_indexed' | 'read_columns'> & {
     /** The rows that hold cells, ascending; absent for a dense store. */
     readonly populatedRows?: Int32Array;
-    parts(strings: SharedStrings): ColumnarStoreParts | SparseRowStoreParts;
+    parts(strings: SharedStrings, is_last_sheet: boolean): ColumnarStoreParts | SparseRowStoreParts;
 };
 
 /** A sparse store as plain data; its merges are the sheet's, which travel with the sheet. */
@@ -64,9 +64,11 @@ class SparseRowStore implements SheetStore {
     ) {}
 
     get rowCount(): number { return this.rows; }
+    get poolSize(): number { return this.inner.poolSize; }
 
-    parts(strings: SharedStrings): SparseRowStoreParts {
-        return { rows: this.rows, cols: this.cols, populatedRows: this.populatedRows, inner: this.inner.parts(strings) };
+    parts(strings: SharedStrings, is_last_sheet: boolean): SparseRowStoreParts {
+        const { rows, cols, populatedRows } = this;
+        return { rows, cols, populatedRows, inner: this.inner.parts(strings, is_last_sheet) };
     }
 
     read_window(start_row: number, count: number): (RenderedCell | null)[][] {

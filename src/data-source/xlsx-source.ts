@@ -170,8 +170,12 @@ export class XlsxDataSource implements DataSource {
     /** This source's own arrays, not copies: once they are moved, it can no longer be read. */
     parts(): XlsxSourceParts {
         const strings = new SharedStrings();
+        const stores = new Map<SheetEntry, ReturnType<SheetStore['parts']>>();
+        // The sheet with the most strings last: no other has to find them.
+        [...this.sheets].sort((left, right) => left.store.poolSize - right.store.poolSize)
+            .forEach((sheet, at, { length }) => stores.set(sheet, sheet.store.parts(strings, at === length - 1)));
         return {
-            sheets: this.sheets.map((sheet) => ({ ...sheet, store: sheet.store.parts(strings) })),
+            sheets: this.sheets.map((sheet) => ({ ...sheet, store: stores.get(sheet)! })),
             strings: strings.list,
             hasFormatting: this._meta.hasFormatting,
             warnings: this.warnings,
