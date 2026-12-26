@@ -1,5 +1,7 @@
 function freeze_recursive<T>(value: T, seen: WeakSet<object>): T {
-    if (value === null || typeof value !== 'object') return value;
+    // A typed array cannot be frozen. The clone already isolated it from the
+    // original, and each later clone isolates it again.
+    if (value === null || typeof value !== 'object' || ArrayBuffer.isView(value)) return value;
     const object = value as object;
     if (seen.has(object)) return value;
     seen.add(object);
