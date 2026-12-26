@@ -40,12 +40,12 @@ const LEAST_READ_CELLS = 8_192;
 /** Rows read together from a source that decodes its file on demand, as it decodes them. */
 const ON_DEMAND_READ_ROWS = 256;
 /**
- * Where a view of such a source shows one row in this many or fewer, only those
- * rows are read. So they are wherever another row could be much heavier.
+ * A row of such a source read apart from its neighbours takes about as long as
+ * this many read in a row. So where a view shows fewer than one row in this
+ * many, only those rows are read, as they are wherever another row could be
+ * much heavier.
  */
-const SPARSE_ROWS = 8;
-/** Where another row could be heavier: about how many of the rows shown take as long as one read alone. */
-const SHOWN_ROW_COST = 2;
+const SPARSE_ROWS = 3;
 /** The most of them read together, while that is quick and light: as many as the grid reads ahead. */
 const MOST_READ_TOGETHER = 1_024;
 /** All that is left is searched at once when this many times the last piece's reads would read the file. */
@@ -315,7 +315,6 @@ class CellSearch {
         });
         const heavy = pageRows < GRID_PAGE_ROWS;
         const alike = !heavy && this.source.rows_weigh_alike?.(this.request.sheetIndex) === true;
-        const row_cost = heavy ? 1 : alike ? SPARSE_ROWS : SHOWN_ROW_COST;
         // Rows of sparse stretches, read together, because some files take as
         // long to read one row as to read many. The rows of a stretch after
         // them join them or have them read first, so that none is passed over.
@@ -341,7 +340,7 @@ class CellSearch {
                 test(rows, (index) => grid_rows[wanted[index]]);
                 const took = performance.now() - began;
                 if (took > 2 * SLICE_MS) this.read_together = Math.max(this.on_demand_rows, this.read_together >> 1);
-                else if (took < SLICE_MS && !heavy) {
+                else if (took < SLICE_MS && !heavy && wanted.length >= this.read_together) {
                     this.read_together = Math.min(MOST_READ_TOGETHER, this.read_together * 2);
                 }
                 if (this.slice_over()) await this.pause();
@@ -356,7 +355,7 @@ class CellSearch {
             for (let offset = 0; offset < shown.length; offset += 1) {
                 if (comes_first(shown[offset])) wanted.push(at + offset);
             }
-            read += Math.min(shown.length, wanted.length * row_cost);
+            read += Math.min(shown.length, wanted.length * (heavy ? 1 : SPARSE_ROWS));
             const dense = alike
                 ? wanted.length * SPARSE_ROWS > shown.length
                 : !heavy && wanted.length === shown.length;

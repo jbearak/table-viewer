@@ -133,7 +133,7 @@ shows that row empty after all, as in a damaged Parquet file, the walk goes on.
   about a quarter of the reads the whole file would, all that is left is searched
   the same way at once. So a near match takes a few reads, and a far one little
   more than reading the file. A stretch of 256 rows is read whole when a view
-  shows more than one row in eight of it, which is quicker than reading them
+  shows more than one row in three of it, which is quicker than reading them
   apart. Where a column can hold text of any length (`rows_weigh_alike`), a row
   the view hides, or shows much further on, could be far heavier than those
   wanted, so there only a stretch all of whose rows are wanted is. Otherwise only

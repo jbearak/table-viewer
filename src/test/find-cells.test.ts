@@ -533,8 +533,9 @@ describe('find_cells', () => {
             const none = sheet(new Set());
             expect(await search(none.source, { rowRuns: [0, 0, rows * 0.9], to: { row: rows * 0.9 - 1, column: 2 } }, shuffled()))
                 .toEqual({ cells: [], reached: { row: rows * 0.9 - 1, column: 2 } });
-            expect(alone(none)).toBeLessThan(rows / 8);
-            expect(none.read_rows.mock.calls.reduce((sum, [, , count]) => sum + count, 0)).toBeLessThanOrEqual(rows);
+            expect(alone(none)).toBeLessThan(rows / 5);
+            // A few stretches also for a piece that has many of their rows.
+            expect(none.read_rows.mock.calls.reduce((sum, [, , count]) => sum + count, 0)).toBeLessThan(rows * 1.1);
         });
 
         it('finds the match that comes first as shown, from any cell, either way', async () => {
@@ -585,12 +586,13 @@ describe('find_cells', () => {
 
         it('reads more rows apart together while that is quick', async () => {
             const order = shuffled();
-            for (const [ms, most] of [[1, 1_024], [20, 256]]) {
-                const none = sheet(new Set());
+            // Quick, slow, and slow from the seventh read on.
+            for (const [ms, later, most, at_last] of [[1, 1, 1_024, 1_024], [20, 20, 256, 256], [1, 20, 1_024, 256]]) {
+                const none = sheet(new Set(), { alike: false });
                 const read = none.read_rows_indexed.getMockImplementation()!;
                 let now = 0;
                 none.read_rows_indexed.mockImplementation((sheet_index, wanted) => {
-                    now += ms;
+                    now += none.read_rows_indexed.mock.calls.length < 7 ? ms : later;
                     return read(sheet_index, wanted);
                 });
                 const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
@@ -599,7 +601,8 @@ describe('find_cells', () => {
                 } finally {
                     clock.mockRestore();
                 }
-                expect(Math.max(...none.read_rows_indexed.mock.calls.map(([, wanted]) => wanted.length))).toBe(most);
+                const together = none.read_rows_indexed.mock.calls.map(([, wanted]) => wanted.length);
+                expect([Math.max(...together), Math.max(...together.slice(10))]).toEqual([most, at_last]);
             }
         });
 
@@ -648,7 +651,21 @@ describe('find_cells', () => {
             await search(source, { rowRuns: [0, 0, kept.length], pageRows: 4, to: { row: kept.length - 1, column: 2 } }, kept);
             expect(read_rows_indexed.mock.calls.map(([, wanted]) => Array.from(wanted)))
                 .toEqual([[6, 7, 300, 20_001], [20_002, 20_003, 30_000]]);
+            // All of a stretch, too.
+            const all = Uint32Array.from({ length: 1_024 }, (_, row) => row);
+            read_rows_indexed.mockClear();
+            await search(source, { rowRuns: [0, 0, all.length], pageRows: 4, to: { row: all.length - 1, column: 2 } }, all);
+            expect(Math.max(...read_rows_indexed.mock.calls.map(([, wanted]) => wanted.length))).toBe(4);
             expect(read_rows).not.toHaveBeenCalled();
+        });
+
+        it('says so when a row it passed by is shown blank', async () => {
+            const order = shuffled();
+            const { source } = sheet(new Set());
+            source.row_unreadable = (_sheet, row) => row === order[20_000];
+            const over = { rowRuns: [0, 0, order.length], to: { row: order.length - 1, column: 2 } };
+            expect(await search(source, over, order)).toMatchObject({ cells: [], skipped: true });
+            expect(await search(source, { ...over, to: { row: 19_999, column: 2 } }, order)).not.toHaveProperty('skipped');
         });
 
         it('reads only the rows shown, many together, when a filter leaves few', async () => {
@@ -693,6 +710,14 @@ describe('find_cells', () => {
                 expect(await search(near.source, { rowRuns: [0, 0, order.length], to: { row: order.length - 1, column: 2 } }, order))
                     .toMatchObject({ reached: { row: 700 } });
                 expect(near.read_rows_indexed.mock.calls.length + near.read_rows.mock.calls.length).toBeLessThan(6);
+            }
+            // One further down takes the pieces up to it, not the whole file.
+            const order = shuffled();
+            for (const alike of [true, false]) {
+                const further = sheet(new Set([order[4_500]]), { alike });
+                expect(await search(further.source, { rowRuns: [0, 0, order.length], to: { row: order.length - 1, column: 2 } }, order))
+                    .toMatchObject({ reached: { row: 4_500 } });
+                expect(alone(further) + further.read_rows.mock.calls.reduce((sum, [, , count]) => sum + count, 0)).toBeLessThan(12_000);
             }
             // In the reverse of the file's order, a far one takes no more than the rows before it.
             const reversed = shuffled().sort().reverse();
