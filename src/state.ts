@@ -186,7 +186,7 @@ export interface KeyedStateStoreMetadata {
 
 export interface KeyedStateReadTransaction {
     metadata(): KeyedStateStoreMetadata;
-    entry_has_pending_edits(path: string): boolean | undefined;
+    entry_exists(path: string): boolean;
     read_entry_metadata(path: string): PersistedKeyedStateEntryMetadata | undefined;
     read_entry(path: string): PersistedCompleteKeyedStateEntry | undefined;
     read_authority_stages(path: string): readonly PersistedAuthorityStageRecord[];
@@ -223,6 +223,8 @@ export interface KeyedStateWriteTransaction extends KeyedStateReadTransaction {
     /** Replace just the state. The adapter checks the existing payload and
      * keeps any authority stages untouched. Other backends use write_entry. */
     replace_state?(value: PersistedKeyedStateEntry, proposal: CapturedFileState): void;
+    /** Backends with a separate pending flag must verify a victim before deletion. */
+    can_evict(path: string): boolean;
     allocate_revision(): number;
     allocate_recency_order(): bigint;
     set_absence_revision(revision: number): void;
@@ -612,10 +614,8 @@ export function create_keyed_file_state_persistence(
                 nextRecencyOrder,
                 ...(all.updatedAt === undefined ? {} : { updatedAtMs: all.updatedAt }),
             }),
-            entry_has_pending_edits(path) {
-                const entry = all.entries[path];
-                return entry && state_has_pending_edits(entry.state);
-            },
+            entry_exists: (path) => Object.hasOwn(all.entries, path),
+            can_evict: (path) => !state_has_pending_edits(all.entries[path].state),
             read_entry_metadata(path) {
                 const entry = all.entries[path];
                 return entry ? metadata_from_entry(path, entry, order.get(path) ?? 0n) : undefined;
@@ -873,14 +873,18 @@ function evict_entries(
     ]);
     for (const path of [...tx.paths_leased_here(), ...protectedPaths]) {
         // Only a stored entry may be subtracted from the number stored.
-        if (!exempt.has(path) && tx.entry_has_pending_edits(path) !== undefined) exempt.add(path);
+        if (!exempt.has(path) && tx.entry_exists(path)) exempt.add(path);
     }
     const excess = stored - exempt.size - limit;
     if (excess <= 0) return false;
-    // However the exempt entries are spread, this many hold `excess` ordinary ones.
+    // This prefix contains enough candidates even if every known exemption comes first.
     const victims = tx.entry_paths(excess + exempt.size)
         .filter((path) => !exempt.has(path))
-        .slice(0, excess);
+        .slice(0, excess)
+        // A cleared flag can hide a draft. Each such victim is itself exempt,
+        // so leave it in place without taking a different entry instead.
+        .filter((path) => tx.can_evict(path));
+    if (!victims.length) return false;
     const absenceRevision = tx.allocate_revision();
     for (const victim of victims) tx.delete_entry(victim);
     tx.set_absence_revision(absenceRevision);
@@ -1415,11 +1419,8 @@ export function create_keyed_authority_store(
                     canonicalKey,
                     persistence.canonicalization_revision_policy,
                 );
-                // Check a deferred view before the coordinator adopts its authority.
-                // After a reset the file starts again with empty authority.
-                if (!movedPaths && !copyFromIfAbsent && tx.entry_has_pending_edits(canonicalPath) === false) {
-                    tx.read_entry(canonicalPath);
-                }
+                // Moving and copying already read the complete entry before adopting it.
+                if (!movedPaths && !copyFromIfAbsent) tx.read_entry(canonicalPath);
                 if (copyFromIfAbsent) {
                     const result = copy_in_transaction(
                         tx,

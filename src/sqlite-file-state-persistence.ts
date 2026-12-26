@@ -90,13 +90,13 @@ export function create_sqlite_file_state_persistence_from_runtime(
         read_transaction: (body) => runtime.read_transaction((tx) => body(
             create_sqlite_file_state_read_repository(tx, {
                 writerSessionId: runtime.writer_session_id,
-                now, verified,
+                now, verified, requiresPendingEditRecovery: options.supportsRecoveryRecords,
             }),
         )),
         write_transaction: (kind, body) => runtime.write_transaction(kind, (tx) => {
             const repository = create_sqlite_file_state_write_repository(tx, {
                 writerSessionId: runtime.writer_session_id,
-                now, verified,
+                now, verified, requiresPendingEditRecovery: options.supportsRecoveryRecords,
             });
             const result = body(repository);
             repository.finish();

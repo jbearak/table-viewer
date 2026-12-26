@@ -147,14 +147,18 @@ describe('VS Code state database open', () => {
     it('activates with an unreadable saved view and keeps other files usable', async () => {
         const first = await open();
         await first.database.store.compare_and_set('/a.csv', 0, {});
+        await first.database.store.compare_and_set('/draft.csv', 0, {});
         await first.database.store.compare_and_set('/b.csv', 0, { activeSheetIndex: 4 });
         await first.database.close();
         const db = new DatabaseSync(first.database.databasePath);
         try {
+            db.prepare("UPDATE entries SET state_json = ?, has_pending_edits = 1 WHERE path = '/draft.csv'")
+                .run('{"pendingEdits":{"sheets":"broken"}}');
             db.prepare("UPDATE entries SET state_json = ? WHERE path = '/a.csv'").run('{"columnWidths":"oops"}');
         } finally { db.close(); }
         const { database } = await open();
         await expect(database.store.read('/a.csv')).rejects.toMatchObject({ category: 'malformed-state' });
+        await expect(database.store.read('/draft.csv')).rejects.toThrow('Table Viewer: Manage Stored File State');
         expect((await database.store.read('/b.csv')).state).toEqual({ activeSheetIndex: 4 });
     });
 

@@ -14,7 +14,8 @@
  *  1. Leased and staged entries are never deleted. A lease means a window is
  *     working with the entry; a stage means a commit is in flight. No
  *     confirmation unlocks either. This matches what automatic eviction in
- *     state.ts has always done.
+ *     state.ts has always done. The exception is a stage on an entry that can't
+ *     be read: nothing can commit it, so it counts as unsaved edits instead.
  *  2. Entries with unsaved edits are deletable, but only when the caller passes
  *     the exact paths back as confirmed. Since that set is what the second
  *     confirmation dialog was built from, an unconfirmed path cannot be

@@ -53,11 +53,14 @@ handle is skipped, matching SQLite's own Windows posture. Once a directory handl
 is reachable, a filesystem that rejects fsync is still a refusal, because that one
 the user can act on by moving their storage.
 
-Both products check the database and all unsaved edits at launch. They check
-other saved views when opening the corresponding file. If a view is unreadable,
-Table Viewer offers to reset just that view unless the entry has unsaved edits,
-a staged change, or another open view of the same file. It checks again before
-deleting the entry in case another window changed it while the dialog was open.
+Both products check the shared database structure and counters at launch, and
+that SQLite can read every row. They check what a file's saved view, unsaved
+edits, draft pages and staged changes hold when opening that file. Unreadable
+edits stay in Stored File State until the user confirms their deletion. If only
+the saved view is unreadable, Table Viewer offers to reset just that view unless
+the entry has unsaved edits, a staged change, or another open view of the same
+file. It checks again before deleting the entry in case another window changed it
+while the dialog was open.
 
 If the database genuinely cannot be opened, activation fails with an error naming
 the database path and the underlying cause, and suggesting the two things that

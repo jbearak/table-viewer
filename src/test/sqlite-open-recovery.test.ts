@@ -1719,7 +1719,7 @@ describe('public SQLite open failure distinctions and preservation', () => {
         expect(fs.readFileSync(databasePath())).toEqual(before);
     });
 
-    it.each([false, true])('defers malformed views only without pending edits (pending %s)', async pending => {
+    it.each([false, true])('defers malformed entries only on live opens (pending %s)', async pending => {
         await initialize();
         const direct = new DatabaseSync(databasePath());
         direct.prepare(`INSERT INTO entries (
@@ -1737,15 +1737,12 @@ describe('public SQLite open failure distinctions and preservation', () => {
         direct.close();
         const before = fs.readFileSync(databasePath());
 
-        if (!pending) {
-            const opened = await publicOpen();
-            try {
-                await expectCategory(opened.store.read('file:///malformed.csv'), 'malformed-state');
-            } finally { await opened.close(); }
-            return;
-        }
-        await expectCategory(publicOpen(), 'malformed-state');
+        expect(recognize_sqlite_initialization_candidate(databasePath(), identity).recognized).toBe(false);
         expect(fs.readFileSync(databasePath())).toEqual(before);
+        const opened = await publicOpen();
+        try {
+            await expectCategory(opened.store.read('file:///malformed.csv'), 'malformed-state');
+        } finally { await opened.close(); }
     });
 
     it('distinguishes a real held SQLite lock from corruption through public open', async () => {
