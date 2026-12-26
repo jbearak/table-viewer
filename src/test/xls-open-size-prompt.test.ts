@@ -270,7 +270,7 @@ describe('an .xls whose cells pass the file-size limit in memory', () => {
             expect.objectContaining({
                 modal: true,
                 detail: expect.stringMatching(
-                    /^The file is 0\.\d MiB, but opening it may take up to about \d+(\.\d)? MiB of memory\. Frames is configured to ask before opening files larger than 1 MiB\./,
+                    /^The file is 0\.\d MiB, but opening it may take up to about \d+(\.\d)? MiB of memory\. Table Viewer is configured to ask before opening files larger than 1 MiB\./,
                 ),
             }),
             'Open Anyway',

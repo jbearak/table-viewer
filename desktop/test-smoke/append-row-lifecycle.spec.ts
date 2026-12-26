@@ -33,9 +33,9 @@ function run_git(args: readonly string[]): void {
         cwd: test_root,
         env: {
             ...process.env,
-            GIT_AUTHOR_NAME: 'Frames Smoke',
+            GIT_AUTHOR_NAME: 'Table Viewer Smoke',
             GIT_AUTHOR_EMAIL: 'smoke@example.invalid',
-            GIT_COMMITTER_NAME: 'Frames Smoke',
+            GIT_COMMITTER_NAME: 'Table Viewer Smoke',
             GIT_COMMITTER_EMAIL: 'smoke@example.invalid',
         },
         stdio: 'pipe',

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { pack_row_page } from '../row-page-codec';
 import type { RenderedCell } from '../data-source/interface';
 import { format_number_value } from '../spreadsheet-format';
 import type { HostMessage, WebviewMessage } from '../types';
@@ -17,7 +18,7 @@ function setup(budget = new AnchorRequests(), sheet = 0, generation = 1) {
     loader.configure(sheet, 1000, generation);
     const unsubscribe = loader.subscribe_anchor_requests();
     const answer = (request: Request, rows: (RenderedCell | null)[][] = [[]]) => loader.on_row_data({
-        ...request, type: 'rowData', rows, sourceRows: rows.map((_, offset) => request.startRow + offset + 10),
+        ...request, type: 'rowData', rows: pack_row_page(rows), sourceRows: rows.map((_, offset) => request.startRow + offset + 10),
     });
     return { loader, requests, answer, change, unsubscribe };
 }

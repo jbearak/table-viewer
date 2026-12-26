@@ -90,6 +90,8 @@ ipcRenderer.on(CHANNEL_HOST_MESSAGE, (_event, envelope: DesktopHostMessageEnvelo
 });
 
 window.addEventListener('message', (event) => {
+    // Reading `data` builds the whole message again in this world.
+    if (pending_receipts.size === 0) return;
     const data = event.data as Record<string, unknown> | null;
     const receipt_id = data && typeof data[RECEIPT_FIELD] === 'string'
         ? data[RECEIPT_FIELD]

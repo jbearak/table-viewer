@@ -127,6 +127,11 @@ export class MergeAnchorCache {
         return this.pages.has(start);
     }
 
+    /** The rows whose cells the view paints. */
+    *rows(): Iterable<number> {
+        for (const slots of this.pages.values()) for (const { row } of slots) yield row;
+    }
+
     capture(start: number, request_id: string, source_rows: number[],
         original: (offset: number, column: number) => RenderedCell | null,
         compare?: (CompareRowDiff | undefined)[]): void {

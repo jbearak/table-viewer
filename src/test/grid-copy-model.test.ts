@@ -1,4 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
+import type { LoadedRow } from '../row-page-codec';
+import { row_of_cells } from '../webview/loaded-row';
 import {
     format_selection_tsv,
     copied_literal,
@@ -23,8 +25,8 @@ const cell = (raw: string, formatted = raw): RenderedCell => ({
 // A loader over a dense in-memory grid; rows outside `loaded` are "not resident".
 function loader(
     grid: Record<number, (RenderedCell | null)[]>,
-): (row: number) => (RenderedCell | null)[] | undefined {
-    return (row) => grid[row];
+): (row: number) => LoadedRow | undefined {
+    return (row) => grid[row] && row_of_cells(grid[row]);
 }
 
 const NO_MERGES = new MergeIndex([]);
@@ -153,7 +155,7 @@ describe('format_selection_tsv', () => {
         };
         const out = format_selection_tsv(
             { row_indices: rows, row_count: 10, source_columns: [0] },
-            (row) => [cell(`row-${row}`)],
+            (row) => row_of_cells([cell(`row-${row}`)]),
             NO_MERGES,
             true,
             3,

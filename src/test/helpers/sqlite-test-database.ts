@@ -116,7 +116,7 @@ export class SqliteTestDatabase {
         try {
             decoded = await compatibility.read_transaction((tx) => ({
                 metadata: tx.metadata(),
-                entries: tx.scan_entry_metadata().map((metadata) => tx.read_entry(metadata.path) as PersistedCompleteKeyedStateEntry),
+                entries: tx.entry_paths().map((entryPath) => tx.read_entry(entryPath) as PersistedCompleteKeyedStateEntry),
             })) as typeof decoded;
         } catch (error) {
             this.#seedFailure = error;

@@ -560,11 +560,11 @@ test('an .xlsx counts the formulas that use a broken one, on other worksheets to
     );
     await broken.getByRole('button', { name: /^Show \d+ formulas$/ }).click();
     await save_screenshot(page, '15-xlsx-ref-dependents');
-    // The All row and Summary!A1 evaluate to #REF!. ROUND is outside what
-    // Frames calculates, so A2 might show an error; IFERROR catches it.
+    // The All row and Summary!A1 evaluate to #REF!. ROUND is outside what Table
+    // Viewer calculates, so A2 might show an error; IFERROR catches it.
     await expect(broken).toContainText('2 more formulas use their results and will show #REF! too.');
     await expect(broken).toContainText(
-        "Frames can't calculate 1 more formula that uses their results, so it might show an error too.");
+        "Table Viewer can't calculate 1 more formula that uses their results, so it might show an error too.");
     const items = broken.locator('li');
     await expect(items).toHaveCount(7);
     await expect(items.nth(4)).toContainText('Total, row 6 on Data');
@@ -895,7 +895,7 @@ test('an external change conflicts, and both salvage actions resolve it', async 
         'Sheet1 changed on disk after you inserted, deleted, or moved rows or columns.',
         { timeout: 30_000 },
     );
-    await expect(review).toContainText("Frames can't tell where those changes belong in the new version.");
+    await expect(review).toContainText("Table Viewer can't tell where those changes belong in the new version.");
     await expect(review).toContainText('Values typed in 1 new column will be discarded.');
     await save_screenshot(page, '04-conflict-review');
 

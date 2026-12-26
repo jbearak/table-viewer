@@ -152,6 +152,8 @@ export class ZipPackage {
     private readonly eocd_comment: Uint8Array;
     private readonly inflated_entries = new Set<ZipEntry>();
     private inflated_bytes = 0;
+    /** What every part inflates to, as the archive declares it. */
+    readonly inflated_size: number;
     /** Optional discovery must leave room for all ordinary reads, even
      * when large opaque members were never going to be inflated. */
     readonly canReadOptionalParts: boolean;
@@ -159,8 +161,8 @@ export class ZipPackage {
     private constructor(raw: Uint8Array, entries: ZipEntry[], eocd_comment: Uint8Array) {
         this.raw = raw;
         this.entries = entries;
-        this.canReadOptionalParts = entries.reduce((size, entry) => size + entry.uncompressed_size, 0)
-            <= MAX_TOTAL_INFLATED_BYTES;
+        this.inflated_size = entries.reduce((size, entry) => size + entry.uncompressed_size, 0);
+        this.canReadOptionalParts = this.inflated_size <= MAX_TOTAL_INFLATED_BYTES;
         this.eocd_comment = eocd_comment;
         for (const entry of entries) {
             this.by_name.set(entry.name, entry);
@@ -363,6 +365,20 @@ export class ZipPackage {
             this.inflated_bytes += entry.uncompressed_size;
         }
         return content;
+    }
+
+    /**
+     * Whether what `write` gives opens as this package did: every part changed
+     * here can be read back, and optional parts still are. Undecided cases are false.
+     */
+    writes_within_read_limits(): boolean {
+        let total = 0;
+        for (const { removed, replacement, uncompressed_size } of this.entries) {
+            if (removed) continue;
+            if (replacement !== undefined && replacement.length > MAX_INFLATED_ENTRY_BYTES) return false;
+            total += replacement?.length ?? uncompressed_size;
+        }
+        return this.canReadOptionalParts && total <= MAX_TOTAL_INFLATED_BYTES;
     }
 
     /**

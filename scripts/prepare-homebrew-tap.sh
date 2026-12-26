@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prepare a checked-out jbearak/homebrew-table-viewer repository for the
-# current Frames release. The placeholder repository is seeded from the
+# current Table Viewer release. The placeholder repository is seeded from the
 # tracked scaffold; an initialized tap is updated through its own guarded
 # cask updater.
 set -euo pipefail
@@ -60,4 +60,4 @@ fi
 if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   echo "mode=$MODE" >> "$GITHUB_OUTPUT"
 fi
-echo "Prepared Homebrew tap in $MODE mode for Frames $VERSION."
+echo "Prepared Homebrew tap in $MODE mode for Table Viewer $VERSION."

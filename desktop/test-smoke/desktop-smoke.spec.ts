@@ -491,7 +491,7 @@ test('automatic update checking is explained and saved immediately', async () =>
     try {
         await expect(control).toBeChecked();
         await expect(control.locator('xpath=following-sibling::div').locator('.hint'))
-            .toContainText('Checks once when you open Frames');
+            .toContainText('Checks once when you open Table Viewer');
         await control.uncheck();
         await expect.poll(
             () => stored_setting('automaticallyCheckForUpdates'),
@@ -735,14 +735,14 @@ test('the About window shows the app version and its notice links', async () => 
     // `app.name`, which is `table-viewer` in an unpackaged dev run.
     const opened = await app.evaluate(({ BrowserWindow, Menu }) => {
         for (const menu of Menu.getApplicationMenu()?.items ?? []) {
-            const item = menu.submenu?.items.find((entry) => entry.label === 'About Frames');
+            const item = menu.submenu?.items.find((entry) => entry.label === 'About Table Viewer');
             if (!item?.click) continue;
             item.click(item, BrowserWindow.getFocusedWindow() ?? undefined, {});
             return true;
         }
         return false;
     });
-    expect(opened, 'an About Frames menu item exists').toBe(true);
+    expect(opened, 'an About Table Viewer menu item exists').toBe(true);
 
     const about_page = () => app.windows().find((page) => page.url().endsWith('about.html'));
     try {

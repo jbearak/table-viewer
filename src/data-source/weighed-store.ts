@@ -11,6 +11,8 @@ import { SparseRowStoreBuilder, type SheetStore } from './sparse-row-store';
 export function weighed_sheet_store(sheet: StreamingSheet): {
     store: SheetStore;
     estimatedRowBytes: number | undefined;
+    /** See `RowTextWeights.spare_bytes`. */
+    spareTextBytes: number | undefined;
     /** A warning naming rows shown empty because they hold too much text. */
     warning?: string;
 } {
@@ -41,10 +43,12 @@ export function weighed_sheet_store(sheet: StreamingSheet): {
         store = dense.build();
     }
     const withheld = weights.withheld();
+    const estimatedRowBytes = weights.finish(GRID_PAGE_ROWS);
     const named = withheld.slice(0, 3).map((row) => row + 1).join(', ');
     return {
         store,
-        estimatedRowBytes: weights.finish(GRID_PAGE_ROWS),
+        estimatedRowBytes,
+        spareTextBytes: weights.spare_bytes,
         ...(withheld.length === 0 ? {} : {
             warning: withheld.length === 1
                 ? `Sheet "${sheet.name}": row ${named} holds too much text to show and is shown empty.`

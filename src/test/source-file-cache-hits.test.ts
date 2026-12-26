@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import { page_cells } from './helpers/row-page';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -101,7 +102,7 @@ describe.each(formats)('a $ext file changed on disk, asked for again from the ho
                 requestId: request_id, generation: core.generation,
             });
             const data = reply(request_id) as Extract<HostMessage, { type: 'rowData' }>;
-            return { first: data.rows[0]?.[0]?.raw, unavailable: data.unavailable === true };
+            return { first: page_cells(data.rows)[0]?.[0]?.raw, unavailable: data.unavailable === true };
         };
         const histogram = async () => {
             const request_id = `hist-${++seq}`;
