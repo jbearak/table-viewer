@@ -79,11 +79,13 @@ import {
     create_xlsx_formula_write_plan,
     capture_xlsx_append_row_format,
     write_xlsx_workbook_cell_edits,
+    xlsx_append_row_format_reader,
     xlsx_append_style_dependency_fingerprint,
     xlsx_stored_cell_kinds,
     xlsx_stored_cell_reader,
     xlsx_restores_not_writable,
     XlsxStructuralRefusalError,
+    type XlsxAppendRowFormatRequest,
     type XlsxFormulaWritePlan,
 } from './xlsx-package';
 import {
@@ -12274,6 +12276,8 @@ export function attach_viewer(
                         ? sheet.excelFirstRowHeader.sourceRow
                         : undefined,
                     viewer_height,
+                    undefined,
+                    observation.xlsxStructure?.rowElements?.[sheet_index],
                 );
             } catch (error) {
                 await refuse(error instanceof Error
@@ -12670,27 +12674,28 @@ export function attach_viewer(
             const header_source_row = sheet.excelFirstRowHeader?.active === true
                 ? sheet.excelFirstRowHeader.sourceRow
                 : undefined;
+            const appended: XlsxAppendRowFormatRequest = {
+                source_row_count: sheet.sourceRowCount,
+                column_count: sheet.columnCount,
+                header_source_row,
+            };
+            const inserted: XlsxAppendRowFormatRequest = {
+                ...appended,
+                anchor_row,
+                viewer_row_height: anchor_row === null ? undefined : state.rowHeights?.[sheet_index]?.[anchor_row],
+            };
             try {
-                const captured = capture_xlsx_append_row_format(
+                const format_at = xlsx_append_row_format_reader(
                     raw,
                     sheet_index,
-                    sheet.sourceRowCount,
-                    sheet.columnCount,
-                    header_source_row,
-                    anchor_row === null ? undefined : state.rowHeights?.[sheet_index]?.[anchor_row],
-                    anchor_row,
+                    append_style_fingerprint === undefined ? [inserted, appended] : [inserted],
+                    observation.xlsxStructure?.rowElements?.[sheet_index],
                 );
-                format = captured;
+                format = format_at(0);
                 // The band's basis carries the append template's style
                 // fingerprint; an insert records the one an append would, so
                 // a later append on this worksheet extends the same basis.
-                append_style_fingerprint ??= capture_xlsx_append_row_format(
-                    raw,
-                    sheet_index,
-                    sheet.sourceRowCount,
-                    sheet.columnCount,
-                    header_source_row,
-                ).styleFingerprint;
+                append_style_fingerprint ??= format_at(1).styleFingerprint;
             } catch (error) {
                 await refuse(error instanceof Error
                     ? error.message
