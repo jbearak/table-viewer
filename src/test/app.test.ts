@@ -35248,6 +35248,35 @@ describe('the first rows of an .xlsx, shown while the rest is read', () => {
         expect(document.body.textContent).not.toContain('Search stopped');
     });
 
+    it('says nothing matches only once the whole workbook is here, with its formulas calculated', async () => {
+        const [large] = make_meta(['Large']).sheets;
+        const formulas = [1, 1];
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message({ hasFormatting: false, sheets: [large] }, { configuration: { firstRowsOf: 0 }, capabilities: caps }));
+        await dispatch_host_message({ type: 'editCommand', command: 'find' });
+        const input = document.querySelector<HTMLInputElement>('input[aria-label="Find"]')!;
+        const said = () => document.querySelector('.find-bar-status')?.textContent;
+        grid_shell_mock.find.mockReset();
+        grid_shell_mock.find.mockResolvedValue({ kind: 'none' });
+        await act(async () => {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '42');
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        expect(grid_shell_mock.find).toHaveBeenCalledTimes(1);
+        const searching = said();
+        expect(searching).not.toBe('No matches');
+        await dispatch_host_message(refresh_snapshot_message(
+            { hasFormatting: false, sheets: [{ ...large, formulaCells: formulas, formulaDependencies: [], pendingFormulaCells: formulas }] },
+            { generation: 1, sourceGeneration: 1, reason: 'ready', capabilities: caps },
+        ));
+        expect(grid_shell_mock.find).toHaveBeenCalledTimes(1);
+        expect(said()).toBe(searching);
+        const { requestId, sourceGeneration } = sent(post_message, 'requestFormulaCalculation').at(-1) as { requestId: string; sourceGeneration: number };
+        await dispatch_host_message({ type: 'formulaCalculation', requestId, sourceGeneration, results: [{ sheetIndex: 0, row: 1, column: 1, value: '7' }] });
+        expect(grid_shell_mock.find.mock.calls).toEqual([['42', 1, true], ['42', 1, true]]);
+        expect(said()).toBe('No matches');
+    });
+
     it('takes the rows away when the workbook cannot be read', async () => {
         await show_first_rows();
         await dispatch_host_message({ type: 'firstRowsWithdrawn' });

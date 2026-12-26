@@ -3987,6 +3987,8 @@ export function App(): React.JSX.Element {
     }, [formula_graph_key]);
     const source_formulas_ready = source_pending_formula_targets.length === 0
         || source_formula_calculation?.graphKey === formula_graph_key;
+    const source_formulas_ready_ref = useRef(true);
+    source_formulas_ready_ref.current = source_formulas_ready;
     const formula_calculation_sequence_ref = useRef(0);
     const active_formula_calculation_ref = useRef<{
         readonly requestId: string;
@@ -10356,11 +10358,15 @@ export function App(): React.JSX.Element {
     const find_bar_ref = useRef<FindBarHandle>(null);
     // Only the latest search may write the status.
     const find_sequence_ref = useRef(0);
-    const run_find_ref = useRef<(query: string, direction: FindDirection, inclusive: boolean) => void>(() => {});
+    /** A search that found nothing in the first rows of a workbook, to make again once all of it is here. */
+    const [waiting_find, set_waiting_find] = useState<{ readonly sequence: number; readonly run: () => void }>();
+    const run_find_ref = useRef<(query: string, direction: FindDirection, inclusive: boolean, again: boolean) => void>(() => {});
     const run_find = useCallback((
         query: string,
         direction: FindDirection,
         inclusive: boolean,
+        /** Whether it was made before, on the first rows of a workbook. */
+        again = false,
     ) => {
         const sequence = ++find_sequence_ref.current;
         const handle = grid_actions_ref.current;
@@ -10371,11 +10377,18 @@ export function App(): React.JSX.Element {
         }
         set_find_status('searching');
         const on_first_rows = first_rows_of_ref.current !== undefined;
+        const before_formulas = again && !source_formulas_ready_ref.current;
         handle.find(query, direction, inclusive).then((result) => {
             if (find_sequence_ref.current !== sequence) return;
+            const run = () => run_find_ref.current(query, direction, inclusive, true);
             if (result.kind === 'stopped' && on_first_rows && first_rows_of_ref.current === undefined) {
                 // The rest of the workbook, which it was waiting for, ended it.
-                run_find_ref.current(query, direction, inclusive);
+                run();
+                return;
+            }
+            if (result.kind === 'none' ? on_first_rows || before_formulas : result.kind === 'stopped' && before_formulas) {
+                // Formulas the file has no results for show theirs only later.
+                set_waiting_find({ sequence, run });
                 return;
             }
             // A scan that stopped short (rows that would not load, or pages
@@ -10419,6 +10432,11 @@ export function App(): React.JSX.Element {
         find_sequence_ref.current += 1;
         set_find_status('idle');
     }, [active_sheet_index, generation, load_epoch]);
+    useEffect(() => {
+        if (waiting_find === undefined || first_rows_of !== undefined || !source_formulas_ready) return;
+        set_waiting_find(undefined);
+        if (waiting_find.sequence === find_sequence_ref.current) waiting_find.run();
+    }, [first_rows_of, source_formulas_ready, waiting_find]);
     // Capture phase, like the undo listener above: Glide consumes key events on
     // the way up. Stopping the chord here also keeps it from VS Code's workbench.
     // On the desktop the Edit menu's accelerator claims it first and arrives as
