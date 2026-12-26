@@ -130,7 +130,7 @@ export class ParquetFileReads {
             for (const column of columns) {
                 for (const { start, end, step } of this.map.ranges(column, rows)) {
                     // A larger page is read for the reader alone (see `read`).
-                    if (end - start > PARQUET_READ_BYTES || end > this.size || this.holds({ start, end })) continue;
+                    if (end - start > PARQUET_READ_BYTES || end > this.size) continue;
                     (steps[first_step + step] ??= []).push({ start, end, used_at: 0 });
                     bytes += end - start;
                 }
@@ -143,8 +143,9 @@ export class ParquetFileReads {
             page.used_at = used_at;
             used_at += page.end - page.start;
         }
-        needed.sort((a, b) => a.start - b.start);
-        this.planned = joined(needed, bytes <= PARQUET_READ_BYTES ? PARQUET_READ_BYTES : MAX_EARLY_BYTES);
+        // One that is kept counts as well: it can be dropped before it is used, and read again.
+        const missing = needed.filter((page) => !this.holds(page)).sort((a, b) => a.start - b.start);
+        this.planned = joined(missing, bytes <= PARQUET_READ_BYTES ? PARQUET_READ_BYTES : MAX_EARLY_BYTES);
     }
 
     /** Fill `into` from `offset` of the file: what the reader calls for every byte it uses. */

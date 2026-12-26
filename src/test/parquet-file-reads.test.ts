@@ -460,6 +460,27 @@ describe('ParquetFileReads', () => {
             expect(read_runs(of(8, { page: mb, pages: 4 }), 4).bytes).toBe(1);
         });
 
+        it('counts the pages it has, which can be gone before they are used', () => {
+            const [first, second, third, fourth] = [500, 7200, 5250, 5250].map((length, index, all) => {
+                const start = kb * all.slice(0, index).reduce((sum, before) => sum + before, 0);
+                return { start, end: start + kb * length };
+            });
+            const reads = new ParquetFileReads(-1, fourth.end + 64);
+            const read_file = vi.fn((_into: Uint8Array, _offset: number) => {});
+            const use = (pages: readonly { start: number; end: number }[]) => {
+                Object.assign(reads, { read_file, map: { ranges: () => pages.map((page, step) => ({ ...page, step })) } });
+                reads.expect([{ columns: [0], rows: [[0, 1]] }]);
+                for (const { start, end } of pages) reads.read(new Uint8Array(end - start), start);
+            };
+            use([third, fourth]);
+            read_file.mockClear();
+            // The first two are neighbours, but reading both at once drops the two between them.
+            use([first, third, fourth, second]);
+            expect(read_file.mock.calls.map(([into, offset]) => [offset, offset + into.length])).toEqual(
+                [first, second].map(({ start, end }) => [start, end]),
+            );
+        });
+
         it('reads pages that lie together and are used one after another in one trip', () => {
             // Small columns between large ones.
             const mixed = [...of(8, { page: 20 * kb, pages: 1 }), { page: 2 * mb, pages: 12 }];
