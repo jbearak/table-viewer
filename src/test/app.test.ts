@@ -35126,6 +35126,29 @@ describe('the first rows of an .xlsx, shown while the rest is read', () => {
         expect(grid_shell_mock.copy_sheet).not.toHaveBeenCalled();
     });
 
+    it('copies no worksheet of another workbook that takes the place of the one shown', async () => {
+        await show_first_rows();
+        grid_shell_mock.copy_sheet.mockClear();
+        await choose_on_tab('Other', 'Copy sheet');
+        await show_whole({ generation: 2, sourceGeneration: 2, reason: 'fileReload' });
+        await click_sheet_tab('Other');
+        expect(grid_shell_mock.copy_sheet).not.toHaveBeenCalled();
+    });
+
+    it('puts the keys in Find once a worksheet it was opened on is here', async () => {
+        await show_first_rows();
+        await click_sheet_tab('Other');
+        await dispatch_host_message({ type: 'editCommand', command: 'find' });
+        await show_whole();
+        const input = document.querySelector<HTMLInputElement>('input[aria-label="Find"]');
+        expect(input).not.toBeNull();
+        expect(document.activeElement).toBe(input);
+        // Once: later renders leave the focus where the person puts it.
+        input!.blur();
+        await click_sheet_tab('Large');
+        expect(document.activeElement).not.toBe(input);
+    });
+
     it('copies no worksheet asked for before the whole is opened anew', async () => {
         await show_first_rows();
         grid_shell_mock.copy_sheet.mockClear();

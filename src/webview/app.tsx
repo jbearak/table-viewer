@@ -5916,8 +5916,9 @@ export function App(): React.JSX.Element {
                                 snapshot.meta,
                             )
                             : undefined;
-                    // One asked for on a sheet still loading was for the sheet that was there.
-                    if (sheets_moved || snapshot.presentation === 'initial') set_pending_sheet_action(null);
+                    // One asked for on a sheet still loading was for the workbook that was there.
+                    if (snapshot.presentation === 'initial'
+                        || snapshot.sourceGeneration !== source_generation_ref.current) set_pending_sheet_action(null);
                     // The rest of a workbook follows its first rows. The host
                     // stores nothing for those, so the layout chosen on them is
                     // only here, and is sent again below. What was not chosen
@@ -10405,9 +10406,13 @@ export function App(): React.JSX.Element {
         set_find_status('idle');
         grid_focus_ref.current?.focus();
     }, []);
+    const find_focus_served_ref = useRef(0);
+    // After every render: a sheet still loading has no bar to focus yet.
     useEffect(() => {
-        if (find_focus_request > 0) find_bar_ref.current?.focus_and_select();
-    }, [find_focus_request]);
+        if (find_focus_request === find_focus_served_ref.current || find_bar_ref.current === null) return;
+        find_focus_served_ref.current = find_focus_request;
+        find_bar_ref.current.focus_and_select();
+    });
     // A remount (sheet switch, reload, transform) ends any running scan; the
     // query stays, the status clears.
     useEffect(() => {
