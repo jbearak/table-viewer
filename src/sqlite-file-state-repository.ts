@@ -303,8 +303,7 @@ const ENTRY_METADATA_COLUMNS = `e.path, e.state_revision, e.has_pending_edits,
     e.projection_revision, e.physical_digest, e.recency_order, e.updated_at_ms,
     e.touched_at_ms, e.recovery_entry_id, e.recovery_record_id,
     e.copy_id, e.copy_source_path, e.copy_source_revision,
-    e.copy_source_revision >= (SELECT next_revision FROM state_meta WHERE singleton = 1)
-        AS copy_revision_out_of_range,
+    e.copy_source_revision >= e.state_revision AS copy_revision_out_of_range,
     (SELECT count(*) FROM authority_stages s WHERE s.entry_path = e.path)
         AS authority_stage_count,
     (SELECT min(s.created_at_ms) FROM authority_stages s WHERE s.entry_path = e.path)
@@ -481,7 +480,7 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
 
     read_authority_stages(path: string): readonly PersistedAuthorityStageRecord[] {
         // A stage expects what its entry held at the time, and both only count up.
-        // The store's next revision would be no limit: other files' writes raise it.
+        // The store's next revision is no limit, as other files' writes raise it.
         const rows = this.#tx.prepare(`SELECT stage_id, kind, ordinal, expected_state_revision,
             expected_commit_sequence, next_state_json, physical_digest, created_at_ms,
             EXISTS (SELECT 1 FROM entries WHERE path = entry_path
@@ -926,8 +925,7 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
             // The index can be damaged on its own.
             if (typeof path !== 'string') continue;
             try {
-                if (this.#possible_draft(path)) this.read_entry(path);
-                else this.read_authority_stages(path);
+                this.read_entry(path);
             } catch (error) {
                 if (row_damage(error)) continue;
                 throw error;

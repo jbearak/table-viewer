@@ -220,8 +220,7 @@ it('keeps retention and copying independent of damaged views', async () => {
     await expect(opened.store.copy_entry_if_absent!(file, '/copy.csv', 'from')).rejects.toMatchObject({ category: 'malformed-state' });
     await expect(opened.store.copy_entry_if_absent!('/other.csv', file, 'to')).rejects.toMatchObject({ category: 'malformed-state' });
     peer.prepare('UPDATE entries SET updated_at_ms = 9223372036854775807 WHERE path = ?').run(file);
-    peer.prepare(`INSERT INTO authority_stages VALUES
-        (?, 'old', 'physical', 0, 1, 5, NULL, NULL, 0)`).run(file);
+    peer.exec("INSERT INTO authority_stages VALUES ('/other.csv', 'old', 'physical', 0, 1, 0, NULL, NULL, 0)");
     await opened.store.cleanup_authority_transactions('/other.csv');
     expect(peer.prepare('SELECT count(*) AS n FROM authority_stages').get()?.n).toBe(0);
     await opened.close();
@@ -268,6 +267,10 @@ it.each([
         set_stage("next_state_json = '{'");
         peer.prepare('UPDATE entries SET state_json = ? WHERE path = ?').run(damage, file);
     }],
+    ['nothing, but on an unreadable view', () =>
+        peer.prepare('UPDATE entries SET state_json = ? WHERE path = ?').run(damage, file)],
+    ['nothing, but on a copy newer than itself', () => peer.prepare(`UPDATE entries SET copy_id = 'copy',
+        copy_source_path = '/other.csv', copy_source_revision = state_revision WHERE path = ?`).run(file)],
     ['nothing, but on unreadable edits', () => peer.prepare(`UPDATE entries SET has_pending_edits = 1,
         state_json = '{"pendingEdits":{}}' WHERE path = ?`).run(file)],
 ])('keeps unsaved edits in a stale stage until confirmed (%s)', async (_, damage_stage) => {
