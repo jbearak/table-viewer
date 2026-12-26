@@ -75,7 +75,7 @@ function memory_source(rows: (RenderedCell | null)[][], sheet: object = {}, extr
 }
 
 describe('text_fold', () => {
-    it('folds every character as toLocaleLowerCase does in the locale, but Latin-1 text and the Turkish i', () => {
+    it('folds every character as toLocaleLowerCase does in the locale, but Latin-1 text and an i', () => {
         // Apart, and in the contexts Unicode lower-cases differently.
         const characters = Array.from({ length: 0x110000 }, (_, code) => code)
             .filter((code) => code < 0xd800 || code > 0xdfff);
@@ -90,9 +90,12 @@ describe('text_fold', () => {
             [...letters].flatMap((first) => [...letters].map((second) => first + second)),
         );
         expect(locales.length).toBeGreaterThan(100);
-        // In Turkish and Azeri every i is one letter, whichever of the two ways V8 lower-cases it.
-        const one_i = (folded: string, locale: string) =>
-            (/^(tr|az)\b/.test(locale) ? folded.replace(/[ıi]\u0307?/g, 'i') : folded);
+        // In the three languages an i is one letter, whichever of the two ways V8 lower-cases it.
+        const one_i = (folded: string, locale: string) => {
+            if (/^(tr|az)\b/.test(locale)) return folded.replace(/[ıi]\u0307?/g, 'i');
+            if (!/^lt\b/.test(locale)) return folded;
+            return folded.replace(/[ìíĩ]/g, (i) => i.normalize('NFD')).replace(/([ijį])\u0307+/g, '$1');
+        };
         for (const locale of [...locales, 'tr-TR', 'az-Latn-AZ', 'lt-LT', 'en-US-u-nu-latn']) {
             expect(text_fold(locale)(contexts), locale).toBe(one_i(contexts.toLocaleLowerCase(locale), locale));
         }
@@ -101,13 +104,14 @@ describe('text_fold', () => {
         }
         const latin_1 = String.fromCharCode(...Array.from({ length: 256 }, (_, code) => code));
         for (const locale of ['en-US', 'tr', 'az', 'lt']) {
-            expect(text_fold(locale)(latin_1)).toBe(latin_1.toLowerCase());
+            expect(text_fold(locale)(latin_1)).toBe(one_i(latin_1.toLowerCase(), locale));
         }
-        for (const [query, text] of [
-            ['istanbul', 'ISTANBUL'], ['istanbul', 'İSTANBUL'], ['ısparta', 'ISPARTA'], ['isparta', 'ISPARTA'],
-            ['ışık', 'IŞIK'], ['İ', 'i'], ['I\u0307', 'İ'],
+        for (const [locale, query, text] of [
+            ['tr', 'istanbul', 'ISTANBUL'], ['tr', 'istanbul', 'İSTANBUL'], ['tr', 'ısparta', 'ISPARTA'],
+            ['tr', 'isparta', 'ISPARTA'], ['tr', 'ışık', 'IŞIK'], ['tr', 'İ', 'i'], ['tr', 'I\u0307', 'İ'],
+            ['lt', 'ti', 'MARTÍNEZ'], ['lt', 'tí', 'MARTÍNEZ'], ['lt', 'ti\u0307\u0301', 'MARTÍNEZ'],
         ] as const) {
-            expect(find_matcher(query, 'tr')!(text), `${query} in ${text}`).toBe(true);
+            expect(find_matcher(query, locale)!(text), `${query} in ${text}`).toBe(true);
         }
     });
 });

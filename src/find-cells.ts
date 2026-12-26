@@ -16,7 +16,12 @@ import {
     type RenderedCell,
     type SheetMeta,
 } from './data-source/interface';
-import { MAX_ROW_TEXT_BYTES, rendered_cell_weight, TextUnitMemo } from './data-source/row-text-weight';
+import {
+    MAX_ROW_TEXT_BYTES,
+    rendered_cell_weight,
+    rows_with_own_text,
+    TextUnitMemo,
+} from './data-source/row-text-weight';
 import { is_source_file_changed, SourceFileChangedError } from './data-source/source-file';
 import type { TextScreen } from './data-source/text-screen';
 import { persisted_displayed_text } from './displayed-cell-text';
@@ -252,7 +257,8 @@ class CellSearch {
         this.cells.push({
             ...position,
             ...(row.withheld === 'absent' ? {} : { sourceRow: row.source_row }),
-            cell,
+            // Its text can be a slice of all that was read with it, and keep it until the answer is posted.
+            cell: rows_with_own_text([[cell]])[0]![0]!,
         });
         this.bytes += rendered_cell_weight(cell, this.memo);
         return this.cells.length >= MAX_FOUND_CELLS || this.bytes >= MAX_FOUND_BYTES;

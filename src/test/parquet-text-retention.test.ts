@@ -2,6 +2,7 @@ import * as v8 from 'node:v8';
 import * as vm from 'node:vm';
 import { describe, expect, it } from 'vitest';
 import { writeParquet } from 'dta-parser-1.1';
+import { CsvDataSource } from '../data-source/csv-source';
 import { ParquetDataSource } from '../data-source/parquet-source';
 import { page_rows_for_row_bytes } from '../data-source/row-text-weight';
 import { find_cells } from '../find-cells';
@@ -72,6 +73,22 @@ describe('a Parquet sheet paged down for heavy rows', () => {
         expect(kept.length).toBeGreaterThan(5);
         // All of the text is 30 MB; one read, of 200 rows at most, is 10.
         expect(Math.max(...kept) - kept[0]!).toBeLessThan(15_000_000);
+    });
+
+    it('answers a search of changed cells without the text of the rows they are in', async () => {
+        const count = 600;
+        const row = Buffer.from(`first-column-text,needle,${'x'.repeat(50_000)}\n`);
+        const source = new CsvDataSource(Buffer.alloc(count * row.length).fill(row), ',', count);
+        const before = used();
+        const answer = await find_cells(source, undefined, {
+            sheetIndex: 0, query: 'zz', locale: 'en-US', formatted: true, columns: [0, 1, 2], rowRuns: [0, 0, count],
+            // The first cell of every row has an unsaved edit.
+            changed: [0, 0, count - 1], pageRows: 20,
+            from: { row: 0, column: 0 }, to: { row: count - 1, column: 2 }, direction: 1,
+        }, () => false);
+        expect(answer!.cells).toHaveLength(count);
+        expect(used() - before).toBeLessThan(3_000_000);
+        source.close();
     });
 
     it('gives a one-row page that raises the row weight cells of their own, before any floor is set', async () => {

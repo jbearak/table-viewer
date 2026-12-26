@@ -62,7 +62,8 @@ searches the view, not the file:
   `displayed_text`, so it does not match.
 - **Comparison**: case-insensitive substring, folding both sides as
   `toLocaleLowerCase()` does in the window's locale, except that `I`, `İ`, `ı`
-  and `i` are one letter in Turkish and Azeri (`src/text-fold.ts`). No other
+  and `i` are one letter in Turkish and Azeri, and that in Lithuanian an accented
+  `i` matches with and without a dot (`src/text-fold.ts`). No other
   normalization. An empty query matches nothing and clears the status.
 - **Merged cells**: only the anchor cell carries text; selecting it selects the
   whole merged block (`select_active_display_cell` already snaps).
