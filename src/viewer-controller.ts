@@ -11585,10 +11585,11 @@ export function attach_viewer(
         if (read === undefined) return;
         if (!force && read.source.file_changed?.() !== true) {
             try {
-                const stat = await host.fs.stat(uri);
-                if (`${stat.mtime}:${stat.size}` === read.observation.fingerprint) return await read.done;
+                // Which file it is, too: a link can name another of the same size and time.
+                await assert_file_revision(uri.fsPath, read.observation.fileRevision!, file_format.id);
+                return await read.done;
             } catch {
-                // Gone, or not to be reached: the refresh says so.
+                // Another, gone, or not to be reached: the refresh says so.
             }
         }
         if (digest_read === read) digest_read = undefined;

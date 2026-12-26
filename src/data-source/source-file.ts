@@ -22,6 +22,8 @@ const fstat = promisify(fs.fstat);
 interface Drive {
     /** When one of them last read, or looked at, its file. */
     last_read: number;
+    /** When it last answered a look at any file on it (see `drive_answered`). */
+    last_answer: number;
     /** The digest being read, then those waiting for it: one at a time. */
     readonly digests: object[];
 }
@@ -29,8 +31,14 @@ const drives = new Map<number, Drive>();
 
 function drive_of(device: number): Drive {
     let drive = drives.get(device);
-    if (drive === undefined) drives.set(device, drive = { last_read: 0, digests: [] });
+    if (drive === undefined) drives.set(device, drive = { last_read: 0, last_answer: 0, digests: [] });
     return drive;
+}
+
+/** To be called when the drive `device` told of a file, for a digest whose read it may have lost. */
+export function drive_answered(device: number): void {
+    const drive = drives.get(device);
+    if (drive !== undefined) drive.last_answer = performance.now();
 }
 
 /** A file-backed source, with what was observed of its file when it opened. */
@@ -284,10 +292,11 @@ export class SourceFile {
 
     /**
      * The answer of `call`, which uses the descriptor. Throws when the call is
-     * lost: still out after `LOST_CALL_MS` on a drive that answered a read of
-     * rows since, so that the digest ends and the next gets its turn. On a
-     * drive that answers nothing it keeps its turn: another digest's call
-     * would only hold one more of the few threads the process has for files.
+     * lost: still out after `LOST_CALL_MS` on a drive that answered others
+     * since, a read of rows or a look at a file for its watcher, so that the
+     * digest ends and the next gets its turn. On a drive that answers nothing
+     * it keeps its turn: another digest's call would only hold one more of the
+     * few threads the process has for files.
      */
     private async unless_lost<T>(fd: number, call: () => Promise<T>): Promise<T> {
         const made_at = performance.now();
@@ -302,7 +311,7 @@ export class SourceFile {
             watch = setInterval(() => {
                 if (
                     performance.now() - made_at < LOST_CALL_MS
-                    || this.drive.last_read - made_at < ANSWERS_OTHERS_MS
+                    || Math.max(this.drive.last_read, this.drive.last_answer) - made_at < ANSWERS_OTHERS_MS
                 ) return;
                 reject(new Error(`A read of the ${this.format} file never came back.`));
             }, QUIET_MS);

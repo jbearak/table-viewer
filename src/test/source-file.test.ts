@@ -4,6 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { is_source_file_changed, open_file_source, type SourceFile } from '../data-source/source-file';
+import { FileStampPoll } from '../file-stamp-poll';
 
 /** Every asynchronous read of a file (a digest's), which `hold` can keep from ending. */
 const io = vi.hoisted(() => ({
@@ -256,7 +257,7 @@ describe('a digest read behind the rows', () => {
         await vi.waitFor(() => expect(io.closed).toContain(a.fd), { timeout: 5_000 });
     });
 
-    it('gives up a read that never comes back once the drive answers others, and only then', async () => {
+    it.each(['a read of rows', 'the watcher of a file'])('gives up a read that never comes back once the drive answers %s, and only then', async (other) => {
         const [a, b] = [await open('a', content(1)), await open('b', content(2))];
         // The clock and what watches a read by it are the test's; the waits for the drive are not.
         vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
@@ -279,7 +280,8 @@ describe('a digest read behind the rows', () => {
         expect(settled).toBe(false);
         expect(io.reads).toHaveLength(1);
 
-        read_rows(b.file);
+        if (other === 'a read of rows') read_rows(b.file);
+        else new FileStampPoll(b.path, () => {}).dispose();
         await vi.advanceTimersByTimeAsync(1_000);
         expect(settled).toBe(true);
         expect(await first).toBeInstanceOf(Error);

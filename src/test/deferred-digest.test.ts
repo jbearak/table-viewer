@@ -572,6 +572,22 @@ describe('a file that changes while its digest is read', () => {
         expect(held[0]!.cancelled()).toBe(true);
     });
 
+    it('is loaded again at once when a link to it names another of the same size and time', async () => {
+        const held = hold_digests();
+        const [old, next] = [new_file(first), new_file(second)];
+        for (const file of [old, next]) fs.utimesSync(file, 1_000, 1_000);
+        const link = `${old}.link.dta`;
+        fs.symlinkSync(old, link);
+        const viewer = await open(link, await new_store());
+        fs.unlinkSync(link);
+        fs.symlinkSync(next, link);
+        await viewer.fire();
+        await vi.waitFor(() => expect(viewer.latest().sourceGeneration).toBe(2), { timeout: 10_000 });
+        expect(held[0]!.cancelled()).toBe(true);
+        await viewer.applied();
+        expect(await viewer.id_of_row(0)).toBe('1000000');
+    });
+
     it('says so when it cannot be loaded again', async () => {
         const held = hold_digests();
         const error = vi.spyOn(vscode_mock.window, 'showErrorMessage');
