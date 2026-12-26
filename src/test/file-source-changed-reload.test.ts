@@ -1,4 +1,6 @@
 import * as fs from 'node:fs';
+import { pack_row_page } from '../row-page-codec';
+import { page_cells } from './helpers/row-page';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -93,7 +95,7 @@ describe('a file-backed source whose file changed under it', () => {
             await vi.waitFor(() => expect(row_data(panel, request_id)).toBeDefined());
             const reply = row_data(panel, request_id)!;
             return {
-                rows: reply.rows.map((row) => row.map((cell) => cell?.raw)),
+                rows: page_cells(reply.rows).map((row) => row.map((cell) => cell?.raw)),
                 unavailable: reply.unavailable === true,
             };
         };
@@ -236,7 +238,7 @@ describe('a file-backed source whose file changed under it', () => {
                 type: 'requestRows', sheetIndex: 0, startRow: 2500, count: 2,
                 requestId: 'touched', generation: first.generation,
             });
-            expect(row_data(panel, 'touched')).toMatchObject({ rows: [], unavailable: true });
+            expect(row_data(panel, 'touched')).toMatchObject({ rows: pack_row_page([]), unavailable: true });
             await vi.waitFor(() => expect(snapshots(panel)).toHaveLength(2));
             const reloaded = snapshots(panel)[1];
             await panel.__receive({ type: 'snapshotApplied', identity: reloaded.identity, disposition: 'applied' });
@@ -245,7 +247,7 @@ describe('a file-backed source whose file changed under it', () => {
                 requestId: 'reloaded', generation: reloaded.generation,
             });
             await vi.waitFor(() => expect(row_data(panel, 'reloaded')).toBeDefined());
-            expect(row_data(panel, 'reloaded')!.rows.map((row) => row[0]?.raw)).toEqual(['2500', '2501']);
+            expect(page_cells(row_data(panel, 'reloaded')!.rows).map((row) => row[0]?.raw)).toEqual(['2500', '2501']);
             expect(warning).not.toHaveBeenCalled();
             expect(read_file).not.toHaveBeenCalled();
         } finally {

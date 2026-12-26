@@ -23,7 +23,7 @@ const rc = (raw: string, bold = false, italic = false): RenderedCell => ({
 const row: (RenderedCell | null)[] = [rc('A', true), rc('B'), rc('C', false, true)];
 
 const cell = (col: number, show_formatting = true, soft_wrap = false) =>
-    build_grid_cell(col, row, show_formatting, undefined, undefined, soft_wrap);
+    build_grid_cell(row[col], show_formatting, undefined, undefined, soft_wrap);
 
 describe('font_style', () => {
     it('is undefined when neither bold nor italic', () => {
@@ -57,13 +57,13 @@ describe('build_grid_cell — plain cells', () => {
     });
 
     it('renders a null / out-of-range cell as blank text', () => {
-        const c = build_grid_cell(5, row, true);
+        const c = build_grid_cell(row[5], true);
         expect(c.kind).toBe(GridCellKind.Text);
         expect((c as { data: string }).data).toBe('');
     });
 
     it('renders an unloaded row (undefined cells) as blank text', () => {
-        const c = build_grid_cell(0, undefined, true);
+        const c = build_grid_cell(undefined, true);
         expect(c.kind).toBe(GridCellKind.Text);
         expect((c as { data: string }).data).toBe('');
         expect((c as { allowOverlay: boolean }).allowOverlay).toBe(false);
@@ -72,19 +72,19 @@ describe('build_grid_cell — plain cells', () => {
     it('reuses one shared blank cell when there is no content and no overlay', () => {
         // getCellContent runs per visible cell per draw; the no-overlay blank
         // must not allocate.
-        expect(build_grid_cell(0, undefined, true))
-            .toBe(build_grid_cell(5, row, false));
+        expect(build_grid_cell(undefined, true))
+            .toBe(build_grid_cell(row[5], false));
     });
 
     it('still synthesizes a distinct cell for a blank with an overlay', () => {
-        const a = build_grid_cell(0, undefined, true, { editable: true });
+        const a = build_grid_cell(undefined, true, { editable: true });
         expect((a as { allowOverlay: boolean }).allowOverlay).toBe(true);
-        expect(a).not.toBe(build_grid_cell(0, undefined, true, { editable: true }));
+        expect(a).not.toBe(build_grid_cell(undefined, true, { editable: true }));
     });
 
     it('wraps multiline content', () => {
         const note = 'First paragraph.\n\nSecond paragraph.\nFinal line.';
-        const c = build_grid_cell(0, [rc(note)], true);
+        const c = build_grid_cell(rc(note), true);
         expect(c).toMatchObject({
             data: note,
             displayData: note,
@@ -109,7 +109,7 @@ describe('build_grid_cell — plain cells', () => {
         // text is canonicalized to LF at this boundary; `data` keeps the source
         // bytes so edits and copies do not silently rewrite the value.
         for (const raw of ['a\r\nb', 'a\rb']) {
-            const c = build_grid_cell(0, [rc(raw)], true);
+            const c = build_grid_cell(rc(raw), true);
             expect(c).toMatchObject({
                 data: raw,
                 displayData: 'a\nb',
@@ -119,7 +119,7 @@ describe('build_grid_cell — plain cells', () => {
     });
 
     it('normalizes a dirty overlay value for display without touching data', () => {
-        const c = build_grid_cell(0, [rc('x')], true, { dirty_value: 'a\rb' });
+        const c = build_grid_cell(rc('x'), true, { dirty_value: 'a\rb' });
         expect(c).toMatchObject({
             data: 'a\rb',
             displayData: 'a\nb',
@@ -134,7 +134,7 @@ describe('build_grid_cell — formatting toggle (raw vs formatted)', () => {
     const num: RenderedCell = { raw: '3.14159', formatted: '3.14', bold: false, italic: false };
     const num_rows: (RenderedCell | null)[] = [num];
     const num_cell = (show_formatting: boolean) =>
-        build_grid_cell(0, num_rows, show_formatting);
+        build_grid_cell(num_rows[0], show_formatting);
 
     it('displays the formatted value when show_formatting is on', () => {
         const c = num_cell(true);
@@ -156,9 +156,9 @@ describe('build_grid_cell — edit overlay (CSV edit mode)', () => {
     const plain_rows: (RenderedCell | null)[] = [rc('A', true), rc('B'), null];
     const ecell = (
         col: number,
-        overlay: Parameters<typeof build_grid_cell>[3],
+        overlay: Parameters<typeof build_grid_cell>[2],
         show_formatting = true,
-    ) => build_grid_cell(col, plain_rows, show_formatting, overlay);
+    ) => build_grid_cell(plain_rows[col], show_formatting, overlay);
 
     it('makes the cell editable when overlay.editable is set', () => {
         const c = ecell(1, { editable: true });
@@ -170,7 +170,7 @@ describe('build_grid_cell — edit overlay (CSV edit mode)', () => {
             ...rc('58.5'),
             formula: '=E5*F5',
         } as RenderedCell & { formula: string };
-        const c = build_grid_cell(0, [formula_cell], true, { editable: true });
+        const c = build_grid_cell(formula_cell, true, { editable: true });
 
         expect(c).toMatchObject({
             data: '=E5*F5',
@@ -187,11 +187,11 @@ describe('build_grid_cell — edit overlay (CSV edit mode)', () => {
             formulaResultPending: true,
         } as RenderedCell;
 
-        expect(build_grid_cell(0, [formula_cell], true)).toMatchObject({
+        expect(build_grid_cell(formula_cell, true)).toMatchObject({
             data: '=A1*2',
             displayData: '??',
         });
-        expect(build_grid_cell(0, [formula_cell], false, { editable: true }))
+        expect(build_grid_cell(formula_cell, false, { editable: true }))
             .toMatchObject({
                 data: '=A1*2',
                 displayData: '??',
@@ -206,7 +206,7 @@ describe('build_grid_cell — edit overlay (CSV edit mode)', () => {
             rawType: 'number',
             formula: '=E5*F5',
         };
-        const c = build_grid_cell(0, [formula_cell], true, {
+        const c = build_grid_cell(formula_cell, true, {
             editable: true,
             dirty_value: '=E5*F5+1',
             edit_value: '=E5*F5+1',
@@ -228,7 +228,7 @@ describe('build_grid_cell — edit overlay (CSV edit mode)', () => {
     });
 
     it('shows an unknown result after changing a literal cell to a formula', () => {
-        const c = build_grid_cell(0, [rc('12')], true, {
+        const c = build_grid_cell(rc('12'), true, {
             editable: true,
             dirty_value: '=A1*2',
             edit_value: '=A1*2',
@@ -250,26 +250,26 @@ describe('build_grid_cell — edit overlay (CSV edit mode)', () => {
             rawType: 'number',
             formula: '=A1*2',
         };
-        const calculated = build_grid_cell(0, [formula_cell], true, {
+        const calculated = build_grid_cell(formula_cell, true, {
             dirty_value: '=A1*3',
             formula_result: '$6.00',
         }) as unknown as { data: { lines: Array<Array<{ text: string }>> } };
         expect(calculated.data.lines.flat().map((part) => part.text).join(''))
             .toBe('$4.00 → $6.00');
 
-        const unsupported = build_grid_cell(0, [formula_cell], false, {
+        const unsupported = build_grid_cell(formula_cell, false, {
             formula_result: '?? (unsupported function)',
         }) as unknown as { data: { lines: Array<Array<{ text: string }>> } };
         expect(unsupported.data.lines.flat().map((part) => part.text).join(''))
             .toBe('4 → ?? (unsupported function)');
 
-        const reopened = build_grid_cell(0, [{
+        const reopened = build_grid_cell({
             ...formula_cell,
             raw: '=MEDIAN(A1:A2)',
             formatted: '??',
             formula: '=MEDIAN(A1:A2)',
             formulaResultPending: true,
-        }], false, {
+        }, false, {
             formula_result: '?? (unsupported function)',
         }) as unknown as { data: { lines: Array<Array<{ text: string }>> } };
         expect(reopened.data.lines.flat().map((part) => part.text).join(''))
@@ -287,7 +287,7 @@ describe('build_grid_cell — edit overlay (CSV edit mode)', () => {
             formula: '=E5*F5',
             formulaResultPending: true,
         };
-        const c = build_grid_cell(0, [uncached], true, {
+        const c = build_grid_cell(uncached, true, {
             formula_result: '$166.50',
         }) as unknown as { data: { lines: unknown[] }; copyData: string };
         expect(c.data.lines).toEqual([[
@@ -297,7 +297,7 @@ describe('build_grid_cell — edit overlay (CSV edit mode)', () => {
     });
 
     it('stays read-only (allowOverlay false) with no overlay', () => {
-        const c = build_grid_cell(1, plain_rows, true);
+        const c = build_grid_cell(plain_rows[1], true);
         expect((c as { allowOverlay: boolean }).allowOverlay).toBe(false);
     });
 
@@ -377,7 +377,7 @@ describe('build_grid_cell — edit overlay (CSV edit mode)', () => {
     it('leaves a no-overlay read-only cell shape untouched', () => {
         // A read-only sheet passes no overlay at all; the conditional spread must
         // keep its cell shape (and every snapshot of it) exactly as before.
-        const c = build_grid_cell(1, plain_rows, true);
+        const c = build_grid_cell(plain_rows[1], true);
         expect('readonly' in c).toBe(false);
     });
 
@@ -466,8 +466,8 @@ describe('build_grid_cell — rich cells', () => {
         rc('plain'),
     ];
 
-    const rich = (col: number, show_formatting = true, overlay?: Parameters<typeof build_grid_cell>[3]) =>
-        build_grid_cell(col, rich_row, show_formatting, overlay);
+    const rich = (col: number, show_formatting = true, overlay?: Parameters<typeof build_grid_cell>[2]) =>
+        build_grid_cell(rich_row[col], show_formatting, overlay);
 
     it('emits a Custom cell for run-styled, linked, and underlined cells', () => {
         for (const col of [0, 1, 2]) {
@@ -488,7 +488,7 @@ describe('build_grid_cell — rich cells', () => {
     it('updates rich wrapping when the same cached source row becomes tall', () => {
         type RichResult = { data: { allow_wrapping?: true } };
         const cell_for_height = (tall: boolean): RichResult => build_grid_cell(
-            0, rich_row, true, undefined, 13, tall,
+            rich_row[0], true, undefined, 13, tall,
         ) as unknown as RichResult;
         const short = cell_for_height(false);
         const tall = cell_for_height(true);
@@ -503,7 +503,7 @@ describe('build_grid_cell — rich cells', () => {
 
     it('wraps a Formatting-off hyperlink when its row is tall', () => {
         const linked = build_grid_cell(
-            1, rich_row, false, undefined, 13, true,
+            rich_row[1], false, undefined, 13, true,
         ) as unknown as { data: { allow_wrapping?: true } };
         expect(linked.data.allow_wrapping).toBe(true);
     });
@@ -523,7 +523,7 @@ describe('build_grid_cell — rich cells', () => {
                 ],
             },
         };
-        const c = build_grid_cell(0, [information_note], true) as unknown as {
+        const c = build_grid_cell(information_note, true) as unknown as {
             data: { allow_wrapping?: true; wraps_on_break?: true; lines: unknown[] };
         };
         expect(c.data.allow_wrapping).toBe(true);
@@ -532,8 +532,7 @@ describe('build_grid_cell — rich cells', () => {
         expect(c.data.lines).toHaveLength(3);
 
         const formatting_off = build_grid_cell(
-            0,
-            [information_note],
+            information_note,
             false,
         ) as unknown as {
             kind: unknown;
@@ -608,7 +607,7 @@ describe('build_grid_cell — rich cells', () => {
 
     it('promotes a blank cell to rich rendering after a Markdown edit', () => {
         const blank_row: (RenderedCell | null)[] = [null];
-        const dirty = build_grid_cell(0, blank_row, true, {
+        const dirty = build_grid_cell(blank_row[0], true, {
             editable: true,
             dirty_value: 'new',
             edit_value: '**new**',
@@ -659,14 +658,14 @@ describe('build_grid_cell — rich cells, code-review regressions', () => {
     }];
 
     it('displays the formatted value on a rich cell without source runs', () => {
-        const c = build_grid_cell(0, linked_date, true) as unknown as {
+        const c = build_grid_cell(linked_date[0], true) as unknown as {
             data: { lines: { text: string }[][] };
         };
         expect(c.data.lines).toEqual([[{ text: '7/16/2023' }]]);
     });
 
     it('keeps the link presentation when formatting is off (raw text, plain runs)', () => {
-        const c = build_grid_cell(0, linked_date, false) as unknown as {
+        const c = build_grid_cell(linked_date[0], false) as unknown as {
             kind: unknown;
             data: { lines: { text: string }[][]; hyperlink?: unknown };
         };
@@ -683,17 +682,17 @@ describe('build_grid_cell — rich cells, code-review regressions', () => {
             italic: false,
             richText: { runs: [{ text: 'a' }, { text: 'b', style: { bold: true } }] },
         }];
-        const c = build_grid_cell(0, styled, false);
+        const c = build_grid_cell(styled[0], false);
         expect(c.kind).toBe(GridCellKind.Text);
     });
 
     it('sets the pointer cursor only while the open modifier is held over a link', () => {
         // Bare hover: plain click selects, so no pointer.
-        const bare = build_grid_cell(0, linked_date, true) as { cursor?: string };
+        const bare = build_grid_cell(linked_date[0], true) as { cursor?: string };
         expect(bare.cursor).toBeUndefined();
         // Ctrl/Cmd held: the open gesture is live.
         const held = build_grid_cell(
-            0, linked_date, true, undefined, undefined, false, true,
+            linked_date[0], true, undefined, undefined, false, true,
         ) as { cursor?: string };
         expect(held.cursor).toBe('pointer');
         // The modifier over an unlinked rich cell changes nothing.
@@ -701,7 +700,7 @@ describe('build_grid_cell — rich cells, code-review regressions', () => {
             raw: 'u', formatted: 'u', bold: false, italic: false, underline: true,
         }];
         expect((build_grid_cell(
-            0, unlinked, true, undefined, undefined, false, true,
+            unlinked[0], true, undefined, undefined, false, true,
         ) as { cursor?: string }).cursor).toBeUndefined();
     });
 
@@ -713,9 +712,9 @@ describe('build_grid_cell — rich cells, code-review regressions', () => {
             italic: false,
             underline: true,
         }];
-        const c = build_grid_cell(0, rtl_row, true) as unknown as { data: { rtl?: true } };
+        const c = build_grid_cell(rtl_row[0], true) as unknown as { data: { rtl?: true } };
         expect(c.data.rtl).toBe(true);
-        const ltr = build_grid_cell(0, linked_date, true) as unknown as { data: { rtl?: true } };
+        const ltr = build_grid_cell(linked_date[0], true) as unknown as { data: { rtl?: true } };
         expect(ltr.data.rtl).toBeUndefined();
     });
 });
@@ -728,8 +727,7 @@ describe('build_grid_cell — diff overlay (Diff toggle)', () => {
         dirty_value: string,
         show_formatting = true,
     ) => build_grid_cell(
-        0,
-        [c],
+        c,
         show_formatting,
         { diff_base, dirty_value, editable: true },
         undefined,
@@ -802,8 +800,7 @@ describe('build_grid_cell — diff overlay (Diff toggle)', () => {
 
     it('outranks a markdown edit\'s rich runs', () => {
         const c = build_grid_cell(
-            0,
-            [rc('x')],
+            rc('x'),
             true,
             {
                 diff_base: 'x',
@@ -840,8 +837,7 @@ describe('build_grid_cell — diff overlay (Diff toggle)', () => {
 
     it('diffs the cell\'s own text when compare supplies diff_base alone', () => {
         const c = build_grid_cell(
-            0,
-            [rc('7')],
+            rc('7'),
             true,
             { diff_base: '3' },
             undefined,
@@ -870,7 +866,7 @@ describe('build_grid_cell — diff overlay (Diff toggle)', () => {
             rawType: 'number',
         };
         const formatted = build_grid_cell(
-            0, [labeled], true, { diff_base: 'Yes' },
+            labeled, true, { diff_base: 'Yes' },
             undefined, false, false, colors,
         ) as unknown as { data: { lines: unknown[] } };
         expect(formatted.data.lines).toEqual([[
@@ -880,7 +876,7 @@ describe('build_grid_cell — diff overlay (Diff toggle)', () => {
         ]]);
 
         const raw = build_grid_cell(
-            0, [labeled], false, { diff_base: '1' },
+            labeled, false, { diff_base: '1' },
             undefined, false, false, colors,
         ) as unknown as { data: { lines: unknown[] } };
         expect(raw.data.lines).toEqual([[
@@ -892,8 +888,7 @@ describe('build_grid_cell — diff overlay (Diff toggle)', () => {
 
     it('strikes a compare-deleted cell whole and copies its own text', () => {
         const c = build_grid_cell(
-            0,
-            [rc('gone')],
+            rc('gone'),
             true,
             { compare_deleted: true },
             undefined,
@@ -913,13 +908,13 @@ describe('build_grid_cell — diff overlay (Diff toggle)', () => {
     it('caches a compare diff cell across repaints (same inputs, same object)', () => {
         const shared = rc('7');
         const first = build_grid_cell(
-            0, [shared], true, { diff_base: '3' }, undefined, false, false, colors);
+            shared, true, { diff_base: '3' }, undefined, false, false, colors);
         const second = build_grid_cell(
-            0, [shared], true, { diff_base: '3' }, undefined, false, false, colors);
+            shared, true, { diff_base: '3' }, undefined, false, false, colors);
         expect(second).toBe(first);
         // A different base misses the cache rather than reusing stale lines.
         const changed = build_grid_cell(
-            0, [shared], true, { diff_base: '4' }, undefined, false, false, colors,
+            shared, true, { diff_base: '4' }, undefined, false, false, colors,
         ) as unknown as { data: { lines: unknown[] } };
         expect(changed.data.lines).toEqual([[
             { text: '4', style: { strikethrough: true }, diff_color: '#c00' },
@@ -936,16 +931,16 @@ describe('build_grid_cell — diff overlay (Diff toggle)', () => {
             italic: false,
             richText: { runs: [{ text: 'ab' }] },
         } as RenderedCell;
-        const plain = build_grid_cell(0, [shared], true) as unknown as {
+        const plain = build_grid_cell(shared, true) as unknown as {
             data: { lines: unknown[] };
         };
         const diffed = build_grid_cell(
-            0, [shared], true,
+            shared, true,
             { diff_base: 'ab', dirty_value: 'cd' },
             undefined, false, false, colors,
         ) as unknown as { data: { lines: unknown[] } };
         expect(diffed.data.lines).not.toEqual(plain.data.lines);
-        const plain_again = build_grid_cell(0, [shared], true) as unknown as {
+        const plain_again = build_grid_cell(shared, true) as unknown as {
             data: { lines: unknown[] };
         };
         expect(plain_again.data.lines).toEqual(plain.data.lines);
@@ -957,7 +952,7 @@ describe('evicted merge anchor paint', () => {
     it('does not retain a resident rich layout or share layouts between sparse paints', () => {
         const rich = { ...rc('a'), underline: true };
         const paint = () => build_merge_anchor_cell(rich, true, undefined, 13, colors);
-        const resident = build_grid_cell(0, [rich], true, undefined, 13, true, false, colors);
+        const resident = build_grid_cell(rich, true, undefined, 13, true, false, colors);
         const first = paint();
         const second = paint();
         if (first.kind !== GridCellKind.Custom || second.kind !== GridCellKind.Custom

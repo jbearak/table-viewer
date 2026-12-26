@@ -8,6 +8,7 @@ import type {
     PackedPendingFormulaCells,
 } from './data-source/interface';
 import type { CompareRowStatus } from './diff-compare/compare-source';
+import type { PackedRowPage } from './row-page-codec';
 import type { XlsxCellFormatFields } from './spreadsheet-format';
 import type {
     SnapshotDisposition,
@@ -4307,7 +4308,7 @@ export type HostMessage =
     // `unavailable`: no rows, because the source's file changed on disk under
     // it; the host is loading the file again, under a new generation. The page
     // is not resident, and the grid does not ask for it again in this generation.
-    | { type: 'rowData'; sheetIndex: number; startRow: number; rows: (RenderedCell | null)[][]; sourceRows: number[]; withheld?: true; unavailable?: true; requestId: string; generation: number }
+    | { type: 'rowData'; sheetIndex: number; startRow: number; rows: PackedRowPage; sourceRows: number[]; withheld?: true; unavailable?: true; requestId: string; generation: number }
     // Sent instead of (or ahead of) `rowData` for a sheet the host pages by
     // measured text (SheetMeta.pagedByMeasuredText): rows of this sheet weigh at
     // least `estimatedRowBytes`, so page by it. When it makes the grid's pages

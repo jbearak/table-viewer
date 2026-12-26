@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import React, { act } from 'react';
+import { pack_row_page } from '../row-page-codec';
 import { flushSync } from 'react-dom';
 import { ROWS_NOT_LOADED_MESSAGE, STRUCTURE_BUSY_MESSAGE } from '../webview/row-structure-model';
 import { createRoot, type Root } from 'react-dom/client';
@@ -19,6 +20,7 @@ import type {
 import { matches_filter } from '../table-transform';
 import type { CsvSaveOperation, FilterEntry, SheetTransformState } from '../types';
 import { CsvDataSource } from '../data-source/csv-source';
+import { row_of_cells } from '../webview/loaded-row';
 import {
     create_edit_session_store,
     type DirtyEntry,
@@ -262,6 +264,10 @@ const mock_get_source_row = vi.hoisted(() => (display_row: number) => (
         ? grid_mock.source_row_for_display(display_row)
         : display_row
 ));
+function mock_loaded_row(row: number) {
+    const cells = grid_mock.get_row(row);
+    return cells && row_of_cells(cells);
+}
 const mock_get_display_row_for_source = vi.hoisted(() => (source_row: number) => (
     additionally_loaded_source_rows.has(source_row)
         ? additionally_loaded_source_rows.get(source_row)
@@ -295,7 +301,7 @@ vi.mock('../webview/use-row-loader', () => ({
             trim_rows: grid_mock.trim_rows,
             pin_rows: grid_mock.pin_rows,
             unpin_rows: grid_mock.unpin_rows,
-            get_row: grid_mock.get_row,
+            get_row: mock_loaded_row,
             get_source_row: mock_get_source_row,
             // Residency as the real loader's source→page index defines it: a source
             // row is readable exactly when some display row in the window claims it.
@@ -323,7 +329,7 @@ vi.mock('../webview/use-row-loader', () => ({
             sample_loaded_rows: (max: number) => Array.from(
                 { length: Math.min(max, grid_mock.sampled_row_count) },
                 (_, display_row) => ({
-                    cells: grid_mock.get_row(display_row),
+                    cells: mock_loaded_row(display_row),
                     source_row: mock_get_source_row(display_row),
                 }),
             ),
@@ -894,6 +900,9 @@ describe('GridShell cell wrapping', () => {
         act(() => on_visible({ x: 0, y: 1, width: 2, height: 2 }));
         // Compressed rows 1–2 are raw source-display rows 2–3, not 1–2.
         expect(grid_mock.ensure_row_intervals).toHaveBeenCalledWith([{ start: 2, end: 3 }]);
+        // Past the file's rows only Pending Rows are on screen.
+        act(() => on_visible({ x: 0, y: 40, width: 2, height: 2 }));
+        expect(grid_mock.ensure_row_intervals).toHaveBeenLastCalledWith([]);
         const row_height = grid_mock.props!.rowHeight as (row: number) => number;
         expect(row_height(1)).toBe(48);
     });
@@ -15238,7 +15247,7 @@ describe('GridShell merge anchors above the view', () => {
                 bold: false, italic: false,
             }));
             queueMicrotask(() => window.dispatchEvent(new MessageEvent('message', {
-                data: { ...msg, type: 'rowData', rows: [row], sourceRows: [msg.startRow] },
+                data: { ...msg, type: 'rowData', rows: pack_row_page([row]), sourceRows: [msg.startRow] },
             })));
         });
         await render_grid(props({
@@ -15287,7 +15296,7 @@ describe('GridShell merge anchors above the view', () => {
                 bold: false, italic: false,
             }));
             queueMicrotask(() => window.dispatchEvent(new MessageEvent('message', {
-                data: { ...msg, type: 'rowData', rows: [row], sourceRows: [msg.startRow] },
+                data: { ...msg, type: 'rowData', rows: pack_row_page([row]), sourceRows: [msg.startRow] },
             })));
         });
         const write_text = vi.fn(async (_text: string) => {});

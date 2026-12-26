@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import { page_cells } from './helpers/row-page';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -662,7 +663,7 @@ describe('Parquet files changed under an open source', () => {
 
     it('answers rows read after a rewrite with none, uncached, and asks for the file to be reloaded', async () => {
         const { file, source } = await open_revision(4096);
-        const posted: { type: string; rows?: { raw?: unknown }[][] }[] = [];
+        const posted: { type: string; rows?: unknown }[] = [];
         const changed = vi.fn();
         const core = new ViewerPanelCore({
             webview: { postMessage: async (message: unknown) => { posted.push(message as never); return true; } },
@@ -677,7 +678,7 @@ describe('Parquet files changed under an open source', () => {
             const data = posted.splice(0).filter((message) => message.type === 'rowData');
             expect(data).toHaveLength(1);
             unavailable.push((data[0] as { unavailable?: true }).unavailable === true);
-            return data[0].rows!.map((row) => row.map((cell) => cell?.raw));
+            return page_cells(data[0].rows).map((row) => row.map((cell) => cell?.raw));
         };
         const unavailable: boolean[] = [];
         try {
@@ -1052,7 +1053,7 @@ describe('Parquet sorted and filtered views read in order', () => {
             });
             const messages = posted.splice(0);
             expect(messages).toHaveLength(1);
-            return messages[0];
+            return messages[0].type === 'rowData' ? { ...messages[0], rows: page_cells(messages[0].rows) } : messages[0];
         };
         const sort = async (direction: 'asc' | 'desc') => {
             await core.handle_message({

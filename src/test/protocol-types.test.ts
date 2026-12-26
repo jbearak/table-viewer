@@ -1,4 +1,6 @@
 import { readdirSync, readFileSync } from 'node:fs';
+import { pack_row_page } from '../row-page-codec';
+import { page_cells } from './helpers/row-page';
 import { join, relative } from 'node:path';
 import { describe, it, expect } from 'vitest';
 import { excel_header_target_request_valid, type HostMessage, type WebviewMessage } from '../types';
@@ -187,7 +189,7 @@ describe('paginated protocol message shapes', () => {
             type: 'rowData',
             sheetIndex: 0,
             startRow: 100,
-            rows: [[cell, null]],
+            rows: pack_row_page([[cell, null]]),
             sourceRows: [147],
             requestId: 'req-1',
             generation: 3,
@@ -195,8 +197,7 @@ describe('paginated protocol message shapes', () => {
         expect(msg.type).toBe('rowData');
         if (msg.type === 'rowData') {
             expect(msg.startRow).toBe(100);
-            expect(msg.rows[0][0]?.raw).toBe('a');
-            expect(msg.rows[0][1]).toBeNull();
+            expect(page_cells(msg.rows)).toEqual([[cell, null]]);
             expect(msg.sourceRows).toEqual([147]);
             expect(msg.requestId).toBe('req-1');
         }

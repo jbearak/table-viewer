@@ -11,6 +11,7 @@ import type { WorkbookSnapshot } from '../viewer-snapshot';
 import type { XlsxWorkbookOpenerPort } from '../xlsx-workbook-opener';
 import * as structure from '../xlsx-structural-observation';
 import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
+import { page_cells } from './helpers/row-page';
 import { versioned_state_store } from './helpers/versioned-state-store';
 import { fake_viewer_host } from './mocks/host-ports';
 import * as vscode_mock from './mocks/vscode';
@@ -95,7 +96,7 @@ function attach(options: { compare?: boolean; opener?: ReturnType<typeof held_op
                 expect(found).toBeDefined();
                 return found as Extract<HostMessage, { type: 'rowData' }>;
             });
-            return answer.rows.map((row) => row[0]?.raw);
+            return page_cells(answer.rows).map((row) => row[0]?.raw);
         },
     };
 }
