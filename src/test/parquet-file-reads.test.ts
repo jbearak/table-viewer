@@ -460,6 +460,18 @@ describe('ParquetFileReads', () => {
             expect(read_runs(of(8, { page: mb, pages: 4 }), 4).bytes).toBe(1);
         });
 
+        it('expects the pages of one call of the reader after those of the call before it', () => {
+            // Pages of 1 MB, one column after another in the file, each read to its end before the next.
+            const columns = [0, 4, 8].map((first) => [0, 1, 2, 3].map((page) => (
+                { start: (first + page) * mb, end: (first + page + 1) * mb, step: page })));
+            const reads = new ParquetFileReads(-1, 12 * mb + 64);
+            const read_file = vi.fn((_into: Uint8Array, _offset: number) => {});
+            Object.assign(reads, { read_file, map: { ranges: (column: number) => columns[column] } });
+            reads.expect(columns.map((_, column) => ({ columns: [column], rows: [[0, 1]] })));
+            for (const { start, end } of columns.flat()) reads.read(new Uint8Array(end - start), start);
+            expect(read_file.mock.calls.map(([into, offset]) => [offset / mb, into.length / mb])).toEqual([[0, 3], [3, 3], [6, 3], [9, 3]]);
+        });
+
         it('counts the pages it has, which can be gone before they are used', () => {
             const [first, second, third, fourth] = [500, 7200, 5250, 5250].map((length, index, all) => {
                 const start = kb * all.slice(0, index).reduce((sum, before) => sum + before, 0);
