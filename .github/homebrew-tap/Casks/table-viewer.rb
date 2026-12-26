@@ -1,4 +1,4 @@
-# Homebrew cask for the standalone Frames macOS app. The release workflow
+# Homebrew cask for the standalone Table Viewer macOS app. The release workflow
 # in jbearak/table-viewer owns version and sha256 updates.
 cask "table-viewer" do
   version "0.0.0"
@@ -6,7 +6,7 @@ cask "table-viewer" do
 
   url "https://github.com/jbearak/table-viewer/releases/download/v#{version}/table-viewer-#{version}-arm64.dmg",
       verified: "github.com/jbearak/table-viewer/"
-  name "Frames"
+  name "Table Viewer"
   desc "View and diff Excel, Parquet, Stata, CSV, and TSV tables"
   homepage "https://github.com/jbearak/table-viewer"
 
@@ -18,7 +18,7 @@ cask "table-viewer" do
   depends_on arch: :arm64
   depends_on macos: :monterey
 
-  app "Frames.app"
+  app "Table Viewer.app"
 
   zap trash: [
     "~/Library/Application Support/table-viewer",
@@ -27,9 +27,9 @@ cask "table-viewer" do
   ]
 
   caveats <<~EOS
-    If macOS blocks the first launch, right-click Frames in Finder and
+    If macOS blocks the first launch, right-click Table Viewer in Finder and
     choose Open, or remove its quarantine attribute with:
 
-      xattr -dr com.apple.quarantine "/Applications/Frames.app"
+      xattr -dr com.apple.quarantine "/Applications/Table Viewer.app"
   EOS
 end

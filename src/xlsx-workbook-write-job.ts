@@ -12,10 +12,12 @@ import {
     type XlsxWorkbookWriteOptions,
     type XlsxWorksheetCellEdits,
     type CellsWrittenAsValues,
+    type XlsxWrittenCells,
 } from './xlsx-package';
 import type { AnchorWorksheetInput } from './formula-anchor-layout';
 import type { StructuredFormulaColumnRename } from './xlsx-formula';
 import type { StoredCellWrite } from './stored-cell';
+import type { XlsxSavedCells } from './xlsx-saved-cells';
 import { capture_written_cells } from './xlsx-cell-versions';
 
 /** Everything one workbook write reads. Survives structured clone. */
@@ -41,6 +43,8 @@ export interface XlsxWorkbookWriteOutput {
     readonly storedCells?: readonly { readonly sheetIndex: number; readonly cells: readonly StoredCellWrite[] }[];
     /** Cells written as their values past a carry budget (`XlsxWorkbookWriteOptions.onCellsAsValues`). */
     readonly cellsAsValues?: CellsWrittenAsValues;
+    /** Every cell the write changed, when their literal values are all it changed (`XlsxWorkbookWriteOptions.onSavedCells`). */
+    readonly savedCells?: XlsxSavedCells;
 }
 
 /** Runs workbook writes somewhere other than the calling thread. */
@@ -56,7 +60,7 @@ export interface XlsxWorkbookWriterPort {
 export function xlsx_workbook_write_job(
     raw: Uint8Array,
     worksheets: readonly XlsxWorksheetCellEdits[],
-    options?: Omit<XlsxWorkbookWriteOptions, 'formulaDependencies' | 'structure' | 'onCellsAsValues' | 'onStoredCells'> & {
+    options?: Omit<XlsxWorkbookWriteOptions, 'formulaDependencies' | 'structure' | 'onCellsAsValues' | 'onStoredCells' | 'onWrittenCells' | 'onSavedCells'> & {
         readonly structure?: Omit<NonNullable<XlsxWorkbookWriteOptions['structure']>, 'onRestructured'>;
         readonly captureStoredCells?: true | 'revisions';
     },
@@ -89,8 +93,11 @@ export function xlsx_workbook_write_job(
 export function run_xlsx_workbook_write_job(job: XlsxWorkbookWriteJob): XlsxWorkbookWriteOutput {
     let as_values: CellsWrittenAsValues | undefined;
     const stored_cells: { sheetIndex: number; cells: readonly StoredCellWrite[] }[] = [];
+    const written = new Map<number, XlsxWrittenCells>();
+    let saved_cells: XlsxSavedCells | undefined;
     const options: XlsxWorkbookWriteOptions = {
         onCellsAsValues: (counts) => { as_values = counts; },
+        onSavedCells: (saved) => { saved_cells = saved; },
         ...(job.structure === undefined ? {} : { structure: job.structure }),
         ...(job.formulaWritePlan === undefined ? {} : {
             formulaWritePlan: restore_xlsx_formula_write_plan(job.formulaWritePlan),
@@ -102,19 +109,25 @@ export function run_xlsx_workbook_write_job(job: XlsxWorkbookWriteJob): XlsxWork
             onStoredCells: (sheetIndex: number, cells: readonly StoredCellWrite[]) => {
                 stored_cells.push({ sheetIndex, cells });
             },
-            ...(job.storedCellKeys === undefined ? {} : { storedCellKeys: job.storedCellKeys }),
         } : {}),
+        ...(job.captureStoredCells === 'revisions' ? {
+            onWrittenCells: (sheetIndex: number, cells: XlsxWrittenCells) => { written.set(sheetIndex, cells); },
+        } : {}),
+        ...(job.captureStoredCells === undefined || job.storedCellKeys === undefined
+            ? {}
+            : { storedCellKeys: job.storedCellKeys }),
     };
     const bytes = write_xlsx_workbook_cell_edits(job.raw, job.worksheets, options);
     if (job.captureStoredCells === 'revisions') {
         capture_written_cells(job.raw, bytes, job.storedCellKeys ?? [], (sheetIndex, cells) => {
             stored_cells.push({ sheetIndex, cells });
-        });
+        }, written);
     }
     return {
         bytes,
         ...(job.captureStoredCells ? { storedCells: stored_cells } : {}),
         ...(as_values === undefined ? {} : { cellsAsValues: as_values }),
+        ...(saved_cells === undefined ? {} : { savedCells: saved_cells }),
     };
 }
 

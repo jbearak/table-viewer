@@ -36,7 +36,7 @@ export async function integration_api(): Promise<TableViewerExtensionTestApi> {
     if (!ext) throw new Error(`extension ${EXT_ID} not found in host`);
     const api = ext.isActive ? ext.exports : await ext.activate();
     if (!api || typeof api.integrationSession !== 'function') {
-        throw new Error('Frames did not expose its integration-test API.');
+        throw new Error('Table Viewer did not expose its integration-test API.');
     }
     return api;
 }

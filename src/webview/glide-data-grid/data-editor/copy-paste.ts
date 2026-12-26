@@ -123,7 +123,7 @@ export const COPIED_NUMBER = 3;
 /**
  * Record a text copy as this window's latest copy, and give the HTML flavor
  * to write beside `text`: a plain table of the cell texts, as other apps
- * expect, whose only Frames content is the copy's token.
+ * expect, whose only Table Viewer content is the copy's token.
  */
 export function recordTextCopy(
     text: string,
