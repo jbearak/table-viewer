@@ -318,6 +318,12 @@ export interface DataSource {
         is_cancelled: () => boolean,
     ): Promise<boolean>;
     /**
+     * sha256 of the source's file, for one shown before it was read whole:
+     * read in the background, giving way to every read of rows. Rejects when
+     * the file changed since the source opened, or its path names another.
+     */
+    read_digest?(is_cancelled: () => boolean): Promise<string>;
+    /**
      * Whether the source's file changed on disk since it opened
      * (`SourceFileChangedError`), checking the file now (one fstat): it reads
      * nothing more, and the file must be loaded again. Checked before any

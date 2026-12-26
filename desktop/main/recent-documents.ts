@@ -56,6 +56,11 @@ function identity(entry: RecentEntry): string {
         : `comparison ${entry.originalPath} ${entry.modifiedPath}`;
 }
 
+/** The files an entry opens. */
+export function recent_entry_paths(entry: RecentEntry): string[] {
+    return entry.kind === 'file' ? [entry.path] : [entry.originalPath, entry.modifiedPath];
+}
+
 function is_record(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -185,8 +190,8 @@ export function record_recent_entry(
 /**
  * The entries worth offering, capped at the display limit.
  *
- * `is_usable` decides — main.ts passes the same file check the restore path
- * uses. Entries that fail are skipped rather than deleted: a file on an
+ * `is_usable` decides — main.ts leaves out files their drive says are gone, as
+ * the restore path does. Entries that fail are skipped rather than deleted: a file on an
  * unmounted volume is not gone, and forgetting it the one time the launcher was
  * opened without that disk attached is the wrong outcome. A comparison needs
  * both of its sides.
@@ -198,10 +203,7 @@ export function usable_recent_entries(
 ): RecentEntry[] {
     const usable: RecentEntry[] = [];
     for (const entry of entries) {
-        const ok = entry.kind === 'file'
-            ? is_usable(entry.path)
-            : is_usable(entry.originalPath) && is_usable(entry.modifiedPath);
-        if (ok) usable.push(entry);
+        if (recent_entry_paths(entry).every(is_usable)) usable.push(entry);
         if (usable.length === limit) break;
     }
     return usable;

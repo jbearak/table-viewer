@@ -172,6 +172,12 @@ or hide starting. The change cancels the host's search in the same step
 clears. Nothing restarts automatically except the query itself: a new keystroke
 starts a new incremental search, and otherwise the user presses `Enter`.
 
+The exception is a search of the first rows of a workbook that is still loading.
+If it finds nothing there, it goes on saying that it is searching, and is made
+again once the whole workbook is here and the formulas it stores no results for
+are calculated, unless the focus has left the bar by then. One that is still
+running when the rest of the workbook arrives, and stops for it, starts over.
+
 ### Open cell editor
 
 Opening Find (by chord or menu) first calls the grid's existing

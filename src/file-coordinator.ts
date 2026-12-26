@@ -317,6 +317,12 @@ interface FileCoordinatorEntry {
     readonly warnedKeys: Set<string>;
     /** See `FileCoordinatorAttachment.save_revision`. */
     saveRevision: number;
+    /** State writes under way; see `FileCoordinatorAttachment.write_undigested`. */
+    readonly undigestedWrites: Set<Promise<void>>;
+    /** Settles once the digest being committed is; undefined when none is. */
+    digestCommit?: Promise<void>;
+    /** See `FileCoordinatorAttachment.note_digest`. */
+    digestNoted?: { readonly digest: string; readonly fileRevision: string };
 }
 
 /** Shared, because a no-op gesture is the common case and every one of them
@@ -517,6 +523,7 @@ function entry_for(
             pendingRefreshFlushes: 0,
             warnedKeys: new Set(),
             saveRevision: 0,
+            undigestedWrites: new Set(),
         };
         entries.set(identity.key, entry);
     }
@@ -798,6 +805,34 @@ export interface FileCoordinatorAttachment {
     save_revision(): number;
     /** Count a Save's write starting, or ending however it ended; returns the new revision. */
     bump_save_revision(): number;
+    /**
+     * Run a state write of a panel that shows the file before its digest was
+     * read, or of any while a digest is committed. A `commit_digest`, that
+     * panel's or another's, can move the authority the write is checked
+     * against, so the two take turns. Runs at once unless a commit is under way.
+     */
+    write_undigested(write: () => Promise<void>): Promise<void>;
+    /**
+     * Commit a digest, after the `write_undigested` under way and before those
+     * that arrive meanwhile. `check` runs right before `commit`, once nothing
+     * is under way, and again when a write began during it; writes do not wait
+     * for it. The digest is not committed when it rejects.
+     */
+    commit_digest(check: () => Promise<void>, commit: () => Promise<void>): Promise<void>;
+    /** Settles once the digest being committed is; undefined when none is. */
+    digest_commit(): Promise<void> | undefined;
+    /** Remember which file, at which revision, a digest being committed was read of. */
+    note_digest(digest: string, file_revision: string): void;
+    /** Whether the digest of the authority is known to be of exactly this file, at this revision. */
+    authority_is_of(file_revision: string): boolean;
+    /** Whether the digest last read by any panel was of another file than this one, at this revision. */
+    another_file_noted(file_revision: string | undefined): boolean;
+    /**
+     * Whether this panel may show the file before its digest is read: when no
+     * other has it open. What was noted before is forgotten then, so that a
+     * note is always of what the path named later than this panel's file.
+     */
+    may_defer_digest(): boolean;
     dispose(): void;
 }
 
@@ -1616,6 +1651,51 @@ export function acquire_file_coordinator(
         bump_save_revision: () => {
             entry.saveRevision += 1;
             return entry.saveRevision;
+        },
+
+        async write_undigested(write) {
+            while (entry.digestCommit !== undefined) await entry.digestCommit;
+            const written = write();
+            entry.undigestedWrites.add(written);
+            try {
+                await written;
+            } finally {
+                entry.undigestedWrites.delete(written);
+            }
+        },
+
+        async commit_digest(check, commit) {
+            const is_busy = () => entry.digestCommit !== undefined || entry.undigestedWrites.size > 0;
+            do {
+                while (is_busy()) await Promise.allSettled([entry.digestCommit, ...entry.undigestedWrites]);
+                await check();
+            } while (is_busy());
+            let end!: () => void;
+            entry.digestCommit = new Promise((resolve) => { end = resolve; });
+            try {
+                await commit();
+            } finally {
+                entry.digestCommit = undefined;
+                end();
+            }
+        },
+
+        digest_commit: () => entry.digestCommit,
+
+        note_digest(digest, fileRevision) {
+            entry.digestNoted = { digest, fileRevision };
+        },
+
+        authority_is_of: (file_revision) => entry.digestNoted?.fileRevision === file_revision
+            && entry.digestNoted.digest === entry.authority.physicalDigest,
+
+        another_file_noted: (file_revision) => entry.digestNoted !== undefined
+            && entry.digestNoted.fileRevision !== file_revision,
+
+        may_defer_digest() {
+            if (entry.attachments > 1) return false;
+            entry.digestNoted = undefined;
+            return true;
         },
 
         dispose() {

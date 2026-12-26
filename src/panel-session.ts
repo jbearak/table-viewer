@@ -66,6 +66,12 @@ export type PanelAdoption = PanelAdoptionCommon & (
         readonly source: 'observed';
         readonly authority: FileAuthoritySnapshot;
         readonly stateSnapshot: Readonly<FileStateSnapshot>;
+        /**
+         * The file is shown before its digest was read: whether it still
+         * holds the bytes `authority` names is not known, until
+         * `record_digest`.
+         */
+        readonly undigested?: true;
     }
 );
 
@@ -114,6 +120,7 @@ type CapturedAdoptionMaterial = Omit<PanelAdoptionCommon, 'project' | 'resources
         readonly source: 'observed';
         readonly authority: FileAuthoritySnapshot;
         readonly stateSnapshot: Readonly<FileStateSnapshot>;
+        readonly undigested?: true;
     }
 );
 
@@ -121,8 +128,8 @@ interface CapturedAdoption {
     /** Original opaque identity used only for association and callbacks. */
     readonly adoption: PanelAdoption;
     readonly epoch: number;
-    /** Immutable source/core/authority basis sampled by replace_adoption(). */
-    readonly material: CapturedAdoptionMaterial;
+    /** Immutable source/core/authority basis sampled by replace_adoption(), or replaced by record_digest(). */
+    material: CapturedAdoptionMaterial;
     /** Latest configuration/capability projection for future deliveries. */
     projection: PanelAdoptionProjection;
     /** Latest panel-projected durable state used only for future deliveries. */
@@ -201,6 +208,7 @@ function capture_adoption(adoption: PanelAdoption): CapturedAdoptionMaterial {
         source: 'observed' as const,
         authority: adoption.authority,
         stateSnapshot: adoption.stateSnapshot,
+        ...(adoption.undigested === true ? { undigested: true as const } : {}),
     });
 }
 
@@ -235,10 +243,12 @@ function capture_panel_state(snapshot: Readonly<FileStateSnapshot>): Readonly<Fi
     });
 }
 
+/** The digest of the adopted bytes; undefined while it is not known. */
 function physical_digest(adoption: CapturedAdoption): string | undefined {
-    return adoption.material.source === 'commitReceipt'
-        ? adoption.material.receipt.resultingBasis.physicalDigest
-        : adoption.material.authority.physicalDigest;
+    if (adoption.material.source === 'commitReceipt') {
+        return adoption.material.receipt.resultingBasis.physicalDigest;
+    }
+    return adoption.material.undigested ? undefined : adoption.material.authority.physicalDigest;
 }
 
 /** Reliable, readiness-gated transport for complete immutable workbook snapshots. */
@@ -432,6 +442,25 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
         return true;
     }
 
+    /**
+     * The digest of the current, undigested adoption is known now. That
+     * changes nothing the renderer shows, so it is not told: what it is sent
+     * under this adoption goes on naming the authority it was adopted under,
+     * whatever recording the digest moved the file's to.
+     */
+    record_digest(digest: string): void {
+        if (
+            this._lifecycle === 'disposed'
+            || this.current?.material.source !== 'observed'
+            || this.current.material.undigested !== true
+        ) return;
+        const { authority, undigested: _undigested, ...common } = this.current.material;
+        this.current.material = deep_clone_and_freeze({
+            ...common,
+            authority: { ...authority, physicalDigest: digest },
+        });
+    }
+
     current_adoption(): PanelAdoption | undefined {
         return this._lifecycle === 'disposed' ? undefined : this.current?.adoption;
     }
@@ -535,6 +564,23 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
             ? 'refresh'
             : 'initial';
         this.create_desired(presentation, 'excelHeader');
+    }
+
+    /**
+     * Send nothing more of the current source, which the receiver was told to
+     * take away, until it is replaced or the receiver reloads.
+     */
+    withdraw_current(): void {
+        if (!this.current) return;
+        this.invalidate_transport();
+        this.supersede_desired();
+        this.acknowledged = undefined;
+        this.stale_adoption_epoch = this.current.epoch;
+    }
+
+    /** Deliver the next source as a file just opened, not as a refresh of the one shown. */
+    present_anew(): void {
+        this.receiver_baseline_file_id = undefined;
     }
 
     /** Restart a bounded retry burst without changing snapshot identity or contents. */

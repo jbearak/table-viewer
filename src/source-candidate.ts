@@ -17,11 +17,20 @@ export interface PhysicalSourceObservation {
     /** A file-backed source was content-digested through its own descriptor and
      * bracketed by descriptor/path identity checks during construction. */
     readonly verification?: 'bracketedDigest';
+    /** Which file such a source reads, and at which revision (`ObservedFileSource.fileRevision`). */
+    readonly fileRevision?: string;
     readonly comparisonFingerprint?: string;
     readonly comparisonDigest?: string;
     /** Byte length of the original's bytes `comparisonDigest` covers. */
     readonly comparisonByteLength?: number;
 }
+
+/**
+ * What is known of a file shown before its digest was read. A type of its own,
+ * so that nothing takes a digest not read yet as equal to, or different from,
+ * another.
+ */
+export type UndigestedObservation = Omit<PhysicalSourceObservation, 'digest'> & { readonly digest?: undefined };
 
 type OwnershipState = 'owned' | 'transferring' | 'transferred' | 'disposed';
 
@@ -35,15 +44,17 @@ export type SourceCandidateInstaller = (
  * panel or disposes the unadopted candidate. Physical observations are captured
  * with the source so verification and authority commit use the same build.
  */
-export class SourceCandidate {
-    readonly observation: Readonly<PhysicalSourceObservation>;
+export class SourceCandidate<
+    Observation extends PhysicalSourceObservation | UndigestedObservation = PhysicalSourceObservation,
+> {
+    readonly observation: Readonly<Observation>;
     private state: OwnershipState = 'owned';
 
     constructor(
         private readonly source: DataSource,
-        observation: PhysicalSourceObservation,
+        observation: Observation,
     ) {
-        this.observation = Object.freeze({ ...observation });
+        this.observation = Object.freeze({ ...observation }) as Readonly<Observation>;
     }
 
     borrow(): DataSource {

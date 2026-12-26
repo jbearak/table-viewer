@@ -228,6 +228,32 @@ describe('compare dialog renderer', () => {
         });
     });
 
+    it.each(['typing', 'Browse', 'Swap'])('does not submit other files chosen by %s while Compare finishes the path', async (way) => {
+        const answers: ((check: ComparePathCheck) => void)[] = [];
+        const api = await mount({
+            check_path: vi.fn((path: string) => (path === '/slow/a'
+                ? new Promise<ComparePathCheck>((resolve) => { answers.push(resolve); })
+                : Promise.resolve(ok()))),
+            browse: vi.fn(async () => 'other.csv'),
+        });
+        await type_into('modifiedPath', 'b.csv');
+        await type_into('originalPath', '/slow/a');
+        const stay: ComparePathCheck = { exists: false, supported: true, extension: '', completion: '/slow/a' };
+        answers.shift()!(stay);
+        await settle();
+        compare_button().click();
+        await settle();
+        expect(answers).toHaveLength(1);
+        if (way === 'typing') await type_into('originalPath', 'other.csv');
+        else element(way === 'Browse' ? 'browseOriginal' : 'swap').click();
+        await settle();
+        for (const answer of answers) answer(ok());
+        await settle();
+        await settle();
+        expect(compare_button().disabled).toBe(false);
+        expect(api.submit).not.toHaveBeenCalled();
+    });
+
     it('shows no error for a folder', async () => {
         await mount({
             check_path: vi.fn(async (): Promise<ComparePathCheck> => ({
@@ -270,6 +296,143 @@ describe('compare dialog renderer', () => {
         // It must not have landed on the original, which now holds a checked,
         // existing file.
         expect(element('originalError').hidden).toBe(true);
+    });
+
+    describe('on a drive that is slow to answer', () => {
+        /** Paths under `/slow` are answered only when a test says so. */
+        let answers: Array<(check: ComparePathCheck) => void> = [];
+        const check_path = () => {
+            // Not a later test's, when a check put off by typing comes that late.
+            const mine = answers;
+            return vi.fn((path: string) => (
+                path.startsWith('/slow')
+                    ? new Promise<ComparePathCheck>((resolve) => { mine.push(resolve); })
+                    : Promise.resolve(ok())
+            ));
+        };
+        const still_checking = () => vi.waitFor(() => {
+            expect(element('originalError').textContent).toMatch(/still checking/iu);
+        });
+        beforeEach(() => { answers = []; });
+
+        it('says it is still checking, and takes the answer when it comes', async () => {
+            await mount({ check_path: check_path() });
+            await type_into('modifiedPath', 'b.csv');
+            await type_into('originalPath', '/slow/a.csv');
+            expect(element('originalError').hidden).toBe(true);
+            await still_checking();
+            expect(element('originalError').hidden).toBe(false);
+            expect(element('originalError').classList.contains('error')).toBe(false);
+            expect(input('originalPath').classList.contains('invalid')).toBe(false);
+            expect(compare_button().disabled).toBe(true);
+
+            answers[0](missing());
+            await settle();
+            expect(element('originalError').textContent).toMatch(/does not exist/u);
+            expect(element('originalError').classList.contains('error')).toBe(true);
+            expect(compare_button().disabled).toBe(true);
+
+            input('originalPath').dispatchEvent(new Event('blur'));
+            await still_checking();
+            answers[1](ok());
+            await settle();
+            expect(element('originalError').hidden).toBe(true);
+            expect(compare_button().disabled).toBe(false);
+        });
+
+        it('submits no unfinished path when leaving the field asks about it again', async () => {
+            const api = await mount({ check_path: check_path() });
+            await type_into('modifiedPath', 'b.csv');
+            // Typed, and the field not left: its completion is known, not filled in.
+            input('originalPath').value = '/slow/a';
+            input('originalPath').dispatchEvent(new Event('input'));
+            await vi.waitFor(() => expect(answers).toHaveLength(1));
+            answers[0](completable('/tmp/a.csv'));
+            await settle();
+            // Compare asks, then leaving the field does: the first answer is not used.
+            compare_button().click();
+            input('originalPath').dispatchEvent(new Event('blur'));
+            answers[1](completable('/tmp/a.csv'));
+            await settle();
+            expect(api.submit).not.toHaveBeenCalled();
+            answers[2](completable('/tmp/a.csv'));
+            await settle();
+            expect(input('originalPath').value).toBe('/tmp/a.csv');
+            expect(compare_button().disabled).toBe(false);
+        });
+
+        it('completes the path once the answer comes, unless the text has moved on', async () => {
+            await mount({ check_path: check_path() });
+            await type_into('originalPath', '/slow/a');
+            await still_checking();
+            answers[0](completable('/tmp/a.csv'));
+            await settle();
+            expect(input('originalPath').value).toBe('/tmp/a.csv');
+
+            await type_into('originalPath', '/slow/b');
+            input('originalPath').value = '/slow/other';
+            input('originalPath').dispatchEvent(new Event('input'));
+            answers[1](completable('/tmp/b.csv'));
+            await settle();
+            expect(input('originalPath').value).toBe('/slow/other');
+        });
+
+        it('asks again on the other side after Swap', async () => {
+            const api = await mount({ check_path: check_path() });
+            await type_into('modifiedPath', 'b.csv');
+            await type_into('originalPath', '/slow/a.csv');
+            await still_checking();
+            element<HTMLButtonElement>('swap').click();
+            expect(element('modifiedError').textContent).toMatch(/still checking/iu);
+            expect(element('originalError').hidden).toBe(true);
+            expect(api.check_path).toHaveBeenCalledTimes(3);
+            answers[1](ok());
+            await settle();
+            expect(compare_button().disabled).toBe(false);
+        });
+
+        it('waits for the drive again when it stopped answering before the submit', async () => {
+            const check = vi.fn(async (_path: string) => ok());
+            const api = await mount({
+                check_path: check,
+                submit: vi.fn(async (): Promise<CompareSubmitResult> => ({
+                    accepted: false, checks: { original: undefined, modified: ok() },
+                })),
+            });
+            await type_into('originalPath', '/slow/a.csv');
+            await type_into('modifiedPath', 'b.csv');
+            check.mockImplementation(check_path());
+            compare_button().click();
+            await settle();
+            expect(api.submit).toHaveBeenCalledTimes(1);
+            expect(element('originalError').textContent).toMatch(/still checking/iu);
+            expect(compare_button().disabled).toBe(true);
+            answers[0](ok());
+            await settle();
+            expect(compare_button().disabled).toBe(false);
+        });
+
+        it('keeps the verdict of a submit when the check of a field just left is answered later', async () => {
+            const check = vi.fn(async (_path: string) => ok());
+            await mount({
+                check_path: check,
+                submit: vi.fn(async (): Promise<CompareSubmitResult> => ({
+                    accepted: false, checks: { original: missing(), modified: ok() },
+                })),
+            });
+            await type_into('modifiedPath', 'b.csv');
+            await type_into('originalPath', '/slow/a.csv');
+            check.mockImplementation(check_path());
+            input('originalPath').dispatchEvent(new Event('blur'));
+            compare_button().click();
+            await settle();
+            expect(element('originalError').textContent).toMatch(/does not exist/u);
+            answers[0](completable('/slow/a.csv.bak'));
+            await settle();
+            expect(input('originalPath').value).toBe('/slow/a.csv');
+            expect(element('originalError').textContent).toMatch(/does not exist/u);
+            expect(compare_button().disabled).toBe(true);
+        });
     });
 
     it('shows the failure when main rejects a submit it re-validated', async () => {

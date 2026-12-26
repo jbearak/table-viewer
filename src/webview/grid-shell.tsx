@@ -97,6 +97,7 @@ import {
     type PendingColumnCellEdit,
     type PendingColumnHighlightEdit,
 } from './column-structure-model';
+import { FIRST_ROWS_WAIT_MESSAGE } from './history-command-model';
 import {
     column_projections_equal,
     create_layout_column_projection,
@@ -439,6 +440,8 @@ const APPEND_DOCK_OVERSCROLL_PX = 96;
  * allocates nothing.
  */
 const ARMED_CELL_OVERLAY: CellEditOverlay = Object.freeze({ editable: true });
+/** And of one among a workbook's first rows, which says it takes no edit. */
+const REFUSED_CELL_OVERLAY: CellEditOverlay = Object.freeze({ editable: false, refused: true });
 
 /** Module-level so the DataEditor prop is referentially stable. */
 const custom_renderers = [rich_text_cell_renderer];
@@ -1969,6 +1972,11 @@ export interface GridShellProps {
     ) => void;
     merges: MergeRange[];
     preview_mode?: boolean;
+    /**
+     * Only a workbook's first rows are here: sizes, highlights and which
+     * columns show cannot be changed yet. (Edits are what `edits_paused` is for.)
+     */
+    first_rows_only?: boolean;
     // Whether this panel holds the workbook's editing session. There is no mode
     // for the user to enter: App acquires the session behind the first editing
     // gesture (see `on_request_edit_session`) and releases it once nothing is
@@ -2309,6 +2317,7 @@ export function GridShell({
     on_row_fit,
     merges,
     preview_mode = false,
+    first_rows_only = false,
     editing_session_held = false,
     on_request_edit_session,
     on_edit_session_idle,
@@ -10428,11 +10437,11 @@ export function GridShell({
                 ? compare_row_bgs[compare_status]
                 : undefined;
             let overlay: CellEditOverlay | undefined;
-            if (edit_armed && editable && !dirty && !highlight_bg && !flash_bg && !compare_bg
+            if ((first_rows_only || (edit_armed && editable)) && !dirty && !highlight_bg && !flash_bg && !compare_bg
                 && compare_base === undefined && !dependent_formula_affected && !layout_moved) {
                 // Nothing to tint and nothing unsaved: the cell only has to
                 // answer an editing gesture, which one shared object says.
-                overlay = ARMED_CELL_OVERLAY;
+                overlay = first_rows_only ? REFUSED_CELL_OVERLAY : ARMED_CELL_OVERLAY;
             } else if (cells_accept_edits || dirty || dependent_formula_affected || highlight_bg || flash_bg
                 || compare_bg || compare_base !== undefined || layout_removal || layout_moved) {
                 overlay = {
@@ -10444,9 +10453,9 @@ export function GridShell({
                     // read-only sheet is not refusing anything — it never offered —
                     // and it does reach this branch, via highlight_bg, which is
                     // plain view state independent of the editing session.
-                    refused: cells_accept_edits
+                    refused: first_rows_only || (cells_accept_edits
                         && (source_row === undefined || pending_removal || layout_removal
-                            || formula_unrenderable),
+                            || formula_unrenderable)),
                     ...value_overlay,
                     ...(key === undefined || (dirty?.link === undefined && !moved_links.has(key))
                         ? {}
@@ -10574,6 +10583,7 @@ export function GridShell({
             editable_cells,
             edit_armed,
             cells_accept_edits,
+            first_rows_only,
             edit_syntax,
             font_size_px,
             source_column_for_display,
@@ -15408,7 +15418,7 @@ export function GridShell({
                     merge_index.is_anchor(row, display_col),
                 ),
             preview_mode,
-            can_highlight: highlight_selection !== null,
+            can_highlight: highlight_selection !== null && !first_rows_only,
             // Hiding rows is offered while a session is held: it is a transform like any
             // other, and the host admits it from the panel holding the session.
             // Preview keeps its refusal — natural source order is a trust
@@ -15426,8 +15436,8 @@ export function GridShell({
             ...(hide_rows_disabled_reason === undefined ? {} : { hide_rows_disabled_reason }),
             selected_row_count,
             selected_column_count: hide_column_targets.length,
-            ...(hide_spans_pending_column
-                ? { hide_columns_disabled_reason: PENDING_COLUMN_HIDE_MESSAGE }
+            ...(hide_spans_pending_column || first_rows_only
+                ? { hide_columns_disabled_reason: first_rows_only ? FIRST_ROWS_WAIT_MESSAGE : PENDING_COLUMN_HIDE_MESSAGE }
                 : {}),
             can_clear_highlight: pending_selection_has_highlight
                 || highlight_selection_may_have_renderable_highlight(
@@ -15579,9 +15589,13 @@ export function GridShell({
                 onHeaderClicked={focus_header_column}
                 onHeaderContextMenu={on_header_context_menu}
                 onVisibleRegionChanged={on_visible_region_changed}
-                onColumnResizeStart={handle_column_resize_start}
-                onColumnResize={handle_column_resize}
-                onColumnResizeEnd={handle_column_resize_end}
+                {...(first_rows_only
+                    ? {}
+                    : {
+                        onColumnResizeStart: handle_column_resize_start,
+                        onColumnResize: handle_column_resize,
+                        onColumnResizeEnd: handle_column_resize_end,
+                    })}
                 onItemHovered={on_item_hovered}
                 onMouseMove={on_mouse_move}
                 onCellsEdited={on_cells_edited_for_glide}
@@ -15679,13 +15693,15 @@ export function GridShell({
               * permutation the user was looking at, which makes a permuted view an
               * ordinary case.
               */}
-            <RowResizeOverlay
-                ref={row_resize_ref}
-                on_resize_start={handle_row_resize_start}
-                on_resize={handle_row_resize_drag}
-                on_resize_end={handle_row_resize_end}
-                on_fit={on_row_fit === undefined ? undefined : handle_row_border_double_click}
-            />
+            {!first_rows_only && (
+                <RowResizeOverlay
+                    ref={row_resize_ref}
+                    on_resize_start={handle_row_resize_start}
+                    on_resize={handle_row_resize_drag}
+                    on_resize_end={handle_row_resize_end}
+                    on_fit={on_row_fit === undefined ? undefined : handle_row_border_double_click}
+                />
+            )}
             {cell_tooltip && (
                 <div
                     ref={cell_tooltip_el_ref}
@@ -15820,7 +15836,7 @@ export function GridShell({
                             // custom height, and counts the rows that do: the
                             // rows the reset changes, as its step in undo
                             // history counts them. Pending Rows keep theirs.
-                            ...(reset_row_count > 0
+                            ...(reset_row_count > 0 && !first_rows_only
                                 ? {
                                     reset_row_count,
                                     // The menu's rows are the host's display
@@ -15896,7 +15912,9 @@ export function GridShell({
                         : has_pending
                             ? { transform_disabled_reason: PENDING_COLUMN_TRANSFORM_MESSAGE }
                             : {})}
-                    {...(has_pending ? { hide_disabled_reason: PENDING_COLUMN_HIDE_MESSAGE } : {})}
+                    {...(has_pending || first_rows_only
+                        ? { hide_disabled_reason: first_rows_only ? FIRST_ROWS_WAIT_MESSAGE : PENDING_COLUMN_HIDE_MESSAGE }
+                        : {})}
                     {...(structure === undefined ? {} : { structure })}
                     on_copy={() => copy_source_selection({
                         y: 0,
@@ -16005,6 +16023,7 @@ export function GridShell({
                             height: row_count,
                         }, true)}
                         on_hide={() => hide_source_column(source_column)}
+                        {...(first_rows_only ? { hide_disabled_reason: FIRST_ROWS_WAIT_MESSAGE } : {})}
                         {...(!source_rename_offered && menu_edits_shown && column_structure_offered
                             ? {
                                 // CSV and TSV rename only new columns.

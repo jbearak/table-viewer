@@ -16,8 +16,8 @@ export type ObservedFileParquetSource = ObservedFileSource<FileParquetDataSource
 /**
  * Parquet source for a file on disk. The reader reads through the
  * descriptor this source holds, the pages each window needs together (see
- * `ParquetFileReads`), and the source hashes the same descriptor when it
- * opens.
+ * `ParquetFileReads`), and the source hashes the same descriptor, when
+ * it opens or later.
  */
 export class FileParquetDataSource extends ParquetReaderSource {
     private constructor(
@@ -102,6 +102,11 @@ export class FileParquetDataSource extends ParquetReaderSource {
     close(): void {
         super.close();
         this.file?.close();
+    }
+
+    async read_digest(is_cancelled: () => boolean): Promise<string> {
+        if (this.file === null) throw new Error('Parquet source is closed');
+        return this.file.read_digest(is_cancelled);
     }
 
     async physical_content_matches(

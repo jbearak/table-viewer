@@ -192,6 +192,60 @@ function ack(
     session.handle_snapshot_applied(delivered.identity, disposition);
 }
 
+describe('a file shown before its digest was read', () => {
+    async function shown() {
+        const opened = make_session();
+        opened.session.replace_adoption(adoption({ undigested: true }));
+        opened.session.ready();
+        await settle();
+        return opened;
+    }
+
+    it('is not taken for the stored digest, nor for another, until its own is recorded', async () => {
+        const { session, posted } = await shown();
+        ack(session, snapshot(posted));
+        expect(session.acknowledged_current()).toBe(true);
+        expect(session.can_reuse_source('authority-digest')).toBe(false);
+        expect(session.can_reuse_source('another')).toBe(false);
+        expect(session.acknowledged_physical_digest()).toBeUndefined();
+
+        session.record_digest('authority-digest');
+        expect(session.can_reuse_source('authority-digest')).toBe(true);
+        expect(session.acknowledged_physical_digest()).toBe('authority-digest');
+        await settle();
+        expect(posted).toHaveLength(1);
+        expect(session.acknowledged_current()).toBe(true);
+    });
+
+    it('goes on under the authority the renderer was shown, whatever the digest is', async () => {
+        const { session, posted } = await shown();
+        ack(session, snapshot(posted));
+        const { authority: shown_authority, sourceBasis } = snapshot(posted).identity;
+        session.record_digest('new-digest');
+        await settle();
+        // What the renderer asks for against these rows is still current.
+        expect(posted).toHaveLength(1);
+        expect(session.acknowledged_identity()).toEqual(snapshot(posted).identity);
+        expect(session.acknowledged_physical_digest()).toBe('new-digest');
+
+        session.deliver_current_material();
+        await settle();
+        expect(snapshot(posted).identity).toMatchObject({ authority: shown_authority, sourceBasis });
+    });
+
+    it('changes nothing about an adoption that was committed', async () => {
+        const { session, posted } = make_session();
+        session.replace_adoption(adoption());
+        session.ready();
+        await settle();
+        ack(session, snapshot(posted));
+        session.record_digest('new-digest');
+        await settle();
+        expect(posted).toHaveLength(1);
+        expect(session.can_reuse_source('authority-digest')).toBe(true);
+    });
+});
+
 describe('PanelSession lifecycle and reliable snapshot transport', () => {
     it('repeats an adoption\'s savedRequest until the renderer applies a delivery carrying it', async () => {
         const applied: (string | undefined)[] = [];
@@ -541,6 +595,24 @@ describe('PanelSession lifecycle and reliable snapshot transport', () => {
         pending.resolve(true);
         await settle();
         expect(scheduler.pending().map(({ delay }) => delay)).toEqual([100]);
+    });
+
+    it('sends a source that was taken away to nobody but a receiver that reloads', async () => {
+        const { session, scheduler, posted } = make_session();
+        session.ready();
+        session.replace_adoption(adoption());
+        await settle();
+        expect(posted).toHaveLength(1);
+        // Its reply is still out.
+        session.withdraw_current();
+        expect(scheduler.pending()).toEqual([]);
+        ack(session, snapshot(posted));
+        session.wake_delivery();
+        await settle();
+        expect(posted).toHaveLength(1);
+        session.ready();
+        await settle();
+        expect(posted).toHaveLength(2);
     });
 
     it('retransmits after a lost ACK, enters dormant probing, and wakes a new burst', async () => {

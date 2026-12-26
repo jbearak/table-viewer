@@ -114,6 +114,23 @@ describe('RowLoader pages shrunk by the host', () => {
         loader.unpin_rows(pin);
     });
 
+    it('starts over, as after a raise, when the sheet itself comes to need smaller pages', async () => {
+        const { loader, requests, serve } = harness(300);
+        loader.ensure_rows(0, 30);
+        serve();
+        const copy = loader.ensure_rows_loaded(0, 299, 'abandon');
+        expect(requests.map(({ startRow }) => startRow)).toEqual([100, 200]);
+        requests.length = 0;
+        loader.configure(0, 300, 1, true, 2, weight_for(20));
+        expect(await copy).toBe(false);
+        // What a copy goes by, to load the rows again in the new pages.
+        expect(loader.repage_count).toBe(1);
+        expect(requests[0]).toMatchObject({ startRow: 0, count: 20 });
+        // Another sheet or a reload is no such start over.
+        loader.configure(0, 300, 2, true, 2, weight_for(10));
+        expect(loader.repage_count).toBe(1);
+    });
+
     it('keeps its pages for a raise that leaves the page size as it is, and re-renders', () => {
         const { loader, requests, serve, on_change } = harness(1000, weight_for(1));
         loader.ensure_rows(0, 3);
