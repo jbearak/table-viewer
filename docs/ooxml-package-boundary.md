@@ -47,7 +47,7 @@ The package implementation closure is:
 - the OOXML-facing style/run/hyperlink types and `text_styles_equal` from `src/cell-content.ts`
 - `conformance/**`
 
-The following stay in Frames as host adapters:
+The following stay in Table Viewer as host adapters:
 
 - `src/xlsx-package.ts`: CFB/ZIP reads and writes, worksheet routing, atomic package replacement, calc-chain removal, and package serialization;
 - `src/parse-xlsx.ts`: workbook and worksheet reader integration;
@@ -62,7 +62,7 @@ The TypeScript API may retain callback lookups in `XlsxWriteOptions`. The cross-
 1. Create the standalone `@jbearak/ooxml-surgery` package and move the implementation closure above without behavior changes.
 2. Publish JavaScript, declarations, and the versioned `conformance/` directory only. Do not add Rust, Node-API, WASM, postinstall compilation, native artifacts, or a new runtime dependency as part of the extraction.
 3. Keep API version `1` and corpus version `1.0.0`; publish an exact implementation pin equivalent to `conformance/pins/typescript.json`.
-4. Add an exact Frames dependency (no caret) and pin the resolved artifact in the lockfile.
+4. Add an exact Table Viewer dependency (no caret) and pin the resolved artifact in the lockfile.
 5. Before cutover, run the same checked-out corpus once against the in-tree façade and once against the installed package. Require identical output bytes, identical refusal codes, and identical normalized no-authoritative-body outcomes.
 6. Change the `xlsx-package.ts` import from the local façade to `@jbearak/ooxml-surgery`.
 7. In that same #240 cutover, keep the reader bound to the exact moved scanner implementation—either by moving its worksheet core behind the package or through a package-owned reader adapter. Do not copy the scanner or ship local and packaged implementations side by side.
