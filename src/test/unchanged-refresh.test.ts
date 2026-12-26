@@ -12,6 +12,7 @@ import type * as vscode from 'vscode';
 import { content_digest } from '../content-digest';
 import { SourceFileChangedError } from '../data-source/source-file';
 import type { FileSystemPort, ViewerHost } from '../host-ports';
+import type { AuthorityFileStateStore } from '../state';
 import { with_in_memory_authority_transactions } from '../state-authority';
 import type { HostMessage, WebviewMessage } from '../types';
 import {
@@ -99,11 +100,13 @@ async function open(
     {
         file = FILE,
         fs: port = files.hashing,
+        store = with_in_memory_authority_transactions(versioned_state_store().store),
         profile,
         options = {},
     }: {
         readonly file?: string;
         readonly fs?: FileSystemPort;
+        readonly store?: AuthorityFileStateStore;
         readonly profile?: ViewerProfile;
         readonly options?: ViewerControllerOptions;
     } = {},
@@ -115,7 +118,7 @@ async function open(
     const controller = attach_viewer(
         panel as unknown as Parameters<typeof attach_viewer>[0],
         (file.includes(':') ? vscode_mock.Uri.parse(file) : vscode_mock.Uri.file(file)) as unknown as vscode.Uri,
-        with_in_memory_authority_transactions(versioned_state_store().store),
+        store,
         {
             ...base,
             async build_source(...args) {
@@ -709,6 +712,52 @@ describe('a file that moves while it is checked', () => {
 
         expect(await Promise.all([overtaken, newer])).toEqual([false, true]);
         // The overtaken check did not go on to parse.
+        expect(viewer.builds).toHaveLength(1);
+        expect(await viewer.rows()).toEqual(['x', 'b']);
+    });
+
+    it('does not stop a newer load when its own last stat answers late', async () => {
+        const files = disk({ [FILE]: 'h\na\nb\n' });
+        const store = with_in_memory_authority_transactions(versioned_state_store().store);
+        let answer_stat!: () => void;
+        const late_stat = new Promise<void>((resolve) => { answer_stat = resolve; });
+        let let_newer_commit!: () => void;
+        const newer_commit = new Promise<void>((resolve) => { let_newer_commit = resolve; });
+        let opened = false;
+        let stats = 0;
+        let staged = 0;
+        const viewer = await open(files, {
+            fs: {
+                ...files.hashing,
+                async stat(uri) {
+                    const seen = await files.hashing.stat(uri);
+                    // The second stat of a check that finds the same bytes is its last.
+                    if (opened && (stats += 1) === 2) await late_stat;
+                    return seen;
+                },
+            },
+            store: {
+                ...store,
+                async stage_authority_transaction(...args) {
+                    if (opened && (staged += 1) === 1) await newer_commit;
+                    return store.stage_authority_transaction(...args);
+                },
+            },
+        });
+        opened = true;
+        files.write(FILE);
+        const overtaken = viewer.controller.refresh_if_changed();
+        await vi.waitFor(() => expect(stats).toBe(2));
+        files.write(FILE, 'h\nx\nb\n');
+        const newer = viewer.controller.refresh_if_changed();
+        await vi.waitFor(() => expect(staged).toBe(1));
+
+        answer_stat();
+        expect(await overtaken).toBe(false);
+        let_newer_commit();
+
+        // At its first try: stopped, it would have built the file again.
+        expect(await newer).toBe(true);
         expect(viewer.builds).toHaveLength(1);
         expect(await viewer.rows()).toEqual(['x', 'b']);
     });
