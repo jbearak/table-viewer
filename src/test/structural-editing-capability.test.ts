@@ -84,7 +84,7 @@ describe('structural_editing_capability', () => {
         expect(refused.supported === false && refused.moveReason).toMatch(/^Can't move rows on this sheet: /);
     });
 
-    it('refuses columns on a delimited source wider than Frames can restructure', () => {
+    it('refuses columns on a delimited source wider than Table Viewer can restructure', () => {
         const [wide] = structural_editing_capability('csv', observation, [{ sourceRowCount: 1, columnCount: 300 }]).sheets;
         expect(wide.rows).toEqual({ supported: true });
         expect(wide.columns).toEqual({ supported: false, reason: TOO_WIDE_TO_RESTRUCTURE_MESSAGE });

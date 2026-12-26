@@ -153,7 +153,7 @@ describe('committed_formula_fields', () => {
         const fields = committed_formula_fields('=INDEX(A:A,1):B5', true, workbook(delete_data_rows([2])), 0);
         expect(fields).toEqual({
             kind: 'refused',
-            reason: "Frames can't adjust the reference `INDEX(A:A,1):B5` while rows on this sheet"
+            reason: "Table Viewer can't adjust the reference `INDEX(A:A,1):B5` while rows on this sheet"
                 + ' are being inserted, deleted, or moved.',
         });
         // The same formula is fine while nothing moves.
@@ -423,7 +423,7 @@ describe('editing formulas against a layout', () => {
         expect(result).toBe(false);
         expect(store.size()).toBe(0);
         expect(refused).toHaveBeenCalledWith(
-            "Frames can't adjust the reference `INDEX(A:A,1):B5` while rows on this sheet"
+            "Table Viewer can't adjust the reference `INDEX(A:A,1):B5` while rows on this sheet"
                 + ' are being inserted, deleted, or moved.',
         );
     });

@@ -9855,7 +9855,7 @@ export function App(): React.JSX.Element {
                             if (history_document_ref.current !== replay_document) return;
                             if (typeof valid === 'object') {
                                 const said = valid.reason === 'olderReceipt'
-                                    ? "Can't undo appended rows saved by an older version of Frames: "
+                                    ? "Can't undo appended rows saved by an older version of Table Viewer: "
                                         + "what it recorded can't show that they are safe to remove."
                                     : "Can't undo appended rows because the worksheet changed after they were saved.";
                                 // A removal an earlier Undo staged is that step's,
