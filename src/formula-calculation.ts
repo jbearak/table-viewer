@@ -740,8 +740,8 @@ export function* calculate_workbook_formula_steps(
     let nested_deep: 'stack' | 'recurse' | 'skip' = 'stack';
     /** Whether any formula has needed a stack of its own. */
     let outgrew_stack = false;
-    /** The formulas that read one still being evaluated. */
-    const closed_loops = new Set<string>();
+    /** What formulas came to before the calculation started over. */
+    const earlier = new Map<string, Scalar>();
     /** The formulas on the way to where a skipped target was too deep. */
     const leads_deep = new Set<string>();
     /**
@@ -1310,10 +1310,7 @@ export function* calculate_workbook_formula_steps(
             if (key === resume_at) resume_at = undefined;
             return cached;
         }
-        if (visiting.has(key)) {
-            closed_loops.add(address_key(unfinished[unfinished.length - 1]));
-            return CYCLE;
-        }
+        if (visiting.has(key)) return CYCLE;
         if (leads_deep.has(key)) throw NESTED_TOO_DEEP;
         const overflowed = waited_for.get(key);
         const tried_as = overflowed && address_key(overflowed);
@@ -1381,7 +1378,10 @@ export function* calculate_workbook_formula_steps(
             visiting.add(key);
             unfinished.push(address);
             nesting += 1;
-            const value = yield* new Parser(formula, address.sheetIndex, address.row).parse();
+            const parsed = yield* new Parser(formula, address.sheetIndex, address.row).parse();
+            // Which error a loop shows depends on where it was entered, so one
+            // evaluated again keeps the first: all that read it show the same.
+            const value = earlier.get(key) ?? parsed;
             nesting -= 1;
             unfinished.pop();
             visiting.delete(key);
@@ -1509,11 +1509,8 @@ export function* calculate_workbook_formula_steps(
         for (nested_deep of ['recurse', 'skip'] as const) {
             output_budget.remaining = outputs_remaining;
             work_remaining = max_work;
-            // Which error a loop shows depends on where it was entered, so it
-            // stays closed where it was: every formula shows the same as before.
-            const closed = [...closed_loops].map((key) => [key, memo.get(key)] as const);
+            for (const [key, value] of memo) earlier.set(key, value);
             memo.clear();
-            for (const [key, value] of closed) if (value) memo.set(key, value);
             waited_for.clear();
             range_memo = new FormulaRangeMemo();
             if (yield* calculate_targets()) break;

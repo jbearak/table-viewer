@@ -337,6 +337,17 @@ describe('long chains of formulas', () => {
         ]);
     });
 
+    it('keeps the other results when a deep formula of a loop uses up the budget', () => {
+        // B1 reads itself, and then a chain that overflows the native stack: plain recursion skips it, and A1 with it.
+        const others = Array.from({ length: 200 }, (_, index) => target(index, 3));
+        const rows = Array.from({ length: 20_000 }, (_, index): Cell[] => [
+            index === 0 ? '=B1+SUM(E1:E20000)' : null, index === 0 ? '=B1+C1' : null,
+            index < 5_000 ? `=C${index + 2}+1` : null, index < others.length ? '=E1*3' : null, 2,
+        ]);
+        const results = with_budget(workbook(rows).source, { edits: [], targets: [target(0, 0), ...others] }, 50_000);
+        expect(results).toEqual(others.map(() => '6'));
+    });
+
     it.each([
         ['fits the native stack', 300, 200, 9_000, 10_000, 30],
         ['overflows it', 20_000, 1, 20_000, 200_000, 300],
