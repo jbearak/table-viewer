@@ -358,6 +358,26 @@ describe('reads of an alignment', () => {
         expect(await most(bytes)).toBe(rows);
     });
 
+    it('reads fewer rows when the text of a Stata table is too much for one read', async () => {
+        const rows = 700;
+        const file = (edited: number) => stata([{
+            name: 's', type: 'strL', values: Array.from({ length: rows }, (_, row) => row === edited ? 'edited' : `text ${row % 5}`),
+        }]);
+        const [original, modified] = [await file(-1), await file(650)];
+        const { decode } = DtaDataSource.prototype as unknown as { decode(columns: number[], start: number, count: number): unknown };
+        const counts: number[] = [];
+        // From row 300 on every row repeats the longest text there may be.
+        vi.spyOn(DtaDataSource.prototype as unknown as { decode: typeof decode }, 'decode').mockImplementation(function (this: unknown, columns, start, count) {
+            if (Math.min(count, start + count - 300) > 100) {
+                throw new Error('Could not read Stata file', { cause: Object.assign(new Error('read fewer rows'), { code: 'DTA_TOO_LARGE' }) });
+            }
+            counts.push(count);
+            return decode.call(this, columns, start, count);
+        });
+        expect(await align_sheet(original, modified, matched)).toMatchObject({ changedCells: 1, changedRowIndices: [650] });
+        expect(Math.max(...counts)).toBeGreaterThan(200);
+    });
+
     it('lets go of the text of rows that were too many to compare at once', async () => {
         const rows = 2000;
         const text = (row: number) => `${row} `.padEnd(5000, 'x');

@@ -86,7 +86,8 @@ const STORED_CELLS_PER_READ = 512 * 1024;
 export const STORED_BYTES_PER_READ = 8 * 1024 * 1024;
 /**
  * Rows and cells it decodes at a time of a table with a strL, which many rows
- * may share: the reader copies it for each, and stops a read of too many.
+ * may share: the reader copies it for each. It stops a read of too many (see
+ * `is_read_too_large`), which is then done in smaller parts.
  */
 const STORED_STRL_ROWS_PER_READ = 512;
 const STORED_STRL_CELLS_PER_READ = 64 * 1024;
@@ -403,14 +404,21 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
         if (this.all_columns.length === 0) return;
         const strl = this.variables.some((variable) => variable.type === 'strL');
         const row_bytes = this._meta.sheets[0].estimatedRowBytes!;
-        const per_read = Math.max(1, Math.min(
+        let per_read = Math.max(1, Math.min(
             strl ? STORED_STRL_ROWS_PER_READ : Number.POSITIVE_INFINITY,
             Math.floor((strl ? STORED_STRL_CELLS_PER_READ : STORED_CELLS_PER_READ) / this.all_columns.length),
             Math.floor(STORED_BYTES_PER_READ / Math.max(1, row_bytes)),
         ));
-        for (let at = 0; at < count; at += per_read) {
+        for (let at = 0; at < count;) {
             const rows = Math.min(per_read, count - at);
-            const decoded = this.decode(this.all_columns, start + at, rows) as Column[];
+            let decoded: Column[];
+            try {
+                decoded = this.decode(this.all_columns, start + at, rows) as Column[];
+            } catch (error) {
+                if (rows === 1 || !is_read_too_large(error)) throw error;
+                per_read = Math.ceil(rows / 2);
+                continue;
+            }
             for (let column = 0; column < decoded.length; column++) {
                 const values = decoded[column];
                 if (values.kind === 'string' && this.variables[column].type === 'strL') {
@@ -426,6 +434,7 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
                 };
                 still_open();
             }
+            at += rows;
         }
     }
 
@@ -962,6 +971,12 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
             );
         }
     }
+}
+
+/** Whether a Stata read stopped because the strings of its rows come to too many bytes. */
+function is_read_too_large(error: unknown): boolean {
+    return error instanceof Error
+        && ((error as NodeJS.ErrnoException).code === 'DTA_TOO_LARGE' || is_read_too_large(error.cause));
 }
 
 function assert_text_strl_size(value: string | Uint8Array): void {
