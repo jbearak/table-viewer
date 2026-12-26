@@ -326,6 +326,21 @@ describe('the budget for kept columns', () => {
         expect(cache.get(0, 0)?.ranks.text?.count).toBe(4);
     });
 
+    it('drops no other column for one whose order is over the budget', async () => {
+        const source = new Source([
+            Array.from({ length: ROWS }, (_, row) => text(`Group ${row % 4}`)),
+            Array.from({ length: ROWS }, (_, row) => text(`Name ${(row * 37) % ROWS}`)),
+        ]);
+        // Room for the codes and kinds of the second column, but not for its order.
+        const cache = cache_of(RANKED - 1);
+        await order_of(source, sorted_by(0), cache);
+        expect(await order_of(source, sorted_by(1), cache)).toEqual(await order_of(source, sorted_by(1)));
+        expect(cache.get(0, 1)).toBeUndefined();
+        source.take_scans();
+        await order_of(source, sorted_by(0, 'desc'), cache);
+        expect(source.take_scans()).toEqual([]);
+    });
+
     it('holds every open viewer to one total, and takes from the one used longest ago', async () => {
         const source = table();
         const viewers = [0, 1, 2].map(() => cache_of(undefined, RANKED * 2));

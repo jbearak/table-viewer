@@ -2,8 +2,12 @@ import { Buffer } from 'node:buffer';
 
 const PAGE_BITS = 12;
 const TEXTS_PER_PAGE = 1 << PAGE_BITS;
-/** Past this a page's texts are long enough that their own overhead no longer matters. */
-const MAX_PAGE_CHARACTERS = 4 * 1024 * 1024;
+/**
+ * Past this, 64 characters a text, a page's texts stay strings of their own:
+ * their overhead matters less, and one the source holds anyway, as an Excel
+ * file's shared strings are, costs nothing however many rows repeat it.
+ */
+const MAX_PAGE_CHARACTERS = TEXTS_PER_PAGE * 64;
 const LONG_TEXT_OVERHEAD_BYTES = 24;
 
 type Page =

@@ -27,4 +27,10 @@ describe('TextPool', () => {
         expect(pool_of(narrow).bytes).toBe(4 * 4_096 + ends);
         expect(pool_of([...narrow.slice(1), '日本日本']).bytes).toBe(2 * 4 * 4_096 + ends);
     });
+
+    it('makes no copies of long text that repeats', () => {
+        const long = '文'.repeat(1_024);
+        const pool = pool_of(Array.from({ length: 4_096 }, () => long));
+        expect((pool as unknown as { pages: string[][] }).pages[0][4_095]).toBe(long);
+    });
 });

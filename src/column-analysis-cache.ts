@@ -54,9 +54,18 @@ export class ColumnAnalysisLruCache implements ColumnAnalysisCache {
                 };
             }
         }
-        // One too big to keep must not push out the ones that fit.
+        // One too big to keep must not push out the ones that fit. That counts
+        // the order a sort is about to add: without it, a column gets only room
+        // that nothing else uses.
         const smallest = text_is_worth_dropping(analysis) ? without_texts(analysis) : analysis;
-        if (column_analysis_bytes(smallest) > Math.min(this.max_bytes, this.max_total_bytes)) return;
+        const bytes = column_analysis_bytes(smallest);
+        const order_bytes = analysis.ranks.number === undefined && analysis.ranks.text === undefined
+            ? analysis.valueKinds.length * Uint32Array.BYTES_PER_ELEMENT
+            : 0;
+        if (bytes + order_bytes > Math.min(this.max_bytes, this.max_total_bytes)) {
+            if (bytes > this.unused_bytes(previous)) return;
+            analysis = smallest;
+        }
         if (previous !== undefined) this.remove(previous);
         const kept: KeptColumn = {
             cache: this, sheet_index, key, analysis, bytes: column_analysis_bytes(analysis),
@@ -75,6 +84,18 @@ export class ColumnAnalysisLruCache implements ColumnAnalysisCache {
 
     clear(): void {
         for (const kept of [...this.columns.values()]) this.remove(kept);
+    }
+
+    /** What this viewer can still keep once `replaced` is gone. */
+    private unused_bytes(replaced: KeptColumn | undefined): number {
+        let own = 0;
+        let total = 0;
+        for (const kept of kept_columns) {
+            if (kept === replaced) continue;
+            total += kept.bytes;
+            if (kept.cache === this) own += kept.bytes;
+        }
+        return Math.min(this.max_bytes - own, this.max_total_bytes - total);
     }
 
     remove(kept: KeptColumn): void {
