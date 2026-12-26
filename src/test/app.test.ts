@@ -35005,6 +35005,32 @@ describe('the first rows of an .xlsx, shown while the rest is read', () => {
         expect(grid_stub().getAttribute('data-mount-id')).toBe(mounted);
     });
 
+    it.each(['has no result', 'reads an edited cell'])('calculates a formula past the first rows that %s', async (which) => {
+        const [large] = make_meta(['Large']).sheets;
+        const formulas = [599, 1];
+        const whole = {
+            ...large, formulaCells: formulas, formulaDependencies: [...formulas, 0, 0, 0, 0, 0],
+            ...(which === 'has no result' ? { pendingFormulaCells: formulas } : {}),
+        };
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message({ hasFormatting: false, sheets: [large] }, { configuration: { firstRowsOf: 0 }, capabilities: caps }));
+        await dispatch_host_message(refresh_snapshot_message(
+            { hasFormatting: false, sheets: [whole] },
+            { generation: 1, sourceGeneration: 1, reason: 'ready', capabilities: caps },
+        ));
+        if (which === 'reads an edited cell') {
+            expect(sent(post_message, 'requestFormulaCalculation')).toEqual([]);
+            await request_edit_session();
+            await dispatch_host_message({
+                type: 'editSessionResult', granted: true, editSessionId: 'mine', sheetIndex: 0,
+                pendingEdits: { '0:0': { value: '3', base: '2' } },
+            });
+        }
+        expect(sent(post_message, 'requestFormulaCalculation')).toEqual([
+            expect.objectContaining({ targets: [{ sheetIndex: 0, row: 599, column: 1 }] }),
+        ]);
+    });
+
     it('shows no rows of another worksheet, keeps it chosen, and stores the choice once it can', async () => {
         const post_message = await show_first_rows();
         await click_sheet_tab('Other');

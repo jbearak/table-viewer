@@ -3717,6 +3717,8 @@ export function App(): React.JSX.Element {
             header_formula_signature,
             pending_header_formula_signature,
             prospective_formula_row_counts,
+            // The rest of the workbook, with its formulas, comes under the same generation.
+            first_rows_of,
         ]);
     const prospective_formula_sheets = useMemo(() => (meta?.sheets ?? []).map(
         (sheet, sheetIndex) => ({
