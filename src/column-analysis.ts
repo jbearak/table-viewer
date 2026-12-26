@@ -74,8 +74,8 @@ export interface ValueRanks {
  * One column as a sort or filter reads it. The values are numbered from 0 in
  * the order rows first hold them, and each row keeps only its value's number,
  * so a filter asks once per value and a sort only orders ranks. A column of
- * mostly distinct values gives each row its own, so two values may be spelled
- * alike.
+ * mostly distinct values, or of very many, gives each further row its own, so
+ * two values may be spelled alike.
  */
 export interface ColumnValues {
     /** Row -> its value's number plus 1; 0 for a missing cell. */
