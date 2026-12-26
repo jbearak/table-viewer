@@ -462,7 +462,7 @@ describe('an .xlsx parsed off the main thread', () => {
         expect(warning).not.toHaveBeenCalled();
     });
 
-    it('says there is not enough memory after one try', async () => {
+    it('says there is not enough memory after one try of a file that has settled', async () => {
         const viewer = await opened();
         const error = vi.spyOn(vscode_mock.window, 'showErrorMessage');
         viewer.opener.hold();
