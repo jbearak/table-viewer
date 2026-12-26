@@ -129,15 +129,19 @@ shows that row empty after all, as in a damaged Parquet file, the walk goes on.
 - **Parquet and .dta**, sorted or filtered: rows far apart in the file each cost
   a read of their own, so the rows are taken in the order shown a piece at a
   time (256 rows, then 512, and so on), and those of a piece are read in the
-  file's order, keeping the match that comes first as shown. Once a piece took
-  about a quarter of the reads the whole file would, all that is left is searched
-  the same way at once. So a near match takes a few reads, and a far one little
-  more than reading the file. A stretch of 256 rows is read whole when a view
-  shows more than one row in three of it, which is quicker than reading them
-  apart. Where a column can hold text of any length (`rows_weigh_alike`), a row
-  the view hides, or shows much further on, could be far heavier than those
-  wanted, so there only a stretch all of whose rows are wanted is. Otherwise only
-  the rows shown are read, 256 together, or up to 1,024 while that is quick and
+  file's order, keeping the match that comes first as shown. So a near match
+  takes a few reads. What a far one takes depends on the file:
+  - Where no column can hold text of any length (`rows_weigh_alike`), a stretch
+    of 256 rows is read whole when the view shows more than one row in three of
+    it, which is quicker than reading them apart. Once a piece took about a
+    quarter of the reads the whole file would, all that is left is searched the
+    same way at once.
+  - Elsewhere a row the view hides, or shows much further on, could be far
+    heavier than those wanted, so a stretch is read whole only when all its rows
+    are wanted. Reading all that is left at once would save little, and put off
+    a match, so a piece is at most a sixteenth of the file.
+
+  Rows read apart are read 256 together, or up to 1,024 while that is quick and
   their text is within the 8 MB the grid reads ahead. Rows heavy enough for the
   grid to page them by fewer are read as many together as the grid reads.
 - **Others**: rows are read as the grid's pages are, in larger blocks.

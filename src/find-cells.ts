@@ -48,8 +48,13 @@ const ON_DEMAND_READ_ROWS = 256;
 const SPARSE_ROWS = 3;
 /** The most of them read together, while that is quick and light: as many as the grid reads ahead. */
 const MOST_READ_TOGETHER = 1_024;
-/** All that is left is searched at once when this many times the last piece's reads would read the file. */
+/**
+ * Where rows read in a row take less time, all that is left is searched at once
+ * when this many times the last piece's reads would read the file.
+ */
 const PIECES_LEFT = 4;
+/** Elsewhere that would only put off a match, and a piece is at most the file's rows divided by this. */
+const LEAST_PIECES = 16;
 /** An answer is posted once it holds this much; the window asks for the rest. */
 const MAX_FOUND_CELLS = 4_096;
 const MAX_FOUND_BYTES = 4 * 1024 * 1024;
@@ -97,6 +102,8 @@ class CellSearch {
     private readonly sheet: SheetMeta;
     private readonly on_demand: boolean;
     private readonly on_demand_rows: number;
+    /** Whether a row read along with those wanted costs little (see `SPARSE_ROWS`). */
+    private readonly alike: boolean;
     /** How many rows apart in such a file are read together now. */
     private read_together: number;
     private readonly matches: (text: string) => boolean;
@@ -120,7 +127,9 @@ class CellSearch {
         this.sheet = source.meta().sheets[request.sheetIndex];
         this.on_demand = this.sheet.readsFileOnDemand === true;
         // Heavy rows, which the grid pages by fewer, are read by as few here.
-        this.on_demand_rows = request.pageRows < GRID_PAGE_ROWS ? request.pageRows : ON_DEMAND_READ_ROWS;
+        const heavy = request.pageRows < GRID_PAGE_ROWS;
+        this.on_demand_rows = heavy ? request.pageRows : ON_DEMAND_READ_ROWS;
+        this.alike = !heavy && source.rows_weigh_alike?.(request.sheetIndex) === true;
         this.read_together = this.on_demand_rows;
         this.matches = find_matcher(request.query, request.locale)!;
         this.changed = new ChangedCells(request.changed);
@@ -278,7 +287,9 @@ class CellSearch {
                 return this.answer(position);
             }
             start = end + direction;
-            size = piece.read * PIECES_LEFT >= grid_rows.length ? Infinity : size * 2;
+            size *= 2;
+            if (!this.alike) size = Math.min(size, Math.max(this.on_demand_rows, Math.ceil(grid_rows.length / LEAST_PIECES)));
+            else if (piece.read * PIECES_LEFT >= grid_rows.length) size = Infinity;
         }
         return this.answer(to);
     }
@@ -314,28 +325,25 @@ class CellSearch {
             }
         });
         const heavy = pageRows < GRID_PAGE_ROWS;
-        const alike = !heavy && this.source.rows_weigh_alike?.(this.request.sheetIndex) === true;
         // Rows of sparse stretches, read together, because some files take as
         // long to read one row as to read many. The rows of a stretch after
         // them join them or have them read first, so that none is passed over.
         let few: number[] = [];
         const read_few = async () => {
             let left = few;
+            let together = few.length > this.on_demand_rows;
             few = [];
             for (;;) {
                 left = left.filter((row) => comes_first(grid_rows[row]));
                 if (left.length === 0) return;
                 const began = performance.now();
                 let wanted = ascending(left);
-                let rows: ReadRow[] | undefined;
-                if (wanted.length > this.on_demand_rows) {
-                    rows = this.rows.read_ahead(wanted);
-                    if (rows === undefined) {
-                        this.read_together = this.on_demand_rows;
-                        wanted = ascending(left.slice(0, this.on_demand_rows));
-                    }
+                let rows = together ? this.rows.read_ahead(wanted) : undefined;
+                if (rows === undefined) {
+                    together = false;
+                    wanted = ascending(left.slice(0, this.on_demand_rows));
+                    rows = this.rows.read_projected_rows(wanted);
                 }
-                rows ??= this.rows.read_projected_rows(wanted);
                 left = left.slice(wanted.length);
                 test(rows, (index) => grid_rows[wanted[index]]);
                 const took = performance.now() - began;
@@ -355,8 +363,8 @@ class CellSearch {
             for (let offset = 0; offset < shown.length; offset += 1) {
                 if (comes_first(shown[offset])) wanted.push(at + offset);
             }
-            read += Math.min(shown.length, wanted.length * (heavy ? 1 : SPARSE_ROWS));
-            const dense = alike
+            read += Math.min(shown.length, wanted.length * SPARSE_ROWS);
+            const dense = this.alike
                 ? wanted.length * SPARSE_ROWS > shown.length
                 : !heavy && wanted.length === shown.length;
             if (dense && few.length + wanted.length > this.on_demand_rows) await read_few();

@@ -497,7 +497,7 @@ describe('find_cells', () => {
     });
 
     describe('a sorted sheet read from its file on demand', () => {
-        const rows = 40_000;
+        const rows = 40_040;
         const on_demand = { pagedByMeasuredText: true, readsFileOnDemand: true };
         /** Rows shown shuffled, the same way each time, with the last tenth filtered out. */
         const shuffled = () => {
@@ -607,6 +607,39 @@ describe('find_cells', () => {
             }
         });
 
+        it('keeps to as many rows at a time as are not slow, though a few at the end of a piece are quick', async () => {
+            const order = shuffled();
+            const none = sheet(new Set(), { alike: false });
+            const read = none.read_rows_indexed.getMockImplementation()!;
+            let now = 0;
+            none.read_rows_indexed.mockImplementation((sheet_index, wanted) => {
+                // 512 rows are neither quick nor slow, and the 455 a piece ends with are quick.
+                now += wanted.length / 60;
+                return read(sheet_index, wanted);
+            });
+            const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+            try {
+                await search(none.source, { rowRuns: [0, 0, order.length], to: { row: order.length - 1, column: 2 } }, order);
+            } finally {
+                clock.mockRestore();
+            }
+            expect(Math.max(...none.read_rows_indexed.mock.calls.map(([, wanted]) => wanted.length))).toBe(512);
+        });
+
+        it('reads on past a match by no more than a sixteenth of a file whose rows are read one by one', async () => {
+            const order = shuffled();
+            for (const over of [{ pageRows: 100 }, { pageRows: 50 }]) {
+                for (const at of [14_000, 30_000]) {
+                    const far = sheet(new Set([order[at]]), { alike: false });
+                    expect(await search(far.source, {
+                        rowRuns: [0, 0, order.length], to: { row: order.length - 1, column: 2 }, ...over,
+                    }, order)).toMatchObject({ reached: { row: at } });
+                    expect(alone(far) + far.read_rows.mock.calls.reduce((sum, [, , count]) => sum + count, 0))
+                        .toBeLessThan(at + rows / 16 + 256);
+                }
+            }
+        });
+
         it('reads no row a filter hides, or a sort puts further on, where one could be much heavier', async () => {
             // Every other row of the first half, and all of the second.
             const kept = Uint32Array.from({ length: rows * 0.75 }, (_, i) => (i < rows / 4 ? i * 2 : i + rows / 4));
@@ -631,6 +664,13 @@ describe('find_cells', () => {
         it('reads no more than 256 rows together once their text is too much', async () => {
             const kept = Uint32Array.from({ length: rows / 2 }, (_, row) => row * 2);
             const some_heavy = sheet(new Set([30_000]), { alike: false, heavy: (row) => row >= 10_000 && row < 20_000 });
+            const read_ahead = some_heavy.source.read_rows_ahead!;
+            let refused = 0;
+            some_heavy.source.read_rows_ahead = (...args) => {
+                const read = read_ahead(...args);
+                if (read === undefined) refused += 1;
+                return read;
+            };
             let now = 0;
             const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
             try {
@@ -640,9 +680,12 @@ describe('find_cells', () => {
             } finally {
                 clock.mockRestore();
             }
-            const most = (from: number, to: number) => Math.max(...some_heavy.read_rows_indexed.mock.calls
-                .filter(([, wanted]) => wanted[0] >= from && wanted[0] < to).map(([, wanted]) => wanted.length));
+            const in_part = (from: number, to: number) => some_heavy.read_rows_indexed.mock.calls
+                .map(([, wanted]) => wanted).filter((wanted) => wanted[0] >= from && wanted[0] < to);
+            const most = (from: number, to: number) => Math.max(...in_part(from, to).map((wanted) => wanted.length));
             expect([most(0, 9_000), most(10_000, 20_000), most(20_000, rows)]).toEqual([1_024, 256, 1_024]);
+            // Tried together once for every batch, not again for what is left of it.
+            expect(refused).toBeLessThan(in_part(10_000, 20_000).length / 2);
             expect(some_heavy.read_rows).not.toHaveBeenCalled();
         });
 
