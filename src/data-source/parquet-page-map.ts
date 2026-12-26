@@ -117,10 +117,12 @@ class CompactReader {
 
 /**
  * Pages kept in memory once read from the index, counting each chunk as
- * `CHUNK_COST` more. Past this only the last chunk's are, and the others are
- * read again when asked for: a file can have tens of thousands of chunks.
+ * `CHUNK_COST` more: about 25 MB. Past this only the last chunk's are, and the
+ * others are read again when asked for. That takes tens of thousands of chunks
+ * of a few pages each, quick to read again: an index of more large ones would
+ * be over the size of one read, and is not used.
  */
-const MAX_KEPT_PAGES = 1 << 16;
+const MAX_KEPT_PAGES = 1 << 20;
 const CHUNK_COST = 16;
 
 /** One column chunk's data pages: page `p` is bytes `starts[p]` to `ends[p]`, from row `rows[p]` of its row group. */
@@ -233,6 +235,18 @@ function read_offset_index(bytes: Uint8Array): ChunkPages | null {
     if (!in_order || pages.starts.length === 0) return null;
     // Copied to their own length: a pushed array keeps room to grow.
     return { starts: pages.starts.slice(), ends: pages.ends.slice(), rows: pages.rows.slice() };
+}
+
+/** Index of the page with `row`, from the first row of each page: the last one that starts there or before. */
+function page_holding(first_rows: readonly number[], row: number): number {
+    let low = 0;
+    let high = first_rows.length;
+    while (low < high) {
+        const middle = (low + high) >>> 1;
+        if (first_rows[middle] <= row) low = middle + 1;
+        else high = middle;
+    }
+    return low - 1;
 }
 
 /** Each top-level column's first leaf column, from the child counts of the schema's depth-first list. */
@@ -350,11 +364,15 @@ export class ParquetPageMap {
             const pages = chunk === undefined ? null : this.pages_of(chunk);
             if (pages === null) continue;
             const first = ranges.length;
-            for (let p = 0, k = r; p < pages.starts.length && k < rows.length; p++) {
+            for (let p = 0, k = r; p < pages.starts.length; p++) {
                 const page_start = group.first_row + pages.rows[p];
-                const page_end = p + 1 < pages.rows.length ? group.first_row + pages.rows[p + 1] : group.end_row;
                 while (k < rows.length && rows[k][0] + rows[k][1] <= page_start) k++;
-                if (k === rows.length || rows[k][0] >= page_end) continue;
+                if (k === rows.length || rows[k][0] >= group.end_row) break;
+                const page_end = p + 1 < pages.rows.length ? group.first_row + pages.rows[p + 1] : group.end_row;
+                if (rows[k][0] >= page_end) {
+                    p = page_holding(pages.rows, rows[k][0] - group.first_row) - 1;
+                    continue;
+                }
                 const step = 2 * k + (rows[k][0] > page_start ? 0 : 1);
                 if (
                     ranges.length === first && chunk.start > 0 && chunk.start < pages.starts[0]

@@ -559,6 +559,36 @@ describe('ParquetFileReads', () => {
 });
 
 describe('ParquetPageMap', () => {
+    it('reads the index of a column once, though columns read together have many pages', () => {
+        // An `OffsetIndex` of Thrift's compact protocol: 50,000 pages of 20 bytes and 32 rows.
+        const count = 50_000;
+        const bytes: number[] = [0x19, 0xfc];
+        const varint = (value: number) => {
+            for (; value > 127; value = Math.floor(value / 128)) bytes.push((value % 128) | 128);
+            bytes.push(value);
+        };
+        varint(count);
+        for (let page = 0; page < count; page++) {
+            for (const [field, value] of [[0x16, 100 + page * 20], [0x15, 20], [0x16, page * 32]]) {
+                bytes.push(field);
+                varint(value * 2);
+            }
+            bytes.push(0);
+        }
+        bytes.push(0);
+        const index = Uint8Array.from(bytes);
+        const subarray = vi.spyOn(index, 'subarray');
+        const chunks = [0, 1].map(() => ({ start: 100, all_dictionary: false, index: { start: 0, end: index.length } }));
+        const map: ParquetPageMap = Reflect.construct(ParquetPageMap, [[0, 1], [{ first_row: 0, end_row: count * 32, chunks }], 0, index]);
+        for (const row of [0, 700_000, 1_599_999]) {
+            for (const column of [0, 1]) {
+                const start = 100 + Math.floor(row / 32) * 20;
+                expect(map.ranges(column, [[row, 1]])).toMatchObject([{ start, end: start + 20 }]);
+            }
+        }
+        expect(subarray).toHaveBeenCalledTimes(2);
+    });
+
     it('names the bytes the reader asks for, in every file with a page index', () => {
         let columns = 0;
         let pages_in_order = 0;
