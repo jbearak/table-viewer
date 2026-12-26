@@ -25,7 +25,7 @@ function read_tail(fd: number): { tail: Uint8Array; size: number } {
 /**
  * Parquet source for a file on disk. The reader reads through the
  * descriptor this source holds, page by page as windows need them, and the
- * source hashes the same descriptor when it opens.
+ * source hashes the same descriptor, when it opens or later.
  */
 export class FileParquetDataSource extends ParquetReaderSource {
     private constructor(
