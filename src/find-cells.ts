@@ -244,8 +244,8 @@ class CellSearch {
     /**
      * Search a sorted or filtered sheet of a source that decodes its file on
      * demand. Rows far apart in the file each cost a read of their own, so the
-     * rows are taken in the order shown a piece at a time, each twice the last,
-     * and those of a piece read in the file's order. A near match is found
+     * rows are taken in the order shown a piece at a time, each up to twice the
+     * last, and those of a piece read in the file's order. A near match is found
      * after few reads, and a far one after little more than reading the file.
      *
      * Returns the grid row to go on from, as shown, when some rows could not be

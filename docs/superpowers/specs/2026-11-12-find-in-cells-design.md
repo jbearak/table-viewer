@@ -139,7 +139,8 @@ shows that row empty after all, as in a damaged Parquet file, the walk goes on.
   - Elsewhere a row the view hides, or shows much further on, could be far
     heavier than those wanted, so a stretch is read whole only when all its rows
     are wanted. Reading all that is left at once would save little, and put off
-    a match, so a piece is at most a sixteenth of the file.
+    a match, so a piece is at most a sixteenth of the file, or 256 rows of a
+    small one.
 
   Rows read apart are read 256 together, or up to 1,024 while that is quick and
   their text is within the 8 MB the grid reads ahead. Rows heavy enough for the
