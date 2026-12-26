@@ -91,6 +91,29 @@ describe('a Parquet sheet paged down for heavy rows', () => {
         source.close();
     });
 
+    it('weighs the changed cells it answers with without keeping the text of the rows they are in', async () => {
+        const count = 1_000;
+        // Every first cell is as long as no other, and long enough for its weight to be remembered.
+        const row = (i: number) => `${'a'.repeat(300 + i)},${'x'.repeat(50_000)}\n`;
+        const source = new CsvDataSource(Buffer.from(Array.from({ length: count }, (_, i) => row(i)).join('')), ',', count);
+        const read_rows = source.read_rows.bind(source);
+        const kept: number[] = [];
+        source.read_rows = (sheet, start, rows) => {
+            kept.push(used());
+            return read_rows(sheet, start, rows);
+        };
+        const answer = await find_cells(source, undefined, {
+            sheetIndex: 0, query: 'zz', locale: 'en-US', formatted: true, columns: [0, 1], rowRuns: [0, 0, count],
+            changed: [0, 0, count - 1], pageRows: 20,
+            from: { row: 0, column: 0 }, to: { row: count - 1, column: 1 }, direction: 1,
+        }, () => false);
+        expect(answer!.cells).toHaveLength(count);
+        expect(kept.length).toBeGreaterThan(5);
+        // The rows hold 50 MB of text; the last read before this one, 10 at most.
+        expect(Math.max(...kept) - kept[0]!).toBeLessThan(15_000_000);
+        source.close();
+    });
+
     it('gives a one-row page that raises the row weight cells of their own, before any floor is set', async () => {
         // A source whose cells are pieces of a 30 MB string, as pqparser's are
         // of a decoded read, and which keeps nothing itself. Its first request

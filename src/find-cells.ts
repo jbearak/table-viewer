@@ -17,6 +17,7 @@ import {
     type SheetMeta,
 } from './data-source/interface';
 import {
+    GRID_PAGE_ROWS,
     MAX_ROW_TEXT_BYTES,
     rendered_cell_weight,
     rows_with_own_text,
@@ -205,7 +206,7 @@ class CellSearch {
      * page of the grid that leaves empty is known only in the shown order.
      */
     private async in_file_order(from_row: number): Promise<FindCellsAnswer | undefined> {
-        const { rowRuns, sheetIndex, columns, direction, formatted, to } = this.request;
+        const { rowRuns, columns, direction, formatted, to, pageRows } = this.request;
         const grid_rows = new Int32Array(this.sheet.rowCount).fill(-1);
         for (const run of runs_between(rowRuns, from_row, to.row, direction)) {
             for (let i = 0; i < run.count; i += 1) grid_rows[this.indices![run.display + i]] = run.grid + i;
@@ -214,10 +215,12 @@ class CellSearch {
         const comes_first = (grid_row: number) => (
             grid_row !== -1 && (best === undefined || (best.position.row - grid_row) * direction > 0)
         );
-        const windows = Math.ceil(grid_rows.length / ON_DEMAND_READ_ROWS);
+        // Heavy rows, which the grid pages by fewer, are read by as few here.
+        const window_rows = pageRows < GRID_PAGE_ROWS ? pageRows : ON_DEMAND_READ_ROWS;
+        const windows = Math.ceil(grid_rows.length / window_rows);
         for (let i = 0; i < windows; i += 1) {
-            const start = (direction === 1 ? i : windows - 1 - i) * ON_DEMAND_READ_ROWS;
-            const shown = grid_rows.subarray(start, start + ON_DEMAND_READ_ROWS);
+            const start = (direction === 1 ? i : windows - 1 - i) * window_rows;
+            const shown = grid_rows.subarray(start, start + window_rows);
             if (!shown.some(comes_first)) continue;
             let rows: ReadRow[];
             try {
@@ -254,13 +257,15 @@ class CellSearch {
 
     /** Add a cell to the answer; whether that makes it big enough to post. */
     private found(position: Position, row: ReadRow, cell: RenderedCell | null): boolean {
+        // Its text can be a slice of all that was read with it, and keep it
+        // until the answer is posted: so can the memo, which holds long texts.
+        const own = rows_with_own_text([[cell]])[0]![0]!;
         this.cells.push({
             ...position,
             ...(row.withheld === 'absent' ? {} : { sourceRow: row.source_row }),
-            // Its text can be a slice of all that was read with it, and keep it until the answer is posted.
-            cell: rows_with_own_text([[cell]])[0]![0]!,
+            cell: own,
         });
-        this.bytes += rendered_cell_weight(cell, this.memo);
+        this.bytes += rendered_cell_weight(own, this.memo);
         return this.cells.length >= MAX_FOUND_CELLS || this.bytes >= MAX_FOUND_BYTES;
     }
 

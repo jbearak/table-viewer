@@ -434,7 +434,8 @@ describe('find_cells', () => {
                     .flatMap((row) => [{ row, column: 1 }, { row, column: 2 }])
                     .filter(({ row, column }) => ((row - from.row) || (column - from.column)) * direction >= 0)
                     .sort((left, right) => ((left.row - right.row) || (left.column - right.column)) * direction)[0];
-                const answer = (await search(source, { rowRuns: [0, 0, order.length], from, to, direction }, order))!;
+                const pageRows = random.pick([100, 7]);
+                const answer = (await search(source, { rowRuns: [0, 0, order.length], from, to, direction, pageRows }, order))!;
                 expect(answer.reached).toEqual(first ?? to);
                 expect(answer.cells.map(({ row, column, sourceRow }) => ({ row, column, sourceRow })))
                     .toEqual(first === undefined ? [] : [{ ...first, sourceRow: order[first.row] }]);
@@ -453,6 +454,13 @@ describe('find_cells', () => {
                 expect(alone(filtered)).toBe(0);
                 expect(filtered.read_rows.mock.calls.reduce((sum, [, , count]) => sum + count, 0)).toBeLessThan(13_000);
             }
+        });
+
+        it('reads heavy rows a page at a time, and no page without one shown', async () => {
+            const { source, read_rows } = sheet(new Set());
+            const kept = Uint32Array.of(6, 7, 300, 20_001);
+            await search(source, { rowRuns: [0, 0, kept.length], pageRows: 4, to: { row: kept.length - 1, column: 2 } }, kept);
+            expect(read_rows.mock.calls.map(([, start, count]) => [start, count])).toEqual([[4, 4], [300, 4], [20_000, 4]]);
         });
 
         it('goes back to the shown order when the file has a part it cannot read', async () => {
