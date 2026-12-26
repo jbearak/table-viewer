@@ -293,6 +293,41 @@ describe('an .xlsx parsed off the main thread', () => {
         expect(JSON.stringify(viewer.stored())).toContain('Paid');
     });
 
+    it('refuses a save made on another program\'s rows while the file goes back to what was saved before', async () => {
+        const viewer = await opened({ bytes: workbook('Alice', 'Bob', 'Open', 'Open') });
+        const session = async (requestId: string) => {
+            await viewer.send({ type: 'requestEditSession', requestId });
+            return (viewer.messages().find((message) => (
+                message.type === 'editSessionResult' && message.requestId === requestId && message.granted
+            )) as { editSessionId: string }).editSessionId;
+        };
+        const save = (editSessionId: string, saveRequestId: string, key: string, value: string) => viewer.send({
+            type: 'saveCsv', operation: { editSessionId, saveRequestId, worksheets: [{
+                sheetIndex: 0, sheetName: 'Data', edits: { [key]: value }, dirtyEdits: { [key]: { value, base: 'Open' } },
+            }] },
+        });
+        const results = () => viewer.messages().flatMap((message) => (message.type === 'saveResult' ? [message.success] : []));
+        viewer.opener.hold();
+        await save(await session('first'), 'first', '3:0', '=1+1');
+        await parsing(viewer, 2);
+        const saved = viewer.file.bytes;
+        viewer.opener.hold(false);
+        await viewer.change(workbook('Bob', 'Alice', 'Open', '2'));
+        expect(await viewer.column('swapped')).toEqual(['Bob', 'Alice', 'Open', '2']);
+        await viewer.applied();
+        const second = await session('second');
+        viewer.opener.hold();
+        const back = viewer.change(saved);
+        await parsing(viewer, 4);
+        const saving = save(second, 'second', '2:0', 'Paid');
+        viewer.opener.hold(false);
+        viewer.opener.jobs.at(-1)!.finish();
+        await Promise.all([back, saving]);
+        await viewer.controller.drain();
+        expect(results()).toEqual([true, false]);
+        expect(viewer.file.bytes).toBe(saved);
+    });
+
     it('loads a save again on a report after its parse failed and the file stopped answering', async () => {
         const viewer = await opened();
         await viewer.send({ type: 'requestEditSession', requestId: 'edit' });

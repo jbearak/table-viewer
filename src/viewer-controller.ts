@@ -3839,8 +3839,8 @@ export function attach_viewer(
     let own_saved: {
         readonly digest: string;
         readonly saveRequestId: string;
-        /** It inserted, removed or moved rows or columns. */
-        readonly structural: boolean;
+        /** The source generation it was made on, unless it inserted, removed or moved rows or columns. */
+        readonly made_on: number | undefined;
     } | undefined;
     const own_save_claim = (digest: string | undefined): string | undefined =>
         own_saved !== undefined && own_saved.digest === digest ? own_saved.saveRequestId : undefined;
@@ -15294,7 +15294,7 @@ export function attach_viewer(
         own_saved = {
             digest: saved_digest,
             saveRequestId: identity.saveRequestId,
-            structural: identity.worksheets.some(({ structuralChanges }) => structuralChanges !== undefined),
+            made_on: identity.worksheets.some(({ structuralChanges }) => structuralChanges !== undefined) ? undefined : save_core.source_generation,
         };
         void refresh_subscription.request('postSave', saved_digest).catch((error) => {
             if (disposed) return;
@@ -17692,7 +17692,9 @@ export function attach_viewer(
             }
             case 'saveCsv':
                 if (editing_supported) {
-                    const save = worker_parses === undefined || own_saved === undefined || own_saved.structural
+                    // Not once another program's change was shown after that Save.
+                    const save = worker_parses === undefined || own_saved === undefined
+                        || own_saved.made_on === undefined || own_saved.made_on !== core?.source_generation
                         ? handle_save(msg.operation, msg.storedCellKeys, msg.liveCellVersions)
                         : handle_early_save(msg, own_saved.digest);
                     active_save_drain = save;
