@@ -1085,10 +1085,11 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
      *
      * A small file can hold a long value that many rows repeat, after short
      * ones. So of rows not read before, one in each of 256 even stretches,
-     * picked at random, is looked at first, which holds no more than a window
-     * does. That finds any run of long values over two stretches long, and
-     * misses 450 scattered ones less than once in 1,000 reads. Past that the
-     * reader's own memory limit stops the read, as it does a window's.
+     * picked at random, is looked at first: as many rows as a window, each with
+     * its own copy of its value. That finds any run of long values over two
+     * stretches long, and misses 450 scattered ones less than once in 1,000
+     * reads. Past that the reader's own memory limit stops the read, as it does
+     * a window's.
      */
     private decode_many(
         column: number,

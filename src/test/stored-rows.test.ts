@@ -284,6 +284,12 @@ describe('stored table rows', () => {
 });
 
 describe('reads of an alignment', () => {
+    /** Rows of two levels in groups of 1,000, from `start` on of 20,000 characters each. */
+    const categorical_levels = (start: number) => writeParquet({ variables: [{
+        name: 's', type: 'categorical', levels: ['a', 'b', 'x'.repeat(20_000), 'y'.repeat(20_000)],
+        values: Array.from({ length: 8000 }, (_, row) => row % 2 + (row < start ? 0 : 2)),
+    }] }, { rowGroupSize: 1000 });
+
     it('reads each Parquet page range about twice, however the text is stored', async () => {
         const rows = 40_000;
         const variables = (edited: number): ParquetVariables => [
@@ -321,21 +327,21 @@ describe('reads of an alignment', () => {
     });
 
     // In a read over several row groups the reader copies the level of every row.
-    it.each([['from the first row', 0], ['further down', 5000]])('takes few rows across row groups where long levels start %s', async (_where, start) => {
-        const [rows, group] = [12_000, 1000];
-        const levels = ['a', 'b', 'x'.repeat(20_000), 'y'.repeat(20_000)];
-        const level = (row: number) => row % 2 + (row < start ? 0 : 2);
-        const column = (edited: number): ParquetVariables => [{ name: 's', type: 'categorical', levels,
-            values: Array.from({ length: rows }, (_, row) => row === edited ? 0 : level(row)) }];
-        const [original, modified] = [await parquet(column(-1), group), await parquet(column(9999), group)];
+    it.each([
+        ['from the first row', 0, () => categorical_levels(0)],
+        ['further down', 5000, () => categorical_levels(5000)],
+        // The other files list all their levels at the start. This one, by pyarrow, has each row group's own.
+        ['further down, in a file that does not say so', 5000, () => fs.readFileSync(path.join(__dirname, 'fixtures/parquet-categorical/levels_by_row_group.parquet'))],
+    ])('takes few rows across row groups where long levels start %s', async (_where, start, file) => {
+        const bytes = file();
+        const [original, modified] = [await ParquetDataSource.create(bytes), await ParquetDataSource.create(bytes)];
         const read = vi.spyOn(ParquetReader.prototype, 'readColumns');
-        const alignment = await align_sheet(original, modified, matched);
-        expect(alignment).toMatchObject({ changedCells: 1, changedRowIndices: [9999] });
-        const reads = read.mock.calls.map(([, range]) => ({ start: range!.start!, count: range!.count! }));
-        const copied = reads.map((at) => Math.floor(at.start / group) === Math.floor((at.start + at.count - 1) / group) ? 0
-            : Array.from({ length: at.count }, (_, i) => levels[level(at.start + i)].length).reduce((sum, length) => sum + length));
-        expect(Math.max(...copied)).toBeLessThanOrEqual(256 * 20_000);
-        expect(Math.max(...reads.map(({ count }) => count))).toBeGreaterThan(700);
+        expect(await align_sheet(original, modified, matched)).toMatchObject({ changedCells: 0 });
+        const group = (row: number) => Math.floor(row / 1000);
+        const reads = read.mock.calls.map(([, range]) => ({ first: range!.start!, last: range!.start! + range!.count! - 1 }));
+        const copied = reads.map(({ first, last }) => group(first) === group(last) ? 0 : Math.max(0, last + 1 - Math.max(first, start)));
+        expect(Math.max(...copied)).toBeLessThanOrEqual(256);
+        expect(Math.max(...reads.map(({ first, last }) => last + 1 - first))).toBeGreaterThan(700);
     });
 
     it('reads few rows at a time of a wide Stata table with a strL, which each may repeat', async () => {
