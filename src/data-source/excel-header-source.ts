@@ -61,7 +61,7 @@ export interface ExcelHeaderPlanningSheet {
     readonly copyRawNumbers?: true;
     readonly formulaDependencies?: PackedFormulaDependencies;
     readonly optionalFormulaDependencies?: PackedFormulaDependencies;
-    readonly formulaCache?: import('../xlsx-formula-cache').FormulaCacheDependencies;
+    readonly formulaCache?: import('../xlsx-formula-cache').FormulaCacheFacts;
     readonly structuredFormulaReferences?: PackedStructuredFormulaReferences;
     readonly hyperlinkRanges?: SheetMeta['hyperlinkRanges'];
     readonly formulaCells?: SheetMeta['formulaCells'];
@@ -98,7 +98,8 @@ export class ExcelHeaderDataSource implements DataSource {
     ) => string;
 
     constructor(
-        private readonly base: DataSource,
+        /** The workbook as parsed. */
+        readonly base: DataSource,
         overrides?: Record<string, ExcelHeaderOverride>,
         hidden_rows?: readonly (readonly number[] | undefined)[],
     ) {

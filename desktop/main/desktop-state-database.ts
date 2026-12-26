@@ -686,7 +686,7 @@ async function quarantine_malformed_gate_markers(
  * Move the unopenable database aside so the next launch starts clean, keeping
  * the old bytes for diagnostics.
  *
- * The confirmation argument is the caller attesting that no other Frames
+ * The confirmation argument is the caller attesting that no other Table Viewer
  * process is using this database; there is no way to verify that from inside
  * one process, so it is fail-closed and explicit. The shared preservation
  * routine does the actual work — it moves the whole `{main, -journal, -wal,

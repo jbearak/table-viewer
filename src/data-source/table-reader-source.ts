@@ -560,9 +560,10 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
     }
 
     /**
-     * Rows a rendered window holding `row` decodes: a power of two that
+     * Rows a rendered window holding `row` decodes at most: a power of two that
      * divides `DECODE_WINDOW_ROWS`, the same for every row of its
-     * `DECODE_WINDOW_ROWS`-row stretch. A source of very large rows decodes fewer.
+     * `DECODE_WINDOW_ROWS`-row stretch. A source of very large rows decodes
+     * fewer, and so does `read_range` for a window too wide to keep.
      */
     protected window_rows_at(_row: number): number {
         return DECODE_WINDOW_ROWS;
@@ -706,12 +707,15 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
         for (let row = start; row < end;) {
             const window_rows = this.window_rows_at(row);
             const chunk = Math.floor(row / DECODE_WINDOW_ROWS) * DECODE_WINDOW_ROWS;
-            const window_start = chunk + Math.floor((row - chunk) / window_rows) * window_rows;
-            const window = this.decoded_window(
-                window_start,
-                Math.min(window_rows, this.nobs - window_start),
-                columns,
-            );
+            let window_start = chunk + Math.floor((row - chunk) / window_rows) * window_rows;
+            let window_end = Math.min(window_start + window_rows, this.nobs);
+            if ((window_end - window_start) * columns.length > MAX_DECODED_CELLS) {
+                // Too wide for `decoded_window` to keep: every page in it would
+                // decode all of it again. Decode only the rows asked for.
+                window_start = row;
+                window_end = Math.min(window_end, end);
+            }
+            const window = this.decoded_window(window_start, window_end - window_start, columns);
             const offset = row - window_start;
             const take = Math.min(window.rows.length - offset, end - row);
             rows.push(...window.rows.slice(offset, offset + take));

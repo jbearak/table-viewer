@@ -1016,6 +1016,121 @@ export function file_state_store_contract(
             expect(envelope.absenceRevision).toBeGreaterThan(0);
         });
 
+        it('evicts exactly the oldest ordinary entries at any limit', async () => {
+            const backend = fixture();
+            // One store writes without evicting, so each retention pass is on its own.
+            const store = backend.create();
+            const limited = [1, 2, 3, 4, 5, 6].map((limit) => ({ limit, store: backend.create(limit) }));
+            const leases: { path: string; release(): Promise<void> }[] = [];
+            // A fixed xorshift sequence: the same steps on every machine and backend.
+            let state = 20_261_224;
+            const random = (below: number): number => {
+                state ^= state << 13;
+                state ^= state >>> 17;
+                state ^= state << 5;
+                return (state >>> 0) % below;
+            };
+            const seen = { evicted: 0, nothing: 0, overLimitWithNothing: 0, absentLease: 0 };
+            for (let pass = 0; pass < 24; pass += 1) {
+                for (let step = 0; step < 8; step += 1) {
+                    const path = `/file-${random(14)}`;
+                    const { revision } = await store.read(path);
+                    const action = random(10);
+                    if (action < 4) {
+                        await store.compare_and_set(path, revision, { activeSheetIndex: step });
+                    } else if (action < 6) {
+                        await store.compare_and_set(path, revision, {
+                            pendingEdits: sheet_edits({ '0:0': { value: `${pass}`, base: '' } }),
+                        });
+                    } else if (action === 6) {
+                        await store.touch(path);
+                    } else if (action === 7) {
+                        // Half of these name a file that is never stored.
+                        const leased = random(2) === 0 ? path : `${path}-unstored`;
+                        const lease = await store.lease_entry!(leased, (key) => key);
+                        leases.push({ path: leased, release: () => lease.release() });
+                    } else if (action === 8) {
+                        await leases.splice(random(leases.length || 1), 1)[0]?.release();
+                    } else {
+                        const { commitSequence } = await store.read_authority(path);
+                        await store.stage_authority_transaction(path, {
+                            id: 'stage', kind: 'projection', ordinal: 1,
+                            expectedStateRevision: revision, expectedCommitSequence: commitSequence,
+                        });
+                    }
+                }
+                const before = inspect_fixture(backend);
+                const { limit, store: retaining } = limited[random(limited.length)];
+                await retaining.cleanup_authority_transactions('/any');
+                const after = inspect_fixture(backend);
+
+                // Entries come back least recently used first.
+                const leased = new Set(leases.map((lease) => lease.path));
+                const ordinary = Object.entries(before.entries).filter(([path, entry]) => (
+                    entry.state.pendingEdits === undefined && !entry.stages && !leased.has(path)
+                )).map(([path]) => path);
+                const evicted = new Set(ordinary.slice(0, Math.max(0, ordinary.length - limit)));
+                const kept = Object.entries(before.entries).filter(([path]) => !evicted.has(path));
+                expect(Object.entries(after.entries)).toEqual(kept);
+                // Readers cache absence by revision, so it moves when something left and only then.
+                expect([after.nextRevision, after.absenceRevision]).toEqual(evicted.size > 0
+                    ? [before.nextRevision + 1, before.nextRevision]
+                    : [before.nextRevision, before.absenceRevision]);
+
+                seen[evicted.size > 0 ? 'evicted' : 'nothing'] += 1;
+                if (evicted.size === 0 && kept.length > limit) seen.overLimitWithNothing += 1;
+                if ([...leased].some((path) => !before.entries[path])) seen.absentLease += 1;
+            }
+            // The sequence really reaches the cases that are easy to get wrong.
+            for (const count of Object.values(seen)) expect(count).toBeGreaterThan(2);
+        });
+
+        it('does not count a lease on an unstored file as a stored one', async () => {
+            const backend = fixture();
+            const store = backend.create();
+            for (const path of ['/oldest', '/older', '/newest']) {
+                const { revision } = await store.read(path);
+                await store.compare_and_set(path, revision, { activeSheetIndex: 1 });
+            }
+            await store.lease_entry!('/not-stored', (path) => path);
+            await backend.create(2).cleanup_authority_transactions('/any');
+            expect(Object.keys(inspect_fixture(backend).entries)).toEqual(['/older', '/newest']);
+        });
+
+        it('protects a file being opened or copied from its own retention pass', async () => {
+            const backend = fixture();
+            const store = backend.create();
+            for (const path of ['/oldest', '/older', '/newest']) {
+                const { revision } = await store.read(path);
+                await store.compare_and_set(path, revision, { activeSheetIndex: 1 });
+            }
+            // Nothing has a lease yet when either pass runs.
+            await backend.create(1).copy_entry_if_absent!('/oldest', '/copy', 'protected-copy');
+            expect(Object.keys(inspect_fixture(backend).entries)).toEqual(['/oldest', '/newest', '/copy']);
+            await backend.create(1).lease_entry!('/oldest', (path) => path);
+            expect(Object.keys(inspect_fixture(backend).entries)).toEqual(['/oldest', '/copy']);
+        });
+
+        it('keeps every unsaved edit when the limit drops far below them', async () => {
+            const backend = fixture();
+            const store = backend.create();
+            for (let index = 0; index < 40; index += 1) {
+                const path = `/file-${index}`;
+                const { revision } = await store.read(path);
+                await store.compare_and_set(path, revision, index % 4 === 0
+                    ? { pendingEdits: sheet_edits({ '0:0': { value: `${index}`, base: '' } }) }
+                    : { activeSheetIndex: index });
+            }
+            await backend.create(1).touch('/file-1');
+            // The ten drafts, the oldest entry among them, and the one entry just used.
+            expect(Object.keys(inspect_fixture(backend).entries)).toEqual([
+                ...Array.from({ length: 10 }, (_, index) => `/file-${index * 4}`), '/file-1',
+            ]);
+            const settled = inspect_fixture(backend);
+            await backend.create(1).cleanup_authority_transactions('/any');
+            expect(inspect_fixture(backend)).toEqual(settled);
+        });
+
         it('fails revision allocation before the safe-integer sentinel', async () => {
             const backend = fixture();
             await backend.seedEnvelope({

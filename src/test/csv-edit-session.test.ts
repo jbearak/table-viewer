@@ -19,6 +19,7 @@ import { create_memento_file_state_store } from './helpers/memento-file-state';
 import type { HostMessage, PerFileState, SheetViewRecord } from '../types';
 import type { DataSource, RawColumnWindow, RowWindow, WorkbookMeta } from '../data-source/interface';
 import { read_source_raw_columns_async } from '../data-source/interface';
+import { CsvDataSource } from '../data-source/csv-source';
 import { versioned_state_store } from './helpers/versioned-state-store';
 import * as vscode_mock from './mocks/vscode';
 import { fake_viewer_host } from './mocks/host-ports';
@@ -5376,20 +5377,7 @@ describe('CSV edit sessions', () => {
             filters: [],
             schema: '["Sheet1",1,["h"]]',
         };
-        const versioned = state_store({ transforms: [saved_transform] });
-        const ready_read_started = deferred();
-        let signal_ready_read = false;
-        const store: FileStateStore = {
-            ...versioned.store,
-            async read(path) {
-                const snapshot = await versioned.store.read(path);
-                if (signal_ready_read) {
-                    signal_ready_read = false;
-                    ready_read_started.resolve();
-                }
-                return snapshot;
-            },
-        };
+        const { store } = state_store({ transforms: [saved_transform] });
         let bytes = enc.encode('h\nc\na\nb\n');
         vscode_mock.__setReadFileImplementation(async () => bytes);
         vscode_mock.__setStatImplementation(async () => ({ size: bytes.byteLength, mtime: 1 }));
@@ -5398,13 +5386,27 @@ describe('CSV edit sessions', () => {
         const before = latest_snapshot(panel);
 
         panel.__messages.length = 0;
-        signal_ready_read = true;
-        const ready = panel.__receive({ type: 'ready' });
-        await ready_read_started.promise;
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        bytes = enc.encode('h\nz\ny\nx\n');
-        await vscode_mock.__getActiveWatchers()[0].__fireChange(uri(file_path) as never);
-        await ready;
+        // Hold the read of the sorted column, so the file changes while the
+        // saved sort is still being prepared.
+        const read_started = deferred();
+        const release_read = deferred();
+        (CsvDataSource.prototype as DataSource).read_raw_columns_async = async function (
+            ...[sheet, start, count, columns]
+        ) {
+            read_started.resolve();
+            await release_read.promise;
+            return this.read_columns!(sheet, start, count, columns);
+        };
+        try {
+            const ready = panel.__receive({ type: 'ready' });
+            await read_started.promise;
+            bytes = enc.encode('h\nz\ny\nx\n');
+            await vscode_mock.__getActiveWatchers()[0].__fireChange(uri(file_path) as never);
+            release_read.resolve();
+            await ready;
+        } finally {
+            delete (CsvDataSource.prototype as DataSource).read_raw_columns_async;
+        }
 
         const rebased = latest_snapshot(panel);
         expect(rebased.sourceGeneration).toBeGreaterThan(before.sourceGeneration);
@@ -5642,7 +5644,7 @@ describe('CSV edit sessions', () => {
         expect(cleanup_commits).toBe(17);
         expect(versioned.get_state(file_path).transforms).toEqual([invalid]);
         expect(error).toHaveBeenCalledWith(
-            'Frames state kept changing during ready; using retained state',
+            'Table viewer state kept changing during ready; using retained state',
         );
     });
 
@@ -10133,7 +10135,7 @@ describe('CSV edit sessions', () => {
             { type: 'editSessionResult', sheetIndex: 0, granted: false },
         ]);
         expect(warning_spy).not.toHaveBeenCalledWith(
-            'This file is already being edited in another Frames tab.'
+            'This file is already being edited in another Table Viewer tab.'
         );
     });
 });
