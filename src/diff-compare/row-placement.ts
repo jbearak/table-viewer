@@ -82,36 +82,41 @@ export function* too_far_apart(ids: RowIds, max_distance: number): Generator<voi
     const at_least = (staying: number) => original.length + modified.length - 2 * staying;
     if (at_least(shared) > max_distance) return true;
     yield;
-    const { length } = yield* longest_run_in_order(ids, on_original, on_modified);
+    const { length } = yield* longest_run_in_order(yield* only_partners(ids, on_original, on_modified));
     return at_least(shared - once + length) > max_distance;
 }
 
-/**
- * Of the rows that are on each side once, the longest run whose order is the
- * same on both (patience diff): the original's rows, ascending.
- */
-function* longest_run_in_order(
+/** For each original row that is once on each side, the modified row equal to it; else `ABSENT`. */
+function* only_partners(
     { original, modified, count }: RowIds,
     on_original: Uint32Array,
     on_modified: Uint32Array,
-): Generator<void, Uint32Array> {
+): Generator<void, Int32Array> {
     const position = new Uint32Array(count);
     for (let row = 0; row < modified.length; row++) position[modified[row]] = row;
     yield;
+    return Int32Array.from(original, (id) => on_original[id] === 1 && on_modified[id] === 1 ? position[id] : ABSENT);
+}
+
+/**
+ * Of the original rows with a partner in the modified ones, the longest run
+ * whose order is the same on both sides, ascending. No two have one partner.
+ */
+function* longest_run_in_order(partners: Int32Array): Generator<void, Uint32Array> {
     // `ends[n]` is the row that ends the best run of n + 1 rows so far.
-    const ends = new Uint32Array(Math.min(original.length, modified.length));
-    const before = new Int32Array(original.length);
+    const ends = new Uint32Array(partners.length);
+    const before = new Int32Array(partners.length);
     let length = 0;
-    for (let row = 0; row < original.length; row++) {
-        const id = original[row];
-        if (on_original[id] === 1 && on_modified[id] === 1) {
+    for (let row = 0; row < partners.length; row++) {
+        const partner = partners[row];
+        if (partner !== ABSENT) {
             let low = 0;
             let high = length;
             // Rows mostly keep their order, so the end is tried first.
-            if (length > 0 && position[original[ends[length - 1]]] < position[id]) low = length;
+            if (length > 0 && partners[ends[length - 1]] < partner) low = length;
             while (low < high) {
                 const middle = (low + high) >>> 1;
-                if (position[original[ends[middle]]] < position[id]) low = middle + 1;
+                if (partners[ends[middle]] < partner) low = middle + 1;
                 else high = middle;
             }
             before[row] = low === 0 ? ABSENT : ends[low - 1];
@@ -138,9 +143,10 @@ export interface PlacedRows {
  * Align two sides by the rows they share. Rows that are once on each side and
  * keep their order stay where they are, and between two of those `diff` finds
  * what else stays. A row left over that is also left over on the other side
- * moved, the first to the first. What then remains between two rows that
- * stay is a changed row where both sides have one, and else a deleted or an
- * added one.
+ * moved, the first to the first; unless rows that are there many times keep
+ * their order over a longer run than all that stay, when it is they that stay.
+ * What then remains between two rows that stay is a changed row where both
+ * sides have one, and else a deleted or an added one.
  *
  * Undefined when fewer than half the rows of the shorter side are on the other
  * (the files do not correspond, and positions say as much), or when `diff`
@@ -163,8 +169,6 @@ export async function place_by_content(
 
     // For each original row, the modified row it stays with.
     const stays = new Int32Array(original.length).fill(ABSENT);
-    const position = new Uint32Array(count);
-    for (let row = 0; row < modified.length; row++) position[modified[row]] = row;
     const in_gap = new Uint8Array(count);
 
     /** Find what stays of rows [left, left_end) and [right, right_end); false when `diff` gave up. */
@@ -208,13 +212,16 @@ export async function place_by_content(
         return true;
     }
 
-    const run = longest_run_in_order({ original, modified, count }, on_original, on_modified);
-    let step = run.next();
-    for (; !step.done; step = run.next()) await turn();
-    const anchors = step.value;
+    async function run_in_turns<Result>(work: Generator<void, Result>): Promise<Result> {
+        let step = work.next();
+        for (; !step.done; step = work.next()) await turn();
+        return step.value;
+    }
+    const only = await run_in_turns(only_partners({ original, modified, count }, on_original, on_modified));
+    const anchors = await run_in_turns(longest_run_in_order(only));
     for (let n = 0, left = 0, right = 0; n <= anchors.length; n++) {
         const left_end = n < anchors.length ? anchors[n] : original.length;
-        const right_end = n < anchors.length ? position[original[anchors[n]]] : modified.length;
+        const right_end = n < anchors.length ? only[anchors[n]] : modified.length;
         if (left < left_end && right < right_end
             && !await match_between(left, left_end, right, right_end)) return undefined;
         if (n < anchors.length) stays[left_end] = right_end;
@@ -225,9 +232,14 @@ export async function place_by_content(
 
     // Pair what is left over on both sides, the first to the first.
     await turn();
-    const origins = new Int32Array(prefix + modified.length + suffix).fill(ABSENT);
+    const partners = stays.slice();
     const matched = new Uint8Array(modified.length);
-    for (const row of stays) if (row !== ABSENT) matched[row] = 1;
+    let staying = 0;
+    for (const row of stays) {
+        if (row === ABSENT) continue;
+        matched[row] = 1;
+        staying++;
+    }
     // The first left over original row of each id, and the next of the same id.
     const first = new Int32Array(count).fill(ABSENT);
     const next = new Int32Array(original.length);
@@ -236,13 +248,28 @@ export async function place_by_content(
         next[row] = first[original[row]];
         first[original[row]] = row;
     }
-    const moved = new Uint8Array(original.length);
+    let pairs = staying;
     for (let row = 0; row < modified.length; row++) {
         const origin = matched[row] === 1 ? ABSENT : first[modified[row]];
         if (origin === ABSENT) continue;
         first[modified[row]] = next[origin];
-        moved[origin] = 1;
-        origins[prefix + row] = prefix + origin;
+        partners[origin] = row;
+        pairs++;
+    }
+    await turn();
+    if (pairs > staying) {
+        const longest = await run_in_turns(longest_run_in_order(partners));
+        if (longest.length > staying) {
+            stays.fill(ABSENT);
+            for (const row of longest) stays[row] = partners[row];
+        }
+    }
+    const origins = new Int32Array(prefix + modified.length + suffix).fill(ABSENT);
+    const moved = new Uint8Array(original.length);
+    for (let row = 0; row < original.length; row++) {
+        if (partners[row] === stays[row]) continue;
+        moved[row] = 1;
+        origins[prefix + partners[row]] = prefix + row;
     }
     await turn();
 

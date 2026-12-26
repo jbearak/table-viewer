@@ -248,9 +248,17 @@ class TextRowPair implements StoredRowPair {
             ) end++;
             const left_from = left.row_start(original[i]);
             const right_from = right.row_start(modified[i]);
-            const left_to = left.row_end(original[end - 1]);
-            const right_to = right.row_end(modified[end - 1]);
-            work += left_to - left_from + (end - i) * ROW_BYTES;
+            let left_to: number;
+            let right_to: number;
+            let bytes: number;
+            for (;; end = i + ((end - i) >>> 1)) {
+                left_to = left.row_end(original[end - 1]);
+                right_to = right.row_end(modified[end - 1]);
+                bytes = left_to - left_from + right_to - right_from;
+                // Of long rows fewer, for a turn to come as soon.
+                if (bytes <= BYTES_PER_YIELD || end === i + 1) break;
+            }
+            work += bytes + (end - i) * ROW_BYTES;
             if (
                 left_to - left_from === right_to - right_from
                 && Buffer.compare(
@@ -603,6 +611,16 @@ function* rows_in_parts(side: StoredTableRows, rows: Uint32Array): Generator<Row
     }
 }
 
+/** The characters in `count` of a column's cells. */
+function text_in(column: StoredColumn, count: number, index_of: (i: number) => number): number {
+    let text = 0;
+    for (let i = 0; i < count; i++) {
+        const value = cell_value(column, index_of(i));
+        if (typeof value === 'string') text += value.length;
+    }
+    return text;
+}
+
 /** Keep a part's values of the rows asked for; the characters of text kept. */
 function hold({ part, sorted, from, to, shift, order }: RowsInPart, held: HeldColumn): number {
     const column = part.values;
@@ -616,13 +634,16 @@ function hold({ part, sorted, from, to, shift, order }: RowsInPart, held: HeldCo
         return 0;
     }
     // The reader slices each text from all it decoded at once, which a slice
-    // kept for a few rows would keep alive. V8 flattens the concatenation
-    // into a string of its own.
-    const few = (to - from) * 4 < part.count;
+    // kept would keep alive: too much of it for a few rows, or for the short
+    // texts among long ones. V8 flattens the concatenation into a string of
+    // its own.
+    const rows = to - from;
+    const copies = rows * 4 < part.count || (rows < part.count && column.kind === 'text'
+        && 2 * text_in(column, rows, (i) => sorted[from + i] + shift) < text_in(column, part.count, (i) => i));
     let text = 0;
     for (let i = from; i < to; i++) {
         let value = cell_value(column, sorted[i] + shift);
-        if (few && typeof value === 'string') value = ` ${value}`.slice(1);
+        if (copies && typeof value === 'string') value = ` ${value}`.slice(1);
         held.values[order === undefined ? i : order[i]] = value;
         if (typeof value === 'string' || value instanceof Uint8Array) text += value.length;
     }

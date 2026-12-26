@@ -1,6 +1,8 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import * as v8 from 'node:v8';
+import * as vm from 'node:vm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MISSING, writeDta, type MissingName } from '@jbearak/dta-parser';
 import { writeParquet } from 'dta-parser-1.1';
@@ -97,6 +99,16 @@ function shuffled(count: number): number[] {
     return order;
 }
 
+v8.setFlagsFromString('--expose-gc');
+const gc = vm.runInNewContext('gc') as () => void;
+/** Memory in use after full collections: what is still reachable. */
+const used = () => {
+    gc();
+    gc();
+    const { heapUsed, external } = process.memoryUsage();
+    return heapUsed + external;
+};
+
 describe('stored CSV rows', () => {
     it.each([
         ['quoted against unquoted text', '"a",b', 'a,"b"', 0],
@@ -122,6 +134,20 @@ describe('stored CSV rows', () => {
     ])('compares %s', async (_name, original, modified, expected) => {
         expect(await differences(csv(original), csv(modified))).toBe(expected);
         expect(await differences(csv(modified), csv(original))).toBe(expected);
+    });
+
+    it('gives a turn as soon for rows that are long on either side, and counts the same', () => {
+        const rows = 2048;
+        const [short, long] = [csv('a\n'.repeat(rows)), csv(`${'a'.repeat(4096)}\n`.repeat(rows))];
+        const every = Uint32Array.from({ length: rows }, (_, row) => row);
+        for (const [original, modified, expected] of [[short, long, 1], [long, short, 1], [long, long, 0]] as const) {
+            const counts = new Uint32Array(rows);
+            let turns = 0;
+            for (const _ of stored_row_pair(original, modified, matched)!.count_differences(every, every, counts)) turns++;
+            // 8 MB on one side or both, in turns of about 1 MB.
+            expect(turns).toBeGreaterThanOrEqual(7);
+            expect(new Set(counts)).toEqual(new Set([expected]));
+        }
     });
 
     it('leaves the header row out', async () => {
@@ -292,6 +318,25 @@ describe('reads of an alignment', () => {
         expect(pair.rows_per_comparison).toBe(rows / 2);
         const [held] = (pair as unknown as { held: { values: string[] }[] }).held;
         expect(held.values.some((value) => value !== undefined && value !== '')).toBe(false);
+    });
+
+    it('keeps the short texts it compares without the long ones read with them', async () => {
+        const [rows, long] = [2000, 20_000];
+        const short = (row: number) => `${row}`.padEnd(18, 's');
+        const column = (values: string[]): ParquetVariables => [{ name: 's', type: 'string', values }];
+        const every_other = await parquet(column(Array.from({ length: 2 * rows }, (_, row) => (
+            row % 2 ? `${row}`.padEnd(long, 'a') : short(row / 2)
+        ))), 128);
+        const pair = stored_row_pair(every_other, await parquet(column(Array.from({ length: rows }, (_, row) => short(row)))), matched)!;
+        const [left, right] = [2, 1].map((step) => Uint32Array.from({ length: rows }, (_, i) => i * step));
+        const counts = new Uint32Array(rows);
+        const before = used();
+        const counting = pair.count_differences(left, right, counts);
+        let step = counting.next();
+        while (!step.done) step = counting.next();
+        expect([step.value, counts.some((count) => count !== 0)]).toEqual([true, false]);
+        // The short texts are 36 KB; the long ones 40 MB.
+        expect(used() - before).toBeLessThan(5_000_000);
     });
 
     it('compares long repeated text a part at a time', async () => {
@@ -482,6 +527,19 @@ describe('rows the shortest diff cannot place', () => {
         expect(alignment).toMatchObject({
             degraded: false, deletedRows: 20, addedRows: 0, changedCells: 0, movedRowIndices: [],
         });
+    });
+
+    it('keeps many repeated rows in place rather than one of two rows that changed places around them', async () => {
+        const repeated = Array.from({ length: 400 }, (_, i) => `again ${i >> 1}`);
+        const alignment = await align_sheet(
+            csv(['A', ...repeated, 'B'].join('\n')),
+            csv(['B', ...repeated, 'A', ...lines.slice(0, 50)].join('\n')), matched, limit,
+        );
+        expect(alignment).toMatchObject({
+            degraded: false, deletedRows: 0, addedRows: 50, changedCells: 0, movedRowIndices: [0, 401],
+        });
+        expect(shape(alignment).slice(0, 2)).toEqual(['401,0', '1,1']);
+        expect(shape(alignment).slice(400, 403)).toEqual(['400,400', '0,401', '-,402']);
     });
 
     it('searches among repeated rows only for as long as the diff would have', async () => {
