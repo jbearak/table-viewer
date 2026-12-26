@@ -170,8 +170,9 @@ describe('an .xlsx parsed off the main thread', () => {
         await viewer.send({ type: 'requestEditSession', requestId: 'edit' });
         const { editSessionId } = viewer.messages().find((message) => message.type === 'editSessionResult') as { editSessionId: string };
         viewer.opener.hold();
+        // A saved value would go over the open workbook. A formula takes a parse.
         const save = viewer.send({ type: 'saveCsv', operation: { editSessionId, saveRequestId: 'save', worksheets: [{
-            sheetIndex: 0, sheetName: 'Data', edits: { '0:0': 'saved' }, dirtyEdits: { '0:0': { value: 'saved', base: 'b' } },
+            sheetIndex: 0, sheetName: 'Data', edits: { '0:0': '=1+1' }, dirtyEdits: { '0:0': { value: '=1+1', base: 'b' } },
         }] } });
         await parsing(viewer, 2);
         const reads = vi.fn();
@@ -188,7 +189,7 @@ describe('an .xlsx parsed off the main thread', () => {
         await vi.waitFor(() => expect(viewer.snapshots().at(-1)!.reason).toBe('save'));
         await viewer.applied();
         expect(viewer.opener.jobs).toHaveLength(2);
-        expect(await viewer.column('saved')).toEqual(['saved', 'a', 'c']);
+        expect(await viewer.column('saved')).toEqual(['2', 'a', 'c']);
     });
 
     it.each([

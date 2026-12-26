@@ -368,6 +368,20 @@ export class ZipPackage {
     }
 
     /**
+     * Whether what `write` gives opens as this package did: every part changed
+     * here can be read back, and optional parts still are. Undecided cases are false.
+     */
+    writes_within_read_limits(): boolean {
+        let total = 0;
+        for (const { removed, replacement, uncompressed_size } of this.entries) {
+            if (removed) continue;
+            if (replacement !== undefined && replacement.length > MAX_INFLATED_ENTRY_BYTES) return false;
+            total += replacement?.length ?? uncompressed_size;
+        }
+        return this.canReadOptionalParts && total <= MAX_TOTAL_INFLATED_BYTES;
+    }
+
+    /**
      * The stored (compressed) size of a part as the archive declares it, or null
      * when absent. A part added or replaced in this session reports 0: it has not
      * been deflated yet, so callers that scale a limit by it need a floor.

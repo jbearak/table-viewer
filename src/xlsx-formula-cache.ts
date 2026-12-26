@@ -1,4 +1,5 @@
 import { EXCEL_FUNCTIONS } from './excel-functions';
+import type { PackedNumbers } from './data-source/interface';
 import { bounds } from './xlsx-rule-index';
 import { a1_formula_reference_at, opaque_span_end_at, structured_formula_reference_at, type A1FormulaReference } from './xlsx-formula';
 
@@ -41,20 +42,26 @@ export function recalculates_on_edit(formula: string, scan?: { resizeCalls?: num
     return false;
 }
 
-/** Additional facts for cache invalidation only. Neither consumes ordinary A1 admission budget. */
-export interface FormulaCacheDependencies {
+/** The facts as a worksheet's metadata carries them, built or packed. */
+export type FormulaCacheFacts = FormulaCacheDependencies<PackedNumbers>;
+
+/**
+ * Additional facts for cache invalidation only. Neither consumes ordinary A1 admission budget.
+ * Parsers fill in arrays; see `PackedNumbers` for the other kind of list.
+ */
+export interface FormulaCacheDependencies<List extends PackedNumbers = number[]> {
     /** Set on the first sheet only after all cross-sheet bindings finish. */
     groupsCovered?: true;
     /** Workbook layout dependencies. Stored once on the first worksheet. */
-    layout?: import('./formula-layout-impact').FormulaLayoutInputs;
+    layout?: import('./formula-layout-impact').FormulaLayoutInputs<List>;
     /** Attached once, to the first worksheet of a workbook with defined names. */
-    names?: import('./xlsx-defined-names').DefinedNameGraph;
+    names?: import('./xlsx-defined-names').DefinedNameGraph<List>;
     /** Row/column pairs, including owners of 3D records that couldn't fit. */
-    readonly onEdit: number[];
+    readonly onEdit: List;
     /** Packed offsets charged for admission but superseded by narrower conditional reads. */
-    superseded?: number[];
+    superseded?: List;
     /** Supplemental range records, admitted after ordinary, Header Row and 3D reads. */
-    ranges?: number[];
+    ranges?: List;
     /** An array or what-if group with no unambiguous output rectangle. */
     unknownOutput?: boolean;
     /** Possible spill origins, including a one-cell result or a blocked spill. */
@@ -64,7 +71,7 @@ export interface FormulaCacheDependencies {
     tablesUnknown?: boolean;
     tableOwners?: Record<number, true>;
     /** Inputs of tables and what-if groups. Same packing as ranges. */
-    groupInputs?: number[];
+    groupInputs?: List;
     /** Array and what-if outputs, including the top-left anchor. */
     readonly outputs: (A1FormulaReference & { readonly unowned?: true })[];
     /** Accumulated during collection so unrelated reads need no index. */
@@ -234,7 +241,7 @@ export function spill_origin(row: number, column: number): A1FormulaReference {
     return { firstRow: row, firstColumn: column, lastRow: row, lastColumn: column };
 }
 
-export function table_owner(cache: FormulaCacheDependencies | undefined, row: number, column: number): boolean {
+export function table_owner(cache: Pick<FormulaCacheFacts, 'tableOwners'> | undefined, row: number, column: number): boolean {
     return cache?.tableOwners?.[row * 16384 + column] === true;
 }
 

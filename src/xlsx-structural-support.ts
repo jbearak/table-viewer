@@ -271,6 +271,11 @@ export type FormulaAnchorabilityCheck = (formula: string) => StructuralRefusal |
 export interface XlsxStructuralSupportOptions {
     /** Defaults to treating every formula as anchorable. */
     readonly formula_is_anchorable?: FormulaAnchorabilityCheck;
+    /**
+     * Told the row elements of each worksheet the cell writer accepts, by
+     * worksheet in reader order: the scan has to find them all anyway.
+     */
+    readonly on_rows?: (sheet_index: number, rows: ReadonlyMap<number, readonly Span[]>) => void;
 }
 
 /** Which structure operation a refusal message introduces. */
@@ -504,7 +509,7 @@ const PART_CLAUSES: Readonly<Record<UnsupportedPartKind, string>> = {
     'dialog-sheet': 'the workbook contains dialog sheets',
     'volatile-dependencies': 'the workbook has real-time data links',
     'revisions': 'the workbook tracks changes',
-    'hyperlink': "it has a link Frames can't adjust",
+    'hyperlink': "it has a link Table Viewer can't adjust",
     'unknown': '',
 };
 
@@ -535,7 +540,7 @@ function location_text(location: StructuralFormulaLocation | undefined): string 
 function refusal_clause(reason: StructuralRefusalReason): string {
     switch (reason.code) {
         case 'unknown-worksheet-child':
-            return `it contains content Frames doesn't recognize (<${reason.element}>)`;
+            return `it contains content Table Viewer doesn't recognize (<${reason.element}>)`;
         case 'unsupported-worksheet-child':
             if (reason.worksheet !== undefined) {
                 const subject = reason.element === 'dataConsolidate'
@@ -551,15 +556,15 @@ function refusal_clause(reason: StructuralRefusalReason): string {
             }
             return known !== undefined
                 ? `it contains ${known}`
-                : `it contains an Excel extension Frames hasn't reviewed (${reason.uri || 'no URI'})`;
+                : `it contains an Excel extension Table Viewer hasn't reviewed (${reason.uri || 'no URI'})`;
         }
         case 'alternate-content':
             return 'it contains markup-compatibility alternate content';
         case 'unsupported-part': {
             if (reason.partKind === 'unknown') {
                 return reason.scope === 'worksheet'
-                    ? `it has related content Frames doesn't recognize (${reason.relationshipType})`
-                    : `the workbook has content Frames doesn't recognize (${reason.relationshipType})`;
+                    ? `it has related content Table Viewer doesn't recognize (${reason.relationshipType})`
+                    : `the workbook has content Table Viewer doesn't recognize (${reason.relationshipType})`;
             }
             const subject = reason.scope === 'workbook' ? LINKED_PART_SUBJECTS[reason.partKind] : undefined;
             if (subject !== undefined) {
@@ -577,24 +582,24 @@ function refusal_clause(reason: StructuralRefusalReason): string {
                 ? `cell ${reason.cell} has a data table`
                 : `cell ${qualified(reason.worksheet, reason.cell)} has a data table that uses this sheet`;
         case 'unanchorable-formula':
-            return `Frames can't adjust ${location_text(reason.location)}`
+            return `Table Viewer can't adjust ${location_text(reason.location)}`
                 + (reason.construct === undefined ? '' : ` (${reason.construct})`);
         case 'conditional-formatting-threshold':
             return reason.worksheet === undefined
-                ? `the conditional formatting on ${reason.sqref} has a threshold formula Frames can't adjust (${reason.value})`
+                ? `the conditional formatting on ${reason.sqref} has a threshold formula Table Viewer can't adjust (${reason.value})`
                 : `the conditional formatting on ${qualified(reason.worksheet, reason.sqref)} has a threshold formula that uses this sheet (${reason.value})`;
         case 'unclassified-reference':
-            return `${reason.part} refers to it in a way Frames can't adjust`;
+            return `${reason.part} refers to it in a way Table Viewer can't adjust`;
         case 'unreadable-part':
-            return `Frames can't read ${reason.part}`;
+            return `Table Viewer can't read ${reason.part}`;
         case 'invalid-range':
-            return `it has a range Frames can't read in <${reason.element}> (${reason.value})`;
+            return `it has a range Table Viewer can't read in <${reason.element}> (${reason.value})`;
         case 'unwritable-worksheet':
-            return "Frames can't edit this sheet safely";
+            return "Table Viewer can't edit this sheet safely";
         case 'unreadable-worksheet':
             return reason.worksheet === undefined
-                ? "Frames can't read this sheet"
-                : `Frames can't read the sheet ${reason.worksheet}`;
+                ? "Table Viewer can't read this sheet"
+                : `Table Viewer can't read the sheet ${reason.worksheet}`;
     }
 }
 
@@ -1051,13 +1056,14 @@ function scan_worksheet(
     zip: ZipPackage,
     name: string,
     path: string,
+    on_rows: (rows: ReadonlyMap<number, readonly Span[]>) => void,
 ): ScannedWorksheet {
     const raw = read_bytes(zip, path);
     if (raw === null) {
         return unreadable_worksheet(name, path);
     }
     try {
-        return scan_worksheet_xml(zip, name, path, worksheet_scan_input(raw));
+        return scan_worksheet_xml(zip, name, path, worksheet_scan_input(raw), on_rows);
     } finally {
         // The scan keeps only text it decoded, never a view of the part.
         release_bytes(raw);
@@ -1069,6 +1075,7 @@ function scan_worksheet_xml(
     name: string,
     path: string,
     xml: Uint8Array,
+    on_rows: (rows: ReadonlyMap<number, readonly Span[]>) => void,
 ): ScannedWorksheet {
     let own: StructuralRefusalReason | undefined;
     const consider = (reason: StructuralRefusalReason | undefined): void => {
@@ -1076,7 +1083,7 @@ function scan_worksheet_xml(
     };
 
     try {
-        writable_worksheet_sheet_data(xml);
+        on_rows(writable_worksheet_sheet_data(xml).rows);
     } catch (error) {
         consider({
             code: 'unwritable-worksheet',
@@ -2156,7 +2163,9 @@ export function scan_xlsx_structural_support(
         throw new Error('Not a valid .xlsx file');
     }
     const entries = worksheet_part_entries_from_package(zip);
-    const worksheets = entries.map((entry) => scan_worksheet(zip, entry.name, entry.path));
+    const worksheets = entries.map((entry, sheet_index) => scan_worksheet(
+        zip, entry.name, entry.path, (rows) => options?.on_rows?.(sheet_index, rows),
+    ));
     const names = defined_names(zip);
     const users = name_users(names);
     const workbook = scan_workbook_parts(zip, worksheets);

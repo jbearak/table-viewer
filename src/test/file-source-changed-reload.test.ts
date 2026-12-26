@@ -191,7 +191,20 @@ describe('a file-backed source whose file changed under it', () => {
         expect(builds()).toBe(3);
     });
 
-    it('reloads a Parquet file whose timestamp alone changed, without a warning', async () => {
+    it.each<[string, (file: string) => void | Promise<void>]>([
+        ['whose timestamp alone changed', (file) => {
+            const later = new Date(Date.now() + 5_000);
+            fs.utimesSync(file, later, later);
+        }],
+        // The source's descriptor is then of the unlinked file. The watcher's
+        // refresh finds the same bytes at the path and keeps that source, so
+        // it is the next read that has the file loaded again.
+        ['replaced by a copy of itself, which the watcher reports', async (file) => {
+            fs.copyFileSync(file, `${file}.tmp`);
+            fs.renameSync(`${file}.tmp`, file);
+            await vscode_mock.__getActiveWatchers()[0].__fireCreate();
+        }],
+    ])('reloads a Parquet file %s, without a warning', async (_what, touch) => {
         const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-touched-'));
         const file = path.join(directory, 'touched.parquet');
         fs.writeFileSync(file, writeParquet({
@@ -201,6 +214,9 @@ describe('a file-backed source whose file changed under it', () => {
             const stat = fs.statSync(file);
             return { mtime: stat.mtime.getTime(), size: stat.size };
         });
+        // The source hashes its own descriptor: the file is never held whole.
+        const read_file = vi.fn(async () => new Uint8Array(fs.readFileSync(file)));
+        vscode_mock.__setReadFileImplementation(read_file);
         const warning = vi.spyOn(fake_viewer_host.ui, 'show_warning');
         const panel = vscode_mock.window.createWebviewPanel('tableViewer.editor', 'table');
         const controller = attach_viewer(
@@ -215,8 +231,7 @@ describe('a file-backed source whose file changed under it', () => {
             await vi.waitFor(() => expect(snapshots(panel)).toHaveLength(1));
             const first = snapshots(panel)[0];
             await panel.__receive({ type: 'snapshotApplied', identity: first.identity, disposition: 'applied' });
-            const later = new Date(Date.now() + 5_000);
-            fs.utimesSync(file, later, later);
+            await touch(file);
             await panel.__receive({
                 type: 'requestRows', sheetIndex: 0, startRow: 2500, count: 2,
                 requestId: 'touched', generation: first.generation,
@@ -232,6 +247,7 @@ describe('a file-backed source whose file changed under it', () => {
             await vi.waitFor(() => expect(row_data(panel, 'reloaded')).toBeDefined());
             expect(row_data(panel, 'reloaded')!.rows.map((row) => row[0]?.raw)).toEqual(['2500', '2501']);
             expect(warning).not.toHaveBeenCalled();
+            expect(read_file).not.toHaveBeenCalled();
         } finally {
             controller.dispose();
             panel.dispose();

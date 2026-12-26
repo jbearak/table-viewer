@@ -28,6 +28,7 @@ import type {
     RenderedCell,
 } from './interface';
 import { temporal_text, type TemporalColumn } from './parquet-temporal';
+import { is_source_file_changed } from './source-file';
 import { raw_stata_missing_cell } from './stata-missing-cell';
 import {
     DECODE_WINDOW_ROWS,
@@ -135,6 +136,25 @@ interface ColumnPlan {
     readonly chunk_bytes: readonly number[];
     /** Per row group: whether a stored value may decode more than once. */
     readonly repeats: readonly boolean[];
+    /** Whether a value is made anew for every row that repeats it: any binary
+     *  one, and text by some encodings, where a dictionary's rows share one. */
+    readonly copies: boolean;
+}
+
+/** One `readRowsAt` of scattered rows. */
+interface SparseCall {
+    readonly rows: number[];
+    /** Which of the columns wanted it reads. */
+    readonly positions: number[];
+    /** The columns' bounds over the rows' span; infinite for one read alone. */
+    bytes: number;
+    /**
+     * At most what its categorical text comes to with one copy for every row.
+     * The reader makes those unless all the rows are in one row group.
+     */
+    copied: number;
+    /** The row group of all its rows, if they are in one. */
+    row_group: number | undefined;
 }
 
 /** Columns read together, and those read alone. */
@@ -164,6 +184,9 @@ function utf8_bytes_at_least(text: string, limit: number): boolean {
 
 /** A text value over `MAX_TEXT_STRL_BYTES`: its row is shown blank, and a raw read of it fails. */
 class TooLargeText extends Error {}
+
+/** Rows read ahead came to more text than they may (see `read_rows_ahead`). */
+class TooMuchText extends Error {}
 
 function too_large_text(): Error {
     return new TooLargeText(
@@ -265,6 +288,9 @@ function plan_column(variable: ParquetVariable, reader_index: number): ColumnPla
         row_bytes,
         chunk_bytes,
         repeats,
+        copies: cell === 'binary'
+            ? repeats.includes(true)
+            : !fixed && chunks.some((chunk) => chunk?.encodings.includes('DELTA_BYTE_ARRAY')),
     };
 }
 
@@ -483,7 +509,7 @@ function parquet_warnings(reader: ParquetReader): string[] {
         const described = left_out.slice(0, MAX_WARNING_NAMES).map((variable) =>
             variable.role === 'nested'
                 ? `"${variable.name}" (a list, map, or struct)`
-                : `"${variable.name}" (${variable.notRead ?? 'a type Frames does not read'})`);
+                : `"${variable.name}" (${variable.notRead ?? 'a type Table Viewer does not read'})`);
         const more = left_out.length > MAX_WARNING_NAMES
             ? ` and ${left_out.length - MAX_WARNING_NAMES} more`
             : '';
@@ -700,7 +726,11 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
      * a file changed on disk since it opened throws `SourceFileChangedError`.
      */
     private recover(error: unknown): boolean {
-        if (!is_reader_out_of_memory(error)) return false;
+        return is_reader_out_of_memory(error) && this.renew_reader();
+    }
+
+    /** Read on with a new reader over the same file; false when none can be opened. */
+    private renew_reader(): boolean {
         const old = this.open_reader();
         const reader = this.reopen_reader();
         if (reader === undefined) return false;
@@ -1235,8 +1265,8 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
      * The `readRowsAt` calls for sorted unique `rows` of strictly increasing
      * table `columns`: rows grouped so each call's first and last are at most
      * `block_rows` apart (inclusive), columns batched by their bounds over that
-     * span; a column without a bound, or too large, is read alone in groups
-     * spanning at most 256 rows.
+     * span; a column without a bound, or too large, is read alone (see
+     * `alone_calls`).
      */
     private *sparse_calls(
         rows: readonly number[],
@@ -1245,8 +1275,9 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         // The reader reads a call's rows in one pass, decompressing each page
         // once, and keeps no page between calls: batched calls of the same
         // columns are joined while their bounds together stay within
-        // `PARQUET_BLOCK_BUDGET`, up to `block_rows` rows a call.
-        const pending = new Map<string, { rows: number[]; positions: number[]; bytes: number }>();
+        // `PARQUET_BLOCK_BUDGET`, up to `block_rows` rows a call. So must what
+        // it copies, once they are not all in one row group.
+        const pending = new Map<string, SparseCall & { rows: number[] }>();
         for (const call of this.sparse_spans(rows, columns)) {
             if (!Number.isFinite(call.bytes)) {
                 yield call;
@@ -1254,17 +1285,21 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
             }
             const key = call.positions.join(',');
             const joined = pending.get(key);
+            const row_group = joined?.row_group === call.row_group ? call.row_group : undefined;
             if (
                 joined !== undefined
                 && joined.rows.length + call.rows.length <= this.block_rows
                 && joined.bytes + call.bytes <= PARQUET_BLOCK_BUDGET
+                && (row_group !== undefined || joined.copied + call.copied <= PARQUET_BLOCK_BUDGET)
             ) {
                 joined.rows.push(...call.rows);
                 joined.bytes += call.bytes;
+                joined.copied += call.copied;
+                joined.row_group = row_group;
                 continue;
             }
             if (joined !== undefined) yield joined;
-            pending.set(key, { rows: [...call.rows], positions: call.positions, bytes: call.bytes });
+            pending.set(key, { ...call, rows: [...call.rows] });
         }
         yield* pending.values();
     }
@@ -1276,27 +1311,99 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
     private *sparse_spans(
         rows: readonly number[],
         columns: readonly number[],
-    ): Generator<{ rows: number[]; positions: number[]; bytes: number }> {
+    ): Generator<SparseCall> {
         const position = new Map(columns.map((column, k) => [column, k]));
+        // The rows each set of columns is read alone for.
+        const alone: { columns: readonly number[]; rows: number[] }[] = [];
         for (const group of span_groups(rows, this.block_rows)) {
             const [start, end] = [group[0], group[group.length - 1] + 1];
             const plan = this.plan_reads(columns, start, end, PARQUET_BLOCK_BUDGET, false);
             for (const batch of plan.batches) {
-                yield {
-                    rows: group,
-                    positions: batch.map((column) => position.get(column)!),
-                    bytes: batch.reduce((sum, column) => sum + this.bound(column, start, end), 0),
+                const call = (some: number[]): SparseCall => {
+                    const groups = some.map((row) => this.group_of(row));
+                    return {
+                        rows: some,
+                        positions: batch.map((column) => position.get(column)!),
+                        bytes: batch.reduce((sum, column) =>
+                            sum + this.bound(column, some[0], some[some.length - 1] + 1), 0),
+                        copied: batch.reduce((sum, column) => this.plans[column].cell !== 'categorical'
+                            ? sum
+                            : groups.reduce((all, g) => all + (this.plans[column].chunk_bytes[g] ?? 0), sum), 0),
+                        row_group: groups[0] === groups[groups.length - 1] ? groups[0] : undefined,
+                    };
                 };
+                const whole = call(group);
+                if (whole.row_group !== undefined || whole.copied <= PARQUET_BLOCK_BUDGET) yield whole;
+                else yield* this.by_row_group(group).map(call);
             }
             if (plan.alone.length === 0) continue;
-            for (const small of span_groups(group, (first, row) => Math.min(
-                this.window_rows_at(first), this.window_rows_at(row),
-            ))) {
-                for (const column of plan.alone) {
-                    yield { rows: small, positions: [position.get(column)!], bytes: Number.POSITIVE_INFINITY };
+            const same = alone.find(({ columns: held }) => held.length === plan.alone.length
+                && held.every((column, k) => column === plan.alone[k]));
+            if (same === undefined) alone.push({ columns: plan.alone, rows: [...group] });
+            else same.rows.push(...group);
+        }
+        for (const { columns: lone, rows: wanted } of alone) {
+            const groups = wanted.map((row) => this.group_of(row));
+            const windows = wanted.map((row) => this.window_rows_at(row));
+            for (const column of lone) {
+                for (const some of this.alone_calls(column, wanted, groups, windows)) {
+                    yield {
+                        rows: some, positions: [position.get(column)!], bytes: Number.POSITIVE_INFINITY,
+                        copied: 0, row_group: undefined,
+                    };
                 }
             }
         }
+    }
+
+    /** Sorted `rows`, those of each row group apart. */
+    private by_row_group(rows: readonly number[]): number[][] {
+        const parts = new Map<number, number[]>();
+        for (const row of rows) {
+            const group = this.group_of(row);
+            const part = parts.get(group);
+            if (part === undefined) parts.set(group, [row]);
+            else part.push(row);
+        }
+        return [...parts.values()];
+    }
+
+    /**
+     * Sorted `rows` (in row groups `groups`, where windows decode `windows`
+     * rows) in the calls that read `column` alone. A call takes about as long
+     * for many rows of the pages it decompresses as for one, so it takes as
+     * many as a window decodes, however far apart. The reader gives a value a
+     * row group's dictionary repeats once, but copies it for every row in a
+     * call over several: a call passes into another row group only while such
+     * copies of the most the chunks store would fit `PARQUET_WINDOW_BUDGET`.
+     * Values that `copies` are copied within a row group too. That is not
+     * limited here: `read_rows_at_call` halves a call the reader has no memory for.
+     */
+    private *alone_calls(
+        column: number,
+        rows: readonly number[],
+        groups: readonly number[],
+        windows: readonly number[],
+    ): Generator<number[]> {
+        const chunk_bytes = this.plans[column].chunk_bytes;
+        let from = 0;
+        let most = DECODE_WINDOW_ROWS;
+        let copies = 0;
+        for (let i = 0; i < rows.length; i++) {
+            const stored = chunk_bytes[groups[i]] ?? 0;
+            most = Math.min(most, windows[i]);
+            copies += stored;
+            if (i > from && (
+                i - from >= most
+                || (groups[i] !== groups[from] && copies > PARQUET_WINDOW_BUDGET)
+            )) {
+                yield rows.slice(from, i);
+                from = i;
+                most = windows[i];
+                copies = stored;
+            }
+        }
+        if (rows.length > from) yield rows.slice(from);
     }
 
     /** A raw read fails on a cell of `columns` that could not be read, in rows `wanted`. */
@@ -1355,7 +1462,8 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
                 this.read_rows_at_call(rows.slice(0, half), positions, columns, part);
                 this.read_rows_at_call(rows.slice(half), positions, columns, part);
                 if (this.unreadable_reads === found) {
-                    this.shrink(rows[0], rows[rows.length - 1] + 1, rows.length);
+                    // Only where the rows lie: the row groups between were not read.
+                    for (const row of rows) this.shrink(row, row + 1, rows.length);
                 }
             } else if (positions.length > 1) {
                 for (const j of positions) this.read_rows_at_call(rows, [j], columns, part);
@@ -1369,6 +1477,42 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
     }
 
     override read_rows_indexed(sheet_index: number, row_indices: ArrayLike<number>): IndexedRows {
+        return this.render_indexed(sheet_index, row_indices);
+    }
+
+    /**
+     * The rows no one asked for yet must cost the ones wanted now nothing:
+     * their text is counted after each reader call (for every cell, though a
+     * dictionary's cells share it), and a read that fails is as if it had not
+     * been made, on a new reader in case it stopped the old one. A column that
+     * `copies` could hold far more than `max_text_bytes` before the first count,
+     * so a file with one is not read ahead.
+     */
+    read_rows_ahead(
+        sheet_index: number,
+        row_indices: ArrayLike<number>,
+        max_text_bytes: number,
+    ): IndexedRows | undefined {
+        if (this.plans.some((plan) => plan.copies)) return undefined;
+        let left = max_text_bytes;
+        try {
+            return this.render_indexed(sheet_index, row_indices, (text_bytes) => {
+                left -= text_bytes;
+                if (left < 0) throw new TooMuchText();
+            });
+        } catch (error) {
+            if (is_source_file_changed(error)) throw error;
+            if (!(error instanceof TooMuchText)) this.renew_reader();
+            return undefined;
+        }
+    }
+
+    /** `row_indices` rendered; `on_text` is told the bytes of text each reader call gave. */
+    private render_indexed(
+        sheet_index: number,
+        row_indices: ArrayLike<number>,
+        on_text?: (text_bytes: number) => void,
+    ): IndexedRows {
         this.open_reader();
         this.assert_sheet(sheet_index);
         const requested = Array.from(row_indices);
@@ -1379,7 +1523,7 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         const labels = columns.map((column) => this.labels_of(column));
         const materialized = new Map<number, (RenderedCell | null)[]>();
         for (const call of this.sparse_calls(sorted_unique(requested), columns)) {
-            this.render_call(call, labels, materialized);
+            this.render_call(call, labels, materialized, on_text);
         }
         return { rows: this.rendered_rows(requested, materialized) };
     }
@@ -1389,10 +1533,12 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         call: { rows: number[]; positions: number[] },
         labels: readonly (ValueLabels | undefined)[],
         materialized: Map<number, (RenderedCell | null)[]>,
+        on_text?: (text_bytes: number) => void,
     ): void {
         const columns = this.all_columns;
         const call_columns = call.positions.map((k) => columns[k]);
         this.read_rows_at_parts(call.rows, call_columns, (rows, positions, cells) => {
+            let text_bytes = 0;
             rows.forEach((row, i) => {
                 let out = materialized.get(row);
                 if (out === undefined) {
@@ -1401,11 +1547,16 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
                 }
                 positions.forEach((p, j) => {
                     const k = call.positions[p];
-                    out[k] = this.render_cell(
-                        this.plans[columns[k]], labels[k], cells[i][j], row, columns[k],
-                    );
+                    const value = cells[i][j];
+                    const cell = this.render_cell(this.plans[columns[k]], labels[k], value, row, columns[k]);
+                    out[k] = cell;
+                    // The value itself, which a cell too large to show, or cut short, does not count.
+                    text_bytes += value instanceof Uint8Array
+                        ? value.length
+                        : 2 * (typeof value === 'string' ? value : cell?.raw ?? '').length;
                 });
             });
+            on_text?.(text_bytes);
         });
     }
 

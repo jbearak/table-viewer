@@ -125,7 +125,7 @@ describe('compute_column_histogram', () => {
                 set: (_sheet, _column, value) => { analysis = value; },
             });
             expect(analysis?.numericSummary).toBeUndefined();
-            expect(analysis?.values).toEqual(values);
+            expect(Array.from(analysis!.codes, (code) => analysis!.texts!.at(code - 1))).toEqual(values);
             expect(histogram).toMatchObject({
                 columnKind: 'numeric',
                 bins: [],

@@ -1,15 +1,16 @@
+import type { PackedNumbers } from './data-source/interface';
 import { formula_targets } from './formula-targets';
 import { MAX_WORKBOOK_FORMULA_REFERENCES } from './spreadsheet-safety';
 import { sheet_name_key } from './sheet-name-key';
 
 /** Only name definitions and packed coordinates cross the snapshot boundary.
  * A name's ID is the index of its first definition, across all scopes. */
-export interface FormulaLayoutInputs {
+export interface FormulaLayoutInputs<List extends PackedNumbers = number[]> {
     definitions: { key: string; text?: string; scope: number }[];
     /** Direct worksheet edges. -1 denotes any layout change. */
     sheets: number[];
     /** Name ID, sheet, row, column. -1 denotes INDIRECT. */
-    readers: number[];
+    readers: List;
 }
 
 /** Collect only direct facts on open. Resolving definitions and following
@@ -67,10 +68,10 @@ export class LayoutFormulaGraph {
     }
 }
 
-const compiled = new WeakMap<FormulaLayoutInputs, number[]>();
+const compiled = new WeakMap<FormulaLayoutInputs<PackedNumbers>, number[]>();
 
 /** The structural writer and preview use the same sheet/name closure. */
-export function layout_edges(inputs: FormulaLayoutInputs, sheets: ReadonlyMap<string, number>): number[] {
+export function layout_edges(inputs: FormulaLayoutInputs<PackedNumbers>, sheets: ReadonlyMap<string, number>): number[] {
     if (!inputs.definitions.length) return inputs.sheets;
     const cached = compiled.get(inputs);
     if (cached) return cached;
