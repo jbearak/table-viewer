@@ -217,6 +217,20 @@ describe('open_row_page', () => {
         const screen = () => rows.slice(0, 60).flatMap((row) => Array.from({ length: 80 }, (_, c) => row.cell(c)));
         const first = screen();
         expect(screen().every((read, i) => read === first[i])).toBe(true);
+        // Whichever columns are hidden between two of them.
+        const [row] = rows;
+        const ends = [row.cell(0), row.cell(128)];
+        expect([row.cell(0), row.cell(128)].every((read, i) => read === ends[i])).toBe(true);
+    });
+
+    it('lets go of the columns a row on screen was scrolled past', () => {
+        const [row] = open_row_page(pack_row_page([Array.from({ length: 40_000 }, (_, c) => cell(`c${c}`))]))!;
+        const first = row.cell(0);
+        for (let c = 1; c < 40_000; c++) row.cell(c);
+        const { cells, before } = (row as unknown as { kept: { cells: Map<number, unknown>; before: Map<number, unknown> } }).kept;
+        expect(cells.size + before.size).toBeLessThanOrEqual(2 * 8_192);
+        expect(row.cell(0)).toEqual(first);
+        expect(row.cell(0)).not.toBe(first);
     });
 
     it.each([
@@ -235,11 +249,13 @@ describe('open_row_page', () => {
             return Array.from({ length: 100 }, (_, c) => row.cell(c));
         });
         expect(screen.map((row) => row.cell(0)).every((shown, i) => shown === painted[i])).toBe(true);
-        const kept = rows.map((row) => (row as unknown as { kept: { cells: unknown[] } }).kept.cells);
-        const cells = kept.reduce((sum, { length }) => sum + length, 0);
-        expect(cells).toBeGreaterThanOrEqual(turn);
-        expect(cells).toBeLessThanOrEqual(2 * turn + 100);
-        expect(kept.at(-1)![99]).toBe(read.at(-1)![99]);
+        const kept = rows.flatMap((row) => {
+            const { cells, before } = (row as unknown as { kept: { cells: Map<number, unknown>; before: Map<number, unknown> } }).kept;
+            return [...cells.values(), ...before.values()];
+        });
+        expect(kept.length).toBeGreaterThanOrEqual(turn - screen.length);
+        expect(kept.length).toBeLessThanOrEqual(2 * turn);
+        expect(kept.at(-1)).toBe(read.at(-1)![99]);
     });
 
     it('keeps no cell that is only looked at', () => {

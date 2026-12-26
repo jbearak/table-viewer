@@ -332,58 +332,59 @@ function is_kind(value: unknown): value is CellKind | null {
 }
 
 /**
- * How many cells a row keeps once built, one for each column modulo this. A
- * visible cell is read several times a frame, and the caches of laid-out rich
- * and wrapped cells are keyed by the cell object, so it must stay the same
- * object while it is on screen. This is more columns than a screen shows and
- * far fewer than a wide row holds.
+ * How many cells are read, over all rows, before those not read since the
+ * same number of others were are let go, or fewer once their texts are this
+ * long together. A visible cell is read several times a frame, and the caches
+ * of laid-out rich and wrapped cells are keyed by the cell object, so it must
+ * stay the same object while it is on screen: each is more than a screen
+ * shows. A pass over all cells would hold their texts twice, packed and built,
+ * without a limit.
  */
-const BUILT_CELLS_PER_ROW = 128;
-/**
- * How many cells are built, over all rows, before those of rows not read
- * meanwhile are let go, or fewer once their texts are this long together. A
- * pass over many cells would else hold their texts twice, packed and built.
- * Each is more than a screen shows.
- */
-const BUILT_CELLS_PER_TURN = 8_192;
-const BUILT_TEXT_PER_TURN = 4_000_000;
-const MIN_BUILT_CELLS_PER_TURN = 2_048;
+const CELLS_PER_TURN = 8_192;
+const TEXT_PER_TURN = 4_000_000;
+const MIN_CELLS_PER_TURN = 2_048;
 
-/** The cells a row keeps. */
+type CellsByColumn = ReadonlyMap<number, RenderedCell | null>;
+const NO_CELLS: CellsByColumn = new Map();
+
+/** The cells a row keeps: those read in the turn it was last read in, and in the one before that. */
 interface RowCells {
-    cells: (RenderedCell | null)[];
-    /** The column of each. */
-    columns: number[];
-    /** The turn in which the row was last read. */
     turn: number;
+    cells: CellsByColumn;
+    before: CellsByColumn;
 }
 
-/** The rows that keep cells, of pages opened with it. */
+/** What the rows of all pages opened with it keep of the cells they built. */
 export class BuiltCells {
     private turn = 0;
-    /** Rows read in this turn, and those read in the one before, some of them in this one too. */
+    /** The rows read in this turn, and those read in the one before, which may be the same. */
     private rows: RowCells[] = [];
     private rows_before: RowCells[] = [];
     private count = 0;
     private text = 0;
 
-    /** A cell of `row` is read. */
-    read(row: RowCells): void {
-        if (row.turn === this.turn) return;
-        row.turn = this.turn;
-        this.rows.push(row);
-    }
-
-    /** `cell` was built, and its row keeps it. */
-    add(cell: RenderedCell | null): void {
+    /** The cell of `row` in `column`: the same object as when it was last read, if that was in this turn or the one before. */
+    read(row: RowCells, column: number, build: () => RenderedCell | null): RenderedCell | null {
+        if (row.turn !== this.turn) {
+            row.before = row.cells;
+            row.cells = new Map();
+            row.turn = this.turn;
+            this.rows.push(row);
+        }
+        const read = row.cells.get(column);
+        if (read !== undefined) return read;
+        const before = row.before.get(column);
+        const cell = before === undefined ? build() : before;
+        (row.cells as Map<number, RenderedCell | null>).set(column, cell);
         this.count += 1;
         if (cell !== null) this.text += (cell.raw?.length ?? 0) + (cell.formatted === cell.raw ? 0 : cell.formatted.length);
-        if (this.count < (this.text < BUILT_TEXT_PER_TURN ? BUILT_CELLS_PER_TURN : MIN_BUILT_CELLS_PER_TURN)) return;
-        for (const row of this.rows_before) {
-            if (row.turn === this.turn) continue;
-            row.cells = [];
-            row.columns = [];
-        }
+        if (this.count >= (this.text < TEXT_PER_TURN ? CELLS_PER_TURN : MIN_CELLS_PER_TURN)) this.end_turn();
+        return cell;
+    }
+
+    private end_turn(): void {
+        for (const row of this.rows_before) if (row.turn !== this.turn) row.cells = NO_CELLS;
+        for (const row of this.rows) row.before = NO_CELLS;
         this.rows_before = this.rows;
         this.rows = [];
         this.turn += 1;
@@ -393,7 +394,7 @@ export class BuiltCells {
 }
 
 class PackedRow implements LoadedRow {
-    private readonly kept: RowCells = { cells: [], columns: [], turn: -1 };
+    private readonly kept: RowCells = { turn: -1, cells: NO_CELLS, before: NO_CELLS };
 
     constructor(
         private readonly page: PageReader,
@@ -404,15 +405,7 @@ class PackedRow implements LoadedRow {
 
     cell(column: number): RenderedCell | null | undefined {
         if (column < 0 || column >= this.width) return undefined;
-        const { kept } = this;
-        this.built.read(kept);
-        const slot = column % BUILT_CELLS_PER_ROW;
-        if (kept.columns[slot] === column) return kept.cells[slot];
-        const cell = this.page.cell(this.first + column);
-        kept.cells[slot] = cell;
-        kept.columns[slot] = column;
-        this.built.add(cell);
-        return cell;
+        return this.built.read(this.kept, column, () => this.page.cell(this.first + column));
     }
 
     peek(column: number): RenderedCell | null | undefined {
