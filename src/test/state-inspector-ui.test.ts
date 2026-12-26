@@ -784,11 +784,10 @@ describe('a list too long to draw whole', () => {
         scroll_to(root, 70 * ROW);
         const clicked = Array.from(root.querySelectorAll('tbody td.path'))
             .find((cell) => cell.textContent === '/files/even-0198.csv')!;
-        document.getSelection()!.collapse(clicked.firstChild, 3);
+        clicked.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
         scroll_to(root, 1500 * ROW);
         expect(checkbox(root, '/files/even-0198.csv')).toBeDefined();
         expect(checkbox(root, '/files/even-0200.csv')).toBeDefined();
-        document.getSelection()!.removeAllRanges();
     });
 
     it('draws the row Tab goes to from one just clicked', async () => {
@@ -797,12 +796,11 @@ describe('a list too long to draw whole', () => {
         })));
         scroll_to(root, 205 * ROW);
         const clicked = Array.from(root.querySelectorAll('tbody td.path')).find((cell) => cell.textContent === '/files/0220.csv')!;
-        document.getSelection()!.collapse(clicked.firstChild, 3);
+        clicked.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
         document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
         const after = Array.from(root.querySelectorAll<HTMLInputElement>('table input:not(:disabled)'))
             .find((stop) => clicked.compareDocumentPosition(stop) & Node.DOCUMENT_POSITION_FOLLOWING)!;
         expect(after.getAttribute('aria-label')).toBe('Select /files/0400.csv');
-        document.getSelection()!.removeAllRanges();
     });
 
     it('lets Tab reach every row that can be ticked, in order, from wherever it is scrolled', async () => {

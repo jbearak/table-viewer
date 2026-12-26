@@ -60,6 +60,9 @@ export function windowed_rows(
         blocks.push({ body, first, count: Math.min(ROWS_PER_BLOCK, count - first), drawn: false });
     }
     table.append(...blocks.map((block) => block.body));
+    /** What was last clicked in the list. */
+    let clicked: Node | null = null;
+    table.addEventListener('pointerdown', ({ target }) => { clicked = target as Node; });
     const tab_stops = blocks.filter(({ first, count: rows }) =>
         Array.from({ length: rows }, (_, index) => first + index).some(takes_focus));
 
@@ -88,8 +91,8 @@ export function windowed_rows(
         // inside it the nearest on either side, which protected rows may be far
         // from. Dropping the block with the focus would drop the focus.
         // Clicking a row's text focuses nothing, but Tab goes on from there.
-        const holding = (node: Node | null | undefined) => blocks.find(({ body }) => node && body.contains(node));
-        const focused = holding(document.activeElement) ?? holding(document.getSelection()?.anchorNode);
+        const holding = (node: Node | null) => blocks.find(({ body }) => body.contains(node));
+        const focused = holding(document.activeElement) ?? holding(clicked);
         const kept = [tab_stops[0], tab_stops.at(-1), focused, ...(focused === undefined ? [] : [
             tab_stops.filter((block) => block.first < focused.first).at(-1),
             tab_stops.find((block) => block.first > focused.first),
