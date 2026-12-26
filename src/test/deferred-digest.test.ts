@@ -628,6 +628,10 @@ describe('closing the window', () => {
 });
 
 describe('two windows on one file', () => {
+    const comparison = (): ViewerControllerOptions => ({
+        compare: { originalUri: vscode_mock.Uri.file(new_file(first)) } as ViewerControllerOptions['compare'],
+    });
+
     /** The first is shown before its digest is read, and the second waits for it. */
     async function open_two() {
         const held = hold_digests();
@@ -706,14 +710,13 @@ describe('two windows on one file', () => {
         await digest.mock.results[0]!.value;
         // The digest is known to be the file's, and waits for the sort to be committed.
         overwrite(file, second);
-        const b = await open(file, store, {
-            compare: { originalUri: vscode_mock.Uri.file(new_file(first)) } as ViewerControllerOptions['compare'],
-        });
+        const opening = open(file, store, comparison());
+        write.end();
+        await sort.received;
+        const b = await opening;
         const changed = await b.authority();
         expect(changed.physicalDigest).toBe(sha256(second));
 
-        write.end();
-        await sort.received;
         // The first window loads the file it finds changed.
         await vi.waitFor(() => expect(a.latest().sourceGeneration).toBe(2), { timeout: 10_000 });
         await a.applied();
@@ -740,6 +743,63 @@ describe('two windows on one file', () => {
         await sort.received;
         await a.digest_stored();
         expect(await b.state()).toMatchObject(CHOICES['a sort']![1]);
+    });
+
+    it.each([
+        ['a window', () => ({})],
+        ['a comparison', comparison],
+    ])('keeps a sort being computed in one when %s of the file opens', async (_other, options) => {
+        hold_digests();
+        const store = await new_store();
+        const file = new_file(first);
+        const a = await open(file, store);
+        const begun = deferred();
+        const gate = deferred();
+        const read_columns = FileDtaDataSource.prototype.read_raw_columns_async;
+        vi.spyOn(FileDtaDataSource.prototype, 'read_raw_columns_async').mockImplementationOnce(async function (
+            this: FileDtaDataSource, ...args
+        ) {
+            begun.resolve();
+            await gate.promise;
+            return read_columns.apply(this, args);
+        });
+        const digested = vi.spyOn(FileDtaDataSource, 'open_observed');
+        const sort = a.sort('desc');
+        await begun.promise;
+        const opening = open(file, store, options());
+        await vi.waitFor(() => expect(digested).toHaveBeenCalled());
+        await digested.mock.results[0]!.value;
+        expect(await a.id_of_row(0)).toBe('0');
+        gate.resolve();
+        await sort.received;
+        await opening;
+        expect(await a.state()).toMatchObject(CHOICES['a sort']![1]);
+    });
+
+    it('shows nothing of a file that the path stopped naming while another window read the next', async () => {
+        hold_digests();
+        const store = await new_store();
+        const file = new_file(first);
+        const next = new_file(second);
+        // Nothing but its name tells the next file from this one.
+        fs.utimesSync(file, 1_000, 1_000);
+        fs.utimesSync(next, 1_000, 1_000);
+        const begun = deferred();
+        const gate = deferred();
+        const read = store.read.bind(store);
+        // The first window's last look at the file is done, and it is about to show it.
+        vi.spyOn(store, 'read').mockImplementationOnce(read).mockImplementationOnce(async (...args) => {
+            begun.resolve();
+            await gate.promise;
+            return read(...args);
+        });
+        const opening = open(file, store);
+        await begun.promise;
+        fs.renameSync(next, file);
+        const b = await open(file, store);
+        expect(await b.id_of_row(0)).toBe('1000000');
+        gate.resolve();
+        expect(await (await opening).id_of_row(0)).toBe('1000000');
     });
 
     it('shows in one, still without its digest, what is highlighted in the other', async () => {

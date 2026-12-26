@@ -807,9 +807,9 @@ export interface FileCoordinatorAttachment {
     bump_save_revision(): number;
     /**
      * Run a state write of a panel that shows the file before its digest was
-     * read. A `commit_digest`, that panel's or another's, can move the
-     * authority the write is checked against, so the two take turns. Runs at
-     * once unless a commit is under way.
+     * read, or of any while a digest is committed. A `commit_digest`, that
+     * panel's or another's, can move the authority the write is checked
+     * against, so the two take turns. Runs at once unless a commit is under way.
      */
     write_undigested(write: () => Promise<void>): Promise<void>;
     /**

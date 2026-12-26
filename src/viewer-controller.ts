@@ -10274,19 +10274,34 @@ export function attach_viewer(
         expected_authority_revision: number,
         already_verified = false,
         refresh_event?: FileRefreshEvent,
+        /** Called from `FileCoordinatorAttachment.commit_digest`. */
+        in_commit_digest = false,
     ): Promise<PhysicalAuthorityCommitResult> {
         if (
             !already_verified
             && await built_source_currency(seq, candidate, refresh_event) !== 'current'
         ) return { type: 'stale' };
-        const { digest } = candidate.observation;
+        const { digest, fileRevision } = candidate.observation;
+        // A window that shows this file without its digest may be storing what
+        // was chosen in it, a sort say, which would be refused once the
+        // authority moves: that is stored first, and what comes later waits.
+        if (fileRevision !== undefined && !in_commit_digest) {
+            let committed: PhysicalAuthorityCommitResult = { type: 'stale' };
+            await file_coordinator.commit_digest(async () => {}, async () => {
+                // The wait may have been long.
+                if (await built_source_currency(seq, candidate, refresh_event) !== 'current') return;
+                committed = await commit_physical_candidate(
+                    candidate, seq, expected_authority_revision, true, refresh_event, true,
+                );
+            });
+            return committed;
+        }
         const started = file_coordinator.begin_physical(
             expected_authority_revision,
             digest,
         );
         if (started.type === 'rejected') return { type: 'rejected' };
         const { token } = started;
-        const { fileRevision } = candidate.observation;
         if (fileRevision !== undefined) file_coordinator.note_digest(digest, fileRevision);
         const ds = candidate.borrow();
         const planning_input = ds instanceof ExcelHeaderDataSource
@@ -11456,20 +11471,23 @@ export function attach_viewer(
      * stored for the file, as if nothing had changed since it was last open,
      * which is all that stored state is checked against; and the digest is
      * unknown, not the stored one: nothing to compare another with. Throws
-     * when the file is no longer the one the candidate opened.
+     * when the file is no longer the one the candidate opened, or another
+     * window has read what the path names since the open began.
      */
     async function show_undigested_candidate(
         candidate: UndigestedCandidate,
         request: PanelLoadRequest,
+        expected_authority_revision: number,
         reason: 'ready' | 'fileReload' | 'recovery',
     ): Promise<void> {
         try {
             const shown = candidate.borrow();
             const current = await built_source_currency(request.seq, candidate, request.refreshEvent) === 'current';
             const stateSnapshot = await read_file_state(false);
-            const adopted = current && adopt_candidate(
+            const authority = file_coordinator.authority();
+            const adopted = current && authority.authorityRevision === expected_authority_revision && adopt_candidate(
                 candidate,
-                { type: 'undigested', authority: file_coordinator.authority(), stateSnapshot },
+                { type: 'undigested', authority, stateSnapshot },
                 request.seq,
                 reason,
                 undefined,
@@ -11528,6 +11546,8 @@ export function attach_viewer(
                     { observation, borrow: () => shown },
                     load_seq,
                     expected_authority,
+                    true,
+                    undefined,
                     true,
                 );
                 if (!is_current() || committed.type !== 'committed') return;
@@ -11600,7 +11620,7 @@ export function attach_viewer(
                 if (build.type === 'stale') return inactive_refresh_result();
                 if (build.type === 'stopped') return { type: 'completed' };
                 if (build.type === 'undigested') {
-                    await show_undigested_candidate(build.candidate, request, reason);
+                    await show_undigested_candidate(build.candidate, request, expected_authority, reason);
                     return { type: 'completed' };
                 }
                 candidate = build.candidate;
@@ -11783,7 +11803,7 @@ export function attach_viewer(
             );
             if (build.type === 'stale' || build.type === 'stopped') return false;
             if (build.type === 'undigested') {
-                await show_undigested_candidate(build.candidate, request, reason);
+                await show_undigested_candidate(build.candidate, request, expected_authority, reason);
                 reset_reload_retry();
                 return true;
             }
@@ -15588,7 +15608,7 @@ export function attach_viewer(
     }
 
     const receive_webview_message = (msg: WebviewMessage): Promise<void> =>
-        is_undigested() && STATE_WRITE_MESSAGES.has(msg.type)
+        STATE_WRITE_MESSAGES.has(msg.type) && (is_undigested() || file_coordinator.digest_commit() !== undefined)
             ? file_coordinator.write_undigested(() => {
                 follow_other_windows();
                 return handle_webview_message(msg);
