@@ -605,12 +605,16 @@ describe('a list too long to draw whole', () => {
         .filter((entry) => entry.path.includes('odd') && !entry.isProtected)
         .map((entry) => entry.path);
 
+    /** How tall a row is at the window's width. */
+    let row_height: number;
+
     /** jsdom lays nothing out, so stand in for the few numbers the list reads. */
     beforeEach(() => {
+        row_height = ROW;
         const height_of = (node: Element): number => {
             if (node.tagName === 'THEAD') return HEADER;
             if (node instanceof HTMLTableRowElement) {
-                return node.style.height ? parseFloat(node.style.height) : ROW;
+                return node.style.height ? parseFloat(node.style.height) : row_height;
             }
             return Array.from(node.children).reduce((total, child) => total + height_of(child), 0);
         };
@@ -836,6 +840,45 @@ describe('a list too long to draw whole', () => {
 
         expect(passed_over.querySelector('[aria-hidden]')).toBeNull();
         expect(row.offsetTop - scroller.scrollTop).toBe(200);
+    });
+
+    it('stays at the same row when a narrower window wraps the paths above it', async () => {
+        const width = vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(1000);
+        const { root } = await mount(MANY);
+        const scroller = root.querySelector('.table-scroll')!;
+        scroll_to(root, 1030 * ROW);
+        const row = rows(root).find((candidate) => candidate.offsetTop >= scroller.scrollTop)!;
+        const above = row.offsetTop - scroller.scrollTop;
+
+        width.mockReturnValue(500);
+        row_height = 2 * ROW;
+        expect(row.offsetTop - scroller.scrollTop).toBeGreaterThan(VIEWPORT);
+        window.dispatchEvent(new Event('resize'));
+
+        expect(Math.abs(row.offsetTop - scroller.scrollTop - above)).toBeLessThanOrEqual(ROW);
+    });
+
+    it('goes on to the end when rows drawn on the way there moved it', async () => {
+        const { root } = await mount(MANY);
+        const scroller = root.querySelector('.table-scroll')!;
+        const stop_at = (top: number): void => {
+            scroll_to(root, top);
+            scroller.dispatchEvent(new Event('scrollend'));
+        };
+        const press = (key: string): void => { document.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })); };
+
+        press('End');
+        stop_at(1500 * ROW);
+        expect(scroller.scrollTop).toBeGreaterThanOrEqual(scroller.scrollHeight - VIEWPORT);
+        press('Home');
+        stop_at(90 * ROW);
+        expect(scroller.scrollTop).toBe(0);
+
+        // Turning the wheel on the way takes over from the key.
+        press('End');
+        document.body.dispatchEvent(new Event('wheel', { bubbles: true }));
+        stop_at(1500 * ROW);
+        expect(scroller.scrollTop).toBe(1500 * ROW);
     });
 
     it('tells a screen reader how long the list is and where each row sits', async () => {

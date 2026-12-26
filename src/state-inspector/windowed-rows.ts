@@ -113,11 +113,25 @@ export function windowed_rows(
         return first_drawn === undefined ? visible[0]?.body : Array.from(first_drawn.body.rows).find(shown);
     }
 
-    function draw(): void {
-        const at_end = scroller.scrollTop > 0
-            && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1;
+    /** What the last draw left on screen, and the width its paths wrapped at. */
+    let drawn: { held: HTMLElement | undefined; held_at: number; at_end: boolean; width: number } | undefined;
+
+    function on_screen(): NonNullable<typeof drawn> {
         const held = held_in_place();
-        const held_at = held === undefined ? 0 : held.offsetTop - scroller.scrollTop;
+        return {
+            held,
+            held_at: held === undefined ? 0 : held.offsetTop - scroller.scrollTop,
+            at_end: scroller.scrollTop > 0
+                && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1,
+            width: scroller.clientWidth,
+        };
+    }
+
+    function draw(): void {
+        // At a new width the paths have already wrapped anew, and moved what was
+        // on screen, so where it was before is what counts.
+        const rewrapped = drawn !== undefined && drawn.width !== scroller.clientWidth;
+        const { held, held_at, at_end } = rewrapped ? drawn! : on_screen();
         const hold = (): void => {
             if (held === undefined) return;
             // Rows taller than their estimate would otherwise push the last one
@@ -125,6 +139,7 @@ export function windowed_rows(
             const top = at_end ? scroller.scrollHeight - scroller.clientHeight : held.offsetTop - held_at;
             if (Math.abs(scroller.scrollTop - top) >= 1) scroller.scrollTop = top;
         };
+        if (rewrapped) hold();
         let near = near_blocks();
         // Repeated because rows shorter than their estimate leave room for the
         // next block. It ends because it only ever adds rows.
@@ -135,6 +150,7 @@ export function windowed_rows(
             hold();
             near = near_blocks();
         }
+        drawn = on_screen();
         // Every height is read before any is written, so this costs one layout.
         blocks.filter((block) => block.drawn && !near.has(block))
             .map((block) => ({ block, height: block.body.offsetHeight }))
