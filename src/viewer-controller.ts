@@ -3885,7 +3885,9 @@ export function attach_viewer(
         refresh_event?: FileRefreshEvent,
     ): void {
         const adoption = session.current_adoption();
+        refresh_under_way = running;
         const ended = () => {
+            if (refresh_under_way === running) refresh_under_way = undefined;
             if (!load_is_current(seq, refresh_event)) return;
             if (session.current_adoption() !== adoption) {
                 refresh_end_notice.adopted();
@@ -3903,6 +3905,8 @@ export function attach_viewer(
      * own write while it reads the saved bytes does not supersede it.
      */
     let post_save_refresh: PostSaveRefresh | undefined;
+    /** The last refresh `watch_refresh_end` was told of, until it ends. */
+    let refresh_under_way: Promise<unknown> | undefined;
     /**
      * Settles when every worker parsing one of this panel's files has answered;
      * undefined when none is. Until then the file is newer than the source on
@@ -14064,6 +14068,28 @@ export function attach_viewer(
         void post_to_receiver(reply, epoch);
     }
 
+    /**
+     * Before a Save: a worker may be parsing what the last one wrote, and until
+     * that is on screen the file seems changed by another program. Workers
+     * always answer. The rest takes milliseconds (currency check, commit,
+     * adoption, the renderer's acknowledgment) unless a read stalls, and then
+     * the Save goes on and says what is wrong.
+     */
+    async function parsed_files_shown(): Promise<void> {
+        let parsed_at = 0;
+        do {
+            while (worker_parses !== undefined) {
+                await worker_parses;
+                parsed_at = performance.now();
+            }
+            await new Promise((resolve) => { setTimeout(resolve, 5); });
+        } while (
+            !disposed
+            && (worker_parses !== undefined || refresh_under_way !== undefined || !session.acknowledged_current())
+            && performance.now() - parsed_at < POST_SAVE_JOIN_LIMIT_MS
+        );
+    }
+
     async function handle_save(input: unknown, stored_cell_keys?: unknown, live_versions?: unknown): Promise<void> {
         // The written cells the renderer's history refers to. Absent (an
         // older caller), attempt all written cells. A versioned writer can
@@ -17625,7 +17651,8 @@ export function attach_viewer(
             }
             case 'saveCsv':
                 if (editing_supported) {
-                    const save = handle_save(msg.operation, msg.storedCellKeys, msg.liveCellVersions);
+                    const start = () => handle_save(msg.operation, msg.storedCellKeys, msg.liveCellVersions);
+                    const save = worker_parses === undefined ? start() : parsed_files_shown().then(start);
                     active_save_drain = save;
                     try {
                         await save;
