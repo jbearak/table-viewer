@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 
 import React, { act } from 'react';
+import { row_cells } from './helpers/row-page';
+import { pack_row_page } from '../row-page-codec';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PAGE_SIZE } from '../webview/grid-model';
@@ -37,7 +39,7 @@ function row_data(
         type: 'rowData',
         sheetIndex: 0,
         startRow,
-        rows: Array.from({ length: PAGE_SIZE }, () => []),
+        rows: pack_row_page(Array.from({ length: PAGE_SIZE }, () => [])),
         sourceRows,
         requestId,
         generation,
@@ -128,7 +130,7 @@ describe('use_row_loader', () => {
 
         await act(async () => {
             window.dispatchEvent(new MessageEvent('message', {
-                data: { ...row_data(0, 1, request!.requestId, [0, 1, 2]), sheetIndex: 1, rows: [[], [], []] },
+                data: { ...row_data(0, 1, request!.requestId, [0, 1, 2]), sheetIndex: 1, rows: pack_row_page([[], [], []]) },
             }));
         });
         expect(settled).toBe(true);
@@ -238,7 +240,7 @@ describe('use_row_loader', () => {
         });
 
         expect(hook_result!.version).toBeGreaterThan(initial_version);
-        expect(hook_result!.get_row(500)).toEqual([]);
+        expect(row_cells(hook_result!.get_row(500)!)).toEqual([]);
         expect(hook_result!.get_source_row(500)).toBe(500);
     });
 });

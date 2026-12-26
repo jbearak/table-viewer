@@ -1,7 +1,9 @@
 // VS Code–backed implementations of the host ports (host-ports.ts). This is
 // the only module that bridges the shared viewer controller to the `vscode`
 // API surface it used to call directly.
+import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { create_worker_xlsx_workbook_opener } from './xlsx-workbook-opener';
 import { capture_in_worker } from './xlsx-worker';
 import {
     file_size_limit_dialog_detail,
@@ -146,7 +148,7 @@ async function confirm_git_trust(directory: string): Promise<boolean> {
             detail: `Downloading the contents runs Git in ${directory}, `
                 + 'using the settings of the repository that contains it. '
                 + 'Those settings can run programs on your computer, so continue only if you trust where this folder came from. '
-                + 'Frames will not ask again about this folder until the window reloads.',
+                + 'Table Viewer will not ask again about this folder until the window reloads.',
         },
         'Run Git',
     );
@@ -156,6 +158,11 @@ async function confirm_git_trust(directory: string): Promise<boolean> {
 export const vscode_viewer_host: ViewerHost = {
     fs: vscode_file_system_port,
     captureXlsxCells: capture_in_worker,
+    // Built beside extension.js.
+    xlsxWorkbookOpener: create_worker_xlsx_workbook_opener({
+        worker_path: path.join(__dirname, 'xlsx-workbook-open-worker.js'),
+        on_fallback: (error) => console.error('The XLSX open worker failed; parsing on the extension host thread', error),
+    }),
     ui: vscode_host_ui_port,
     config: vscode_config_port,
     refreshWatcherFactory: vscode_file_refresh_watcher_factory,

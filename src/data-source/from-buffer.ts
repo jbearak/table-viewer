@@ -8,8 +8,11 @@ import { ExcelHeaderDataSource } from './excel-header-source';
 import { get_delimiter } from '../host-ports';
 import type { ExcelHeaderOverride } from './interface';
 import { parser_format_for } from '../table-format';
+import type { XlsxSavedCells } from '../xlsx-saved-cells';
 
 export interface FromBufferOptions {
+    /** Reads an .xlsx's bytes into its source. Default: parse them on this thread. */
+    readonly openXlsx?: (raw: Uint8Array) => Promise<XlsxDataSource>;
     /** CSV/TSV row cap; callers pass the configured limit. Default: unlimited. */
     readonly csvMaxRows?: number;
     /** Excel first-row-header persisted overrides (auto-detect when absent). */
@@ -68,7 +71,7 @@ export async function build_source_from_buffer(
         case 'xlsx':
         case 'xls': {
             const physical = format.id === 'xlsx'
-                ? await XlsxDataSource.create(raw)
+                ? await (options.openXlsx ?? XlsxDataSource.create)(raw)
                 : await XlsDataSource.create(
                     Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength),
                     { maxOpenBytes: options.maxOpenBytes, onOpenEstimate: options.onOpenEstimate },
@@ -80,4 +83,23 @@ export async function build_source_from_buffer(
             );
         }
     }
+}
+
+/**
+ * What `build_source_from_buffer` makes of an .xlsx file `source` was built
+ * from after a Save changed only the literal cells `saved` names, without
+ * parsing it, or undefined when the file has to be parsed.
+ */
+export function source_with_saved_cells(
+    source: DataSource,
+    saved: XlsxSavedCells,
+    options: Pick<FromBufferOptions, 'excelHeaderOverrides' | 'excelHiddenRows'>,
+): DataSource | undefined {
+    if (!(source instanceof ExcelHeaderDataSource) || !(source.base instanceof XlsxDataSource)) return undefined;
+    const physical = source.base.with_saved_cells(saved);
+    return physical && new ExcelHeaderDataSource(
+        physical,
+        options.excelHeaderOverrides,
+        options.excelHiddenRows?.(physical.meta().sheets),
+    );
 }

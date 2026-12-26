@@ -1,4 +1,4 @@
-// Electron main process for the standalone Frames desktop app.
+// Electron main process for the standalone Table Viewer desktop app.
 // Reuses the shared viewer controller, state store, and webview bundle from
 // the VS Code extension; only the shell (windows, menus, dialogs, protocol)
 // is desktop-specific.
@@ -281,7 +281,7 @@ function create_update_window_presenter(): AppUpdateWindowPresenter {
                 modal: false,
                 alwaysOnTop: false,
                 show: false,
-                title: 'Frames Update',
+                title: 'Table Viewer Update',
                 ...TITLEBAR_WINDOW_OPTIONS,
                 backgroundColor: window_background_color(current_theme_id()),
                 webPreferences: {
@@ -466,7 +466,7 @@ function create_packaged_app_updates(portable_executable: string | undefined): A
             show_up_to_date: async () => {
                 await show_update_message_box({
                     type: 'info',
-                    message: 'Frames is up to date.',
+                    message: 'Table Viewer is up to date.',
                     detail: `You are running version ${__APP_VERSION__}.`,
                     buttons: ['OK'],
                 });
@@ -529,7 +529,7 @@ const quit_shutdown: AppQuitShutdownPort = {
      *  visible warning for an app that can be left only by force-quitting. */
     report_close_failure: () => {
         console.error(
-            'Frames could not release its saved view settings cleanly while quitting.'
+            'Table Viewer could not release its saved view settings cleanly while quitting.'
             + ' The connection was closed; quitting continued because the release cannot be'
             + ' retried.',
         );
@@ -575,7 +575,7 @@ const coordinate_app_quit = create_app_quit_coordinator(
             save_open_window_paths(app.getPath('userData'), quitting_viewer_files);
         } catch {
             try {
-                console.error('Frames could not remember its open windows while quitting.');
+                console.error('Table Viewer could not remember its open windows while quitting.');
             } catch {
                 // Reporting is best-effort; persistence must never prevent quit.
             }
@@ -753,7 +753,7 @@ function show_welcome_window(): BrowserWindow {
         resizable: false,
         maximizable: false,
         fullscreenable: false,
-        title: 'Frames',
+        title: 'Table Viewer',
         // macOS themed title bar (desktop/shared/titlebar.ts); the
         // strip is redrawn by this window's renderer.
         ...TITLEBAR_WINDOW_OPTIONS,
@@ -958,7 +958,7 @@ function show_preferences_window(target?: PreferencesTarget): void {
         minimizable: false,
         maximizable: false,
         fullscreenable: false,
-        title: 'Frames Preferences',
+        title: 'Table Viewer Preferences',
         // macOS themed title bar (desktop/shared/titlebar.ts); the
         // strip is redrawn by this window's renderer.
         ...TITLEBAR_WINDOW_OPTIONS,
@@ -1002,7 +1002,7 @@ function show_about_window(): void {
         minimizable: false,
         maximizable: false,
         fullscreenable: false,
-        title: 'About Frames',
+        title: 'About Table Viewer',
         // macOS themed title bar (desktop/shared/titlebar.ts); the
         // strip is redrawn by this window's renderer.
         ...TITLEBAR_WINDOW_OPTIONS,
@@ -1019,7 +1019,7 @@ function show_about_window(): void {
     void about_window.loadFile(path.join(DESKTOP_DIST_DIR, 'about.html'));
 }
 
-/** Browse and trim what Frames has remembered about opened files.
+/** Browse and trim what Table Viewer has remembered about opened files.
  *  Singleton, like Preferences, and resizable because it lists file paths. */
 function show_state_inspector_window(): void {
     if (state_inspector_window && !state_inspector_window.isDestroyed()) {
@@ -1117,7 +1117,7 @@ function build_menu(): void {
                 label: app.name,
                 submenu: [
                     {
-                        label: 'About Frames',
+                        label: 'About Table Viewer',
                         click: () => show_about_window(),
                     },
                     ...(app_updates
@@ -1141,11 +1141,11 @@ function build_menu(): void {
                     { type: 'separator' as const },
                     // Labelled because the default labels use `app.name`, which is the
                     // package name. Renaming that would move the userData folder.
-                    { role: 'hide' as const, label: 'Hide Frames' },
+                    { role: 'hide' as const, label: 'Hide Table Viewer' },
                     { role: 'hideOthers' as const },
                     { role: 'unhide' as const },
                     { type: 'separator' as const },
-                    { role: 'quit' as const, label: 'Quit Frames' },
+                    { role: 'quit' as const, label: 'Quit Table Viewer' },
                 ],
             }]
             : []),
@@ -1318,7 +1318,7 @@ function build_menu(): void {
                     ]
                     : []),
                 {
-                    label: 'Frames on GitHub',
+                    label: 'Table Viewer on GitHub',
                     click: () => void shell.openExternal(REPOSITORY_URL),
                 },
                 // macOS already has About on the app menu, and a mac Help menu
@@ -1328,7 +1328,7 @@ function build_menu(): void {
                     : [
                         { type: 'separator' as const },
                         {
-                            label: 'About Frames',
+                            label: 'About Table Viewer',
                             click: () => show_about_window(),
                         },
                     ]),
@@ -1706,15 +1706,15 @@ const state_recovery_dialogs: StateRecoveryDialogs = {
      *  that no other process holds the database, so it is fail-closed and
      *  explicit, following `run_physical_edit_protocol_setup`. */
     async confirm_preserve(detail: StateRecoveryDetail): Promise<boolean> {
-        const attestation = 'I Attest All Frames Windows and Apps Are Closed';
+        const attestation = 'I Attest All Table Viewer Windows and Apps Are Closed';
         const { response } = await dialog.showMessageBox({
             type: 'warning',
             message: 'Set the existing saved view settings aside and start a fresh set?',
-            detail: 'Do this only after quitting every other Frames window and every'
-                + ' other Frames app on this computer. Moving them while another process'
+            detail: 'Do this only after quitting every other Table Viewer window and every'
+                + ' other Table Viewer app on this computer. Moving them while another process'
                 + ' still has them open can leave both copies unusable. Nothing is deleted:'
                 + ' the existing set is moved to a recovery folder next to it and kept for'
-                + ' troubleshooting, and Frames starts a new empty one.'
+                + ' troubleshooting, and Table Viewer starts a new empty one.'
                 // Only for a move that really was started. `leftover-setup` is
                 // deliberately not included: no move was ever attempted there,
                 // and claiming to resume one would be a false statement about
@@ -1752,10 +1752,10 @@ const state_recovery_dialogs: StateRecoveryDialogs = {
     async show_error(): Promise<void> {
         await dialog.showMessageBox({
             type: 'error',
-            message: 'Frames could not finish setting the existing saved view settings'
+            message: 'Table Viewer could not finish setting the existing saved view settings'
                 + ' aside.',
             detail: 'The move did not complete. Some of the settings may already have been'
-                + ' moved into a recovery folder, and nothing was deleted. Frames will'
+                + ' moved into a recovery folder, and nothing was deleted. Table Viewer will'
                 + ' resume this same unfinished move the next time you try, so it will not'
                 + ' start a second one. This usually means the location ran out of space, is'
                 + ' not writable, or another process still has the settings open.',
@@ -1786,8 +1786,8 @@ const state_recovery_dialogs: StateRecoveryDialogs = {
 // collapse to one value and the lock does its job. That closes the aliasing hole
 // but not the deliberate one: two genuinely different userData directories whose
 // `state/` subdirectories are the same physical directory still both win, and no
-// single-process check can see that. Do not set this to a location another
-// Frames instance is already using.
+// single-process check can see that. Do not set this to a location another Table
+// Viewer instance is already using.
 const custom_user_data = process.env.TABLE_VIEWER_USER_DATA_DIR;
 if (custom_user_data) {
     // `canonical_existing_path` resolves relative to cwd itself, so the old
@@ -1858,7 +1858,7 @@ if (!got_lock) {
             const registered = await register_portable_file_associations(portable_executable);
             if (!registered) {
                 console.warn(
-                    'Frames could not register one or more portable file associations;'
+                    'Table Viewer could not register one or more portable file associations;'
                     + ' Windows recent documents may not appear in the Jump List.',
                 );
             }
@@ -1893,7 +1893,7 @@ if (!got_lock) {
             );
             if (result.type === 'failed') {
                 console.error(
-                    'Frames could not open its saved view settings'
+                    'Table Viewer could not open its saved view settings'
                     + ` (${desktop_state_failure_log_line(result.failure)})`,
                 );
             }
@@ -2040,12 +2040,12 @@ if (!got_lock) {
         // and surface as an unhandled rejection. Telling the user is best
         // effort; releasing the connection and exiting are not.
         report_startup_failure(() => {
-            console.error(`Frames failed to start (${desktop_state_error_log_line(error)})`);
+            console.error(`Table Viewer failed to start (${desktop_state_error_log_line(error)})`);
         });
         report_startup_failure(() => {
             dialog.showErrorBox(
-                'Frames could not start',
-                'An unexpected error prevented Frames from starting. Please try again.',
+                'Table Viewer could not start',
+                'An unexpected error prevented Table Viewer from starting. Please try again.',
             );
         });
         // The throw may have happened *after* the store was published, and
@@ -2065,7 +2065,7 @@ if (!got_lock) {
             // this whole catch exists to prevent.
             report_startup_failure(() => {
                 console.error(
-                    'Frames could not release its state backend while failing to start.',
+                    'Table Viewer could not release its state backend while failing to start.',
                 );
             });
         }

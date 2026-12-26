@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+    CHANNEL_HOST_MESSAGE,
+    CHANNEL_HOST_MESSAGE_RECEIPT,
     CHANNEL_WEBVIEW_DOCUMENT_TOKEN,
     CHANNEL_WEBVIEW_MESSAGE,
     type DesktopWebviewMessageEnvelope,
@@ -177,5 +179,52 @@ describe('viewer preload document admission', () => {
             'Viewer document admission did not arrive before its message queue filled.',
         );
         expect(sent_envelopes()).toEqual([]);
+    });
+});
+
+describe('viewer preload acknowledgement receipts', () => {
+    /** The page's `message` event for the last message relayed; counts the reads of its data. */
+    function deliver_to_page(): { reads: number } {
+        const [message] = (window.postMessage as unknown as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+        const seen = { reads: 0 };
+        const event = {
+            get data() {
+                seen.reads += 1;
+                return message;
+            },
+        };
+        for (const listener of window_listeners.get('message') ?? []) listener(event);
+        return seen;
+    }
+    const receipts = () => electron_mock.ipcRenderer.send.mock.calls
+        .filter(([channel]) => channel === CHANNEL_HOST_MESSAGE_RECEIPT)
+        .map(([, receipt]) => receipt);
+    const receipt = { receiptId: 'r1', rendererGeneration: 1, editSessionId: 's', sequence: 4 };
+
+    it('does not read a message while no receipt is waited for', async () => {
+        await load_preload();
+        electron_mock.emit(CHANNEL_HOST_MESSAGE, { rendererGeneration: 1, message: { type: 'rowData' } });
+        expect(deliver_to_page().reads).toBe(0);
+
+        electron_mock.emit(CHANNEL_HOST_MESSAGE, { rendererGeneration: 1, message: { type: 'ack' }, receipt });
+        deliver_to_page();
+        electron_mock.emit(CHANNEL_HOST_MESSAGE, { rendererGeneration: 1, message: { type: 'rowData' } });
+        expect(deliver_to_page().reads).toBe(0);
+        await Promise.resolve();
+        expect(receipts()).toEqual([receipt]);
+    });
+
+    it('confirms a receipt once, when its own message reaches the page', async () => {
+        await load_preload();
+        electron_mock.emit(CHANNEL_HOST_MESSAGE, { rendererGeneration: 1, message: { type: 'ack' }, receipt });
+        const acknowledged = (window.postMessage as unknown as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+        electron_mock.emit(CHANNEL_HOST_MESSAGE, { rendererGeneration: 1, message: { type: 'rowData' } });
+        deliver_to_page();
+        await Promise.resolve();
+        expect(receipts()).toEqual([]);
+
+        for (const listener of window_listeners.get('message') ?? []) listener({ data: acknowledged[0] });
+        await Promise.resolve();
+        expect(receipts()).toEqual([receipt]);
     });
 });

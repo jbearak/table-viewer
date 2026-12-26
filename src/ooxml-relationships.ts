@@ -84,7 +84,7 @@ export function scan_relationships_document(
     if (children.length > MAX_PART_RELATIONSHIPS) {
         throw new Error(
             `This workbook has a relationships part with more than ${MAX_PART_RELATIONSHIPS.toLocaleString('en-US')} `
-            + 'relationships, more than Frames can handle safely.',
+            + 'relationships, more than Table Viewer can handle safely.',
         );
     }
     const relationships = children.flatMap((child) => {

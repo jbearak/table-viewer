@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { pack_row_page } from '../row-page-codec';
 import { RowLoader, type SavedCellPatches } from '../webview/row-loader';
 import { PAGE_SIZE } from '../webview/grid-model';
 import {
@@ -32,7 +33,7 @@ function deliver(loader: RowLoader, post: ReturnType<typeof vi.fn>, start: numbe
         type: 'rowData',
         sheetIndex: 0,
         startRow: start,
-        rows: Array.from({ length: PAGE_SIZE }, (_, i) => [cell(`r${start + i}c0`), cell(`r${start + i}c1`)]),
+        rows: pack_row_page(Array.from({ length: PAGE_SIZE }, (_, i) => [cell(`r${start + i}c0`), cell(`r${start + i}c1`)])),
         sourceRows: Array.from({ length: PAGE_SIZE }, (_, i) => start + i),
         requestId: request.requestId,
         generation,
@@ -64,19 +65,19 @@ describe('RowLoader saved cells', () => {
         expect(on_change).toHaveBeenCalledTimes(1);
         expect(loader.saved_cells_active).toBe(true);
         expect(originals.map((original) => original?.raw)).toEqual(['r1c0', 'r2c1']);
-        expect(loader.get_row(1)?.[0]?.formatted).toBe('saved');
-        expect(loader.get_row(1)?.[1]?.formatted).toBe('r1c1');
+        expect(loader.get_row(1)?.cell(0)?.formatted).toBe('saved');
+        expect(loader.get_row(1)?.cell(1)?.formatted).toBe('r1c1');
         expect(loader.get_cell_for_source(1, 0)?.raw).toBe('saved');
         expect(loader.get_cell_raw_for_source(2, 1)).toBe('other');
         const sampled = loader.sample_loaded_rows(PAGE_SIZE).find((row) => row.source_row === 1);
-        expect(sampled?.cells[0]?.formatted).toBe('saved');
+        expect(sampled?.cells.cell(0)?.formatted).toBe('saved');
     });
 
     it('patches a page of the same generation that arrives later', () => {
         const { loader, post } = loader_with_rows([0]);
         loader.present_saved_cells(saved({ [`${PAGE_SIZE * 3 + 4}:1`]: 'late' }).patches);
         expect(deliver(loader, post, PAGE_SIZE * 3, 1)).toBe(true);
-        expect(loader.get_row(PAGE_SIZE * 3 + 4)?.[1]?.formatted).toBe('late');
+        expect(loader.get_row(PAGE_SIZE * 3 + 4)?.cell(1)?.formatted).toBe('late');
     });
 
     it('restores the original cells in place, keeping every page resident', () => {
@@ -88,8 +89,8 @@ describe('RowLoader saved cells', () => {
         expect(loader.restore_saved_cells()).toBe(true);
         expect(on_change).toHaveBeenCalledTimes(1);
         expect(loader.saved_cells_active).toBe(false);
-        expect(loader.get_row(1)?.[0]?.formatted).toBe('r1c0');
-        expect(loader.get_row(PAGE_SIZE + 2)?.[1]?.formatted).toBe(`r${PAGE_SIZE + 2}c1`);
+        expect(loader.get_row(1)?.cell(0)?.formatted).toBe('r1c0');
+        expect(loader.get_row(PAGE_SIZE + 2)?.cell(1)?.formatted).toBe(`r${PAGE_SIZE + 2}c1`);
         expect(loader.resident_row_ranges()).toEqual(resident);
         expect(post).not.toHaveBeenCalled();
         expect(loader.restore_saved_cells()).toBe(false);
@@ -100,7 +101,7 @@ describe('RowLoader saved cells', () => {
         loader.present_saved_cells(saved({ [`${PAGE_SIZE * 2}:0`]: 'x' }).patches);
         loader.restore_saved_cells();
         deliver(loader, post, PAGE_SIZE * 2, 1);
-        expect(loader.get_row(PAGE_SIZE * 2)?.[0]?.formatted).toBe(`r${PAGE_SIZE * 2}c0`);
+        expect(loader.get_row(PAGE_SIZE * 2)?.cell(0)?.formatted).toBe(`r${PAGE_SIZE * 2}c0`);
     });
 
     it('a page evicted and delivered again shows the saved cell and restores to the file', () => {
@@ -112,9 +113,9 @@ describe('RowLoader saved cells', () => {
         deliver(loader, post, PAGE_SIZE * 7, 1);
         expect(loader.get_row(3)).toBeUndefined();
         deliver(loader, post, 0, 1);
-        expect(loader.get_row(3)?.[0]?.formatted).toBe('x');
+        expect(loader.get_row(3)?.cell(0)?.formatted).toBe('x');
         loader.restore_saved_cells();
-        expect(loader.get_row(3)?.[0]?.formatted).toBe('r3c0');
+        expect(loader.get_row(3)?.cell(0)?.formatted).toBe('r3c0');
     });
 
     it('a configure that changes the rows clears the saved cells with them', () => {
@@ -123,7 +124,7 @@ describe('RowLoader saved cells', () => {
         loader.configure(0, PAGE_SIZE * 20, 2);
         expect(loader.saved_cells_active).toBe(false);
         deliver(loader, post, 0, 2);
-        expect(loader.get_row(1)?.[0]?.formatted).toBe('r1c0');
+        expect(loader.get_row(1)?.cell(0)?.formatted).toBe('r1c0');
     });
 
     it('finds a saved cell by its source row wherever that row is displayed', () => {
@@ -138,27 +139,27 @@ describe('RowLoader saved cells', () => {
             type: 'rowData',
             sheetIndex: 0,
             startRow: 0,
-            rows: Array.from({ length: PAGE_SIZE }, (_, i) => [cell(`s${1000 + i}`)]),
+            rows: pack_row_page(Array.from({ length: PAGE_SIZE }, (_, i) => [cell(`s${1000 + i}`)])),
             sourceRows: Array.from({ length: PAGE_SIZE }, (_, i) => 1000 + i),
             requestId: request.requestId,
             generation: 1,
         });
         loader.present_saved_cells(saved({ '1003:0': 'saved', '3:0': 'not this one' }).patches);
-        expect(loader.get_row(3)?.[0]?.formatted).toBe('saved');
+        expect(loader.get_row(3)?.cell(0)?.formatted).toBe('saved');
         expect(loader.get_cell_for_source(1003, 0)?.raw).toBe('saved');
         expect(loader.get_row(1003)).toBeUndefined();
         loader.restore_saved_cells();
-        expect(loader.get_row(3)?.[0]?.formatted).toBe('s1003');
+        expect(loader.get_row(3)?.cell(0)?.formatted).toBe('s1003');
     });
 
     it('a second presentation replaces the first', () => {
         const { loader } = loader_with_rows([0]);
         loader.present_saved_cells(saved({ '1:0': 'first', '2:0': 'only first' }).patches);
         loader.present_saved_cells(saved({ '1:0': 'second' }).patches);
-        expect(loader.get_row(1)?.[0]?.formatted).toBe('second');
-        expect(loader.get_row(2)?.[0]?.formatted).toBe('r2c0');
+        expect(loader.get_row(1)?.cell(0)?.formatted).toBe('second');
+        expect(loader.get_row(2)?.cell(0)?.formatted).toBe('r2c0');
         loader.restore_saved_cells();
-        expect(loader.get_row(1)?.[0]?.formatted).toBe('r1c0');
+        expect(loader.get_row(1)?.cell(0)?.formatted).toBe('r1c0');
     });
 });
 

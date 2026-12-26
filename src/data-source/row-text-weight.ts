@@ -162,6 +162,12 @@ export function blank_row_weight(columns: number): number {
 export class RowTextWeights {
     private readonly weights: Float64Array;
     private readonly memo = new TextUnitMemo();
+    /**
+     * Once finished, the bytes the heaviest page has left: while cells grow by
+     * no more than this in all, every page still fits and no row is withheld.
+     * Undefined for a sheet whose pages already do not fit.
+     */
+    spare_bytes: number | undefined;
 
     constructor(row_count: number, blank_row = 0) {
         this.weights = new Float64Array(Math.max(0, row_count)).fill(blank_row);
@@ -216,7 +222,10 @@ export class RowTextWeights {
         let rows = 0;
         let total = 0;
         while (rows < heap.length && total + heap[rows] <= MAX_SOURCE_BYTES_PER_PAGE) total += heap[++rows - 1];
-        if (rows >= page_rows || rows === heap.length) return undefined;
+        if (rows >= page_rows || rows === heap.length) {
+            this.spare_bytes = MAX_SOURCE_BYTES_PER_PAGE - total;
+            return undefined;
+        }
         // One row is heavier than a page: say how heavy, so the grid also
         // keeps fewer such pages and copies fewer such rows.
         if (rows === 0) return heap[0];
@@ -277,46 +286,4 @@ function is_power_of_ten(count: number): boolean {
     let n = count;
     while (n >= 10 && n % 10 === 0) n /= 10;
     return n === 1;
-}
-
-/** V8 copies shorter substrings; from this length a substring points into
- *  the string it was cut from. */
-const MIN_SHARED_SUBSTRING = 13;
-
-/**
- * `text` as a string of its own, by encoding and decoding it, so it keeps
- * nothing it was cut from. Lossless for well-formed text; anything else is
- * returned as it is rather than have its lone surrogates replaced.
- */
-function own_text(text: string): string {
-    if (text.length < MIN_SHARED_SUBSTRING) return text;
-    const checked = text as string & { isWellFormed?: () => boolean };
-    if (checked.isWellFormed?.() === false) return text;
-    return Buffer.from(text, 'utf8').toString('utf8');
-}
-
-/**
- * `rows` with each cell's text copied into strings of its own; the cells
- * given are left as they are. pqparser decodes a read's text as one string
- * and hands out pieces of it, so a few kept cells can keep a whole read
- * (five rows of a heavy column held about 100 MB).
- */
-export function rows_with_own_text(
-    rows: readonly (readonly (RenderedCell | null)[])[],
-): (RenderedCell | null)[][] {
-    return rows.map((row) => row.map((cell) => {
-        if (cell === null || cell === undefined) return null;
-        const raw = cell.raw;
-        // Strings compare by content, so whether a copy is needed is asked
-        // of the lengths, not of the result.
-        if ((raw === null || raw.length < MIN_SHARED_SUBSTRING) && cell.formatted.length < MIN_SHARED_SUBSTRING) {
-            return cell;
-        }
-        const own_raw = raw === null ? null : own_text(raw);
-        return {
-            ...cell,
-            raw: own_raw,
-            formatted: cell.formatted === raw ? own_raw ?? '' : own_text(cell.formatted),
-        };
-    }));
 }
