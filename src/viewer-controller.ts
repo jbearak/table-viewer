@@ -10154,8 +10154,11 @@ export function attach_viewer(
             const build = await build_source({
                 admission: request.admission ?? file_size_admission,
                 includeCompareOriginal: include_compare_original,
-                // A comparison reads both files whole to align them.
-                mayDeferDigest: initial && !compare_mode,
+                // A comparison reads both files whole to align them. Another
+                // window may show what the path named before: until the digest
+                // moves the authority, a choice made on its rows would be
+                // taken for one on these.
+                mayDeferDigest: initial && !compare_mode && file_coordinator.is_alone(),
                 load: request,
             });
             if (request.admission !== undefined) admitted_candidates.add(build.candidate);
@@ -18854,6 +18857,9 @@ export function attach_viewer(
         // renderer's own queue is not covered, and does not need to be: it will
         // disagree with what is read here and refuse as a conflict.
         await pending_edit_writes.catch(() => {});
+        // The file is checked against its digest below, which reads it whole
+        // anyway. So one shown before its digest is read waits for that.
+        await digest_read?.done;
 
         const adoption = session.current_adoption();
         const src = source;

@@ -825,6 +825,8 @@ export interface FileCoordinatorAttachment {
     note_digest(digest: string, file_revision: string): void;
     /** Whether the digest of the authority is known to be of exactly this file, at this revision. */
     authority_is_of(file_revision: string): boolean;
+    /** Whether no other panel has the file open. */
+    is_alone(): boolean;
     dispose(): void;
 }
 
@@ -1680,6 +1682,8 @@ export function acquire_file_coordinator(
 
         authority_is_of: (file_revision) => entry.digestNoted?.fileRevision === file_revision
             && entry.digestNoted.digest === entry.authority.physicalDigest,
+
+        is_alone: () => entry.attachments <= 1,
 
         dispose() {
             if (disposed) return;

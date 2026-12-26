@@ -504,6 +504,33 @@ describe('state written while the digest is read', () => {
     });
 });
 
+describe('undoing a highlight', () => {
+    it('waits for the digest, which the file is checked against', async () => {
+        const store = await new_store();
+        const file = new_file(first);
+        await open_once(file, store);
+        const held = hold_digests();
+        const viewer = await open(file, store);
+        expect((await viewer.highlight()).error).toBeUndefined();
+        const worksheet = { sheetIndex: 0, sheetName: viewer.latest().meta.sheets[0]!.name };
+        const prepared = viewer.panel.__receive({
+            type: 'prepareHistoryReplay',
+            request: {
+                requestId: 'undo', replayId: 'undo', cells: [],
+                highlights: [{ ordinal: 0, worksheet, sourceRow: 0, sourceColumn: 0, expected: 'yellow', desired: null }],
+                focus: { worksheet, sourceRowStart: 0, sourceRowEnd: 0, sourceColumnStart: 0, sourceColumnEnd: 0 },
+            },
+        });
+        const answers = () => viewer.messages().map((message) => message.type)
+            .filter((type) => type.startsWith('historyReplay'));
+        await viewer.id_of_row(3);
+        expect(answers()).toEqual([]);
+        await viewer.read_digest(held[0]!);
+        await prepared;
+        expect(answers()).toEqual(['historyReplayPrepared']);
+    });
+});
+
 describe('a file that changes while its digest is read', () => {
     it.each([
         ['written in place', (file: string) => overwrite(file, second)],
@@ -582,11 +609,12 @@ describe('a refresh while the digest is read', () => {
 });
 
 describe('closing the window', () => {
-    it('stops the read, and stores nothing', async () => {
+    it('stops the read, and stores no digest, but keeps a sort', async () => {
         const held = hold_digests();
         const store = await new_store();
         const file = new_file(first);
         const viewer = await open(file, store);
+        await choose(viewer, 'a sort');
         const finalize = vi.spyOn(store, 'finalize_authority_transaction');
         viewer.close();
         expect(held[0]!.cancelled()).toBe(true);
@@ -595,20 +623,23 @@ describe('closing the window', () => {
             .toBe('rejected'));
         expect(finalize).not.toHaveBeenCalled();
         expect((await store.read_authority(file)).physicalDigest).toBeUndefined();
+        expect((await open(file, store)).latest().state).toMatchObject(CHOICES['a sort']![1]);
     });
 });
 
 describe('two windows on one file', () => {
+    /** The first is shown before its digest is read, and the second waits for it. */
     async function open_two() {
         const held = hold_digests();
         const store = await new_store();
         const file = new_file(first);
-        return { store, held, a: await open(file, store), b: await open(file, store) };
+        const two = { store, held, a: await open(file, store), b: await open(file, store) };
+        expect(held).toHaveLength(1);
+        return two;
     }
 
     it('both end under its one revision', async () => {
         const { held, a, b } = await open_two();
-        await b.read_digest(held[1]!);
         await b.digest_stored();
         await a.read_digest(held[0]!);
         await vi.waitFor(async () => expect((await a.highlight()).error).toBeUndefined(), { timeout: 10_000 });
@@ -624,7 +655,7 @@ describe('two windows on one file', () => {
         expect(await b.state()).toMatchObject(CHOICES[choice]![1]);
     });
 
-    it.each([
+    describe.each([['before', false], ['after', true]])('one opened %s its digest is read', (_when, digested) => it.each([
         ['a link to another file', (file: string) => {
             fs.rmSync(file);
             fs.symlinkSync(new_file(second), file);
@@ -640,24 +671,27 @@ describe('two windows on one file', () => {
         }],
         ['written in place', (file: string) => overwrite(file, second)],
     ])('marks nothing on the rows of another file, which its path names by now: %s', async (_how, change) => {
-        const held = hold_digests();
         const store = await new_store();
         const file = path.join(fs.mkdtempSync(path.join(directory, 'folder-')), 'rows', 'rows.dta');
         fs.mkdirSync(path.dirname(file));
         fs.symlinkSync(new_file(first), file);
+        if (!digested) hold_digests();
         const a = await open(file, store);
+        if (digested) {
+            await a.id_of_row(0);
+            await a.digest_stored();
+            hold_digests();
+        }
         change(file);
         const b = await open(file, store);
         expect(await b.id_of_row(0)).toBe('1000000');
-        await b.read_digest(held[1]!);
-        await b.digest_stored();
         // The first window has not heard of the change, and shows the rows it had.
         const { error } = await a.highlight();
         expect(error).toBeDefined();
         await choose(a, 'a row height');
         const { cellHighlights, rowHeights } = await a.state();
         expect({ cellHighlights, rowHeights }).toEqual({ cellHighlights: undefined, rowHeights: undefined });
-    });
+    }));
 
     it('leaves the digest of a changed file in place of one read before the change', async () => {
         const held = hold_digests();
@@ -709,14 +743,12 @@ describe('two windows on one file', () => {
     });
 
     it('shows in one, still without its digest, what is highlighted in the other', async () => {
-        const { held, a, b } = await open_two();
+        const { a, b } = await open_two();
         const opens = vi.spyOn(FileDtaDataSource, 'open_observed');
-        await a.read_digest(held[0]!);
-        await a.digest_stored();
-        expect((await a.highlight()).error).toBeUndefined();
-        await vi.waitFor(() => expect(b.messages().at(-1)).toMatchObject({
+        expect((await b.highlight()).error).toBeUndefined();
+        await vi.waitFor(() => expect(a.messages().at(-1)).toMatchObject({
             type: 'cellHighlightsChanged', state: CHOICES['a highlight']![1].cellHighlights,
-            physicalRevision: b.shown().identity.sourceBasis.physicalRevision,
+            physicalRevision: a.shown().identity.sourceBasis.physicalRevision,
         }));
         expect(opens).not.toHaveBeenCalled();
     });
