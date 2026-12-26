@@ -395,8 +395,10 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
         const row = this.#tx.prepare(`SELECT ${COMPLETE_ENTRY_COLUMNS}
             FROM entries e WHERE e.path = ?`).get(path);
         if (!row) return undefined;
-        const paged = pages_active(this.#tx)
-            ? read_draft_pages(this.#tx, path, text(row.state_json))
+        // Text that is no longer text is left for the decoder to refuse below, as
+        // it is when no draft in the database has pages.
+        const paged = typeof row.state_json === 'string' && pages_active(this.#tx)
+            ? read_draft_pages(this.#tx, path, row.state_json)
             : undefined;
         let metadata: PersistedKeyedStateEntryMetadata;
         let decoded: DecodedStateJson;

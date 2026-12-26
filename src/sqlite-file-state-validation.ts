@@ -572,7 +572,7 @@ function validate_snapshot(
     validate_pragmas(database, options.identity);
     const paged = validate_schema_objects(database, options.identity);
     // This finds unsaved edits through the index on their flag, and
-    // validate_entries finds them in the rows, so damage to either one shows.
+    // validate_entries finds them in the rows. Either can be damaged alone.
     validate_integer_storage(database, options.deferSavedViews ? ' WHERE has_pending_edits = 1' : '');
     validate_foreign_keys(database);
     validate_migration_history(database, options.identity);
