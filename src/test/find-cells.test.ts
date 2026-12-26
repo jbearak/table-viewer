@@ -627,17 +627,34 @@ describe('find_cells', () => {
         });
 
         it('reads on past a match by no more than a sixteenth of a file whose rows are read one by one', async () => {
-            const order = shuffled();
-            for (const over of [{ pageRows: 100 }, { pageRows: 50 }]) {
-                for (const at of [14_000, 30_000]) {
-                    const far = sheet(new Set([order[at]]), { alike: false });
+            // The first row of a piece, found last where it is at the far end of the file.
+            const at = 13_862;
+            for (const pageRows of [100, 50]) {
+                const read = await Promise.all([0, rows - 1].map(async (row) => {
+                    const order = Uint32Array.from({ length: rows }, (_, i) => (i * 7_919) % rows);
+                    order[order.indexOf(row)] = order[at];
+                    order[at] = row;
+                    const far = sheet(new Set([row]), { alike: false });
                     expect(await search(far.source, {
-                        rowRuns: [0, 0, order.length], to: { row: order.length - 1, column: 2 }, ...over,
+                        rowRuns: [0, 0, rows], to: { row: rows - 1, column: 2 }, pageRows,
                     }, order)).toMatchObject({ reached: { row: at } });
-                    expect(alone(far) + far.read_rows.mock.calls.reduce((sum, [, , count]) => sum + count, 0))
-                        .toBeLessThan(at + rows / 16 + 256);
-                }
+                    return alone(far) + far.read_rows.mock.calls.reduce((sum, [, , count]) => sum + count, 0);
+                }));
+                expect(Math.max(...read)).toBeGreaterThan(at);
+                expect(Math.max(...read)).toBeLessThan(at + rows / 16 + 256);
             }
+        });
+
+        it('takes no fewer than 256 rows at a time of a small file', async () => {
+            const cells = Array.from({ length: 1_000 }, (_, row) => [text_cell(`b${row}`)]);
+            const { source } = memory_source(cells, on_demand);
+            const read_rows_indexed = vi.fn((_sheet: number, wanted: ArrayLike<number>) => (
+                { rows: Array.from(wanted, (row) => cells[row]) }
+            ));
+            source.read_rows_indexed = read_rows_indexed;
+            const order = Uint32Array.from({ length: 999 }, (_, i) => (i * 7) % 999);
+            expect(await search(source, { rowRuns: [0, 0, 999], to: { row: 998, column: 0 } }, order)).toMatchObject({ cells: [] });
+            expect(read_rows_indexed.mock.calls.length).toBeLessThanOrEqual(4);
         });
 
         it('reads no row a filter hides, or a sort puts further on, where one could be much heavier', async () => {
