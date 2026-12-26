@@ -43,6 +43,8 @@ const ON_DEMAND_READ_ROWS = 256;
  * rows are read. Of heavy rows, only those shown are always read.
  */
 const SPARSE_ROWS = 8;
+/** The most of them read together, while that is quick: as many as the grid reads ahead. */
+const MOST_READ_TOGETHER = 1_024;
 /** All that is left is searched at once when this many times the last piece's reads would read the file. */
 const PIECES_LEFT = 4;
 /** An answer is posted once it holds this much; the window asks for the rest. */
@@ -92,6 +94,8 @@ class CellSearch {
     private readonly sheet: SheetMeta;
     private readonly on_demand: boolean;
     private readonly on_demand_rows: number;
+    /** How many rows apart in such a file are read together now. */
+    private read_together: number;
     private readonly matches: (text: string) => boolean;
     private readonly changed: ChangedCells;
     private readonly screen: TextScreen | undefined;
@@ -114,6 +118,7 @@ class CellSearch {
         this.on_demand = this.sheet.readsFileOnDemand === true;
         // Heavy rows, which the grid pages by fewer, are read by as few here.
         this.on_demand_rows = request.pageRows < GRID_PAGE_ROWS ? request.pageRows : ON_DEMAND_READ_ROWS;
+        this.read_together = this.on_demand_rows;
         this.matches = find_matcher(request.query, request.locale)!;
         this.changed = new ChangedCells(request.changed);
         this.screen = screen_of(source, request);
@@ -313,7 +318,14 @@ class CellSearch {
         const read_few = () => {
             const wanted = few.filter((row) => comes_first(grid_rows[row])).sort((left, right) => left - right);
             few = [];
-            if (wanted.length > 0) test(this.rows.read_projected_rows(wanted), (index) => grid_rows[wanted[index]]);
+            if (wanted.length === 0) return;
+            const began = performance.now();
+            test(this.rows.read_projected_rows(wanted), (index) => grid_rows[wanted[index]]);
+            const took = performance.now() - began;
+            if (took > 2 * SLICE_MS) this.read_together = Math.max(this.on_demand_rows, this.read_together >> 1);
+            else if (took < SLICE_MS && pageRows >= GRID_PAGE_ROWS) {
+                this.read_together = Math.min(MOST_READ_TOGETHER, this.read_together * 2);
+            }
         };
         let read = 0;
         const stretch_of = (row: number) => Math.floor(row / ON_DEMAND_READ_ROWS);
@@ -335,7 +347,7 @@ class CellSearch {
             } else {
                 for (const row of way === 1 ? wanted : wanted.reverse()) {
                     few.push(row);
-                    if (few.length < this.on_demand_rows) continue;
+                    if (few.length < this.read_together) continue;
                     read_few();
                     if (this.slice_over()) await this.pause();
                 }
