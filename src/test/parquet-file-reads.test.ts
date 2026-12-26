@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -135,6 +136,56 @@ describe('reading a window of a Parquet file', () => {
             // Other windows of the decoded block, then other blocks of the row group.
             for (const start of [20_736, 22_528, 30_000]) cells(source, start);
             expect(reads).toEqual([]);
+        } finally {
+            source.close();
+        }
+    });
+
+    it('reads what scattered rows need once, when that is more than it keeps', async () => {
+        let seed = 7;
+        const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+        const rows = 400_000;
+        const all = Array.from({ length: 8 }, (_, c) => c);
+        const content = writeParquet({
+            variables: all.map((c) => ({
+                name: `x${c}`, type: 'double' as const, values: Array.from({ length: rows }, (_, r) => r + random()),
+            })),
+        }, { rowGroupSize: rows });
+        const scattered = [...new Set(Array.from({ length: 100 }, () => Math.floor(random() * rows)))].sort((a, b) => a - b);
+        const needed = asked_for(content, all, scattered.map((row) => [row, 1]));
+        const needed_bytes = needed.reduce((sum, range) => sum + range.end - range.start, 0);
+        expect(needed_bytes).toBeGreaterThan(PARQUET_HELD_BYTES);
+        const from_memory = await ParquetDataSource.create(content);
+        const source = await FileParquetDataSource.open(write_file(content));
+        try {
+            const reads = watch_reads();
+            const read = source.read_rows_indexed(0, scattered);
+            expect(total(reads)).toBeLessThanOrEqual(needed_bytes * 9 / 8);
+            expect(reads.length).toBeLessThan(needed.length);
+            expect(read.rows).toEqual(from_memory.read_rows_indexed(0, scattered).rows);
+        } finally {
+            source.close();
+            from_memory.close();
+        }
+    });
+
+    it('reads no more than the window where a block of all the columns would be too large to keep', async () => {
+        const [rows, columns, length] = [5_000, 5, 1_024];
+        // Text that does not compress, so that a block's pages are read in parts.
+        const text = randomBytes(rows * columns * length * 3 / 4).toString('base64');
+        const content = writeParquet({
+            variables: Array.from({ length: columns }, (_, c) => ({
+                name: `t${c}`, type: 'string' as const,
+                values: Array.from({ length: rows }, (_, r) => text.slice((r * columns + c) * length, (r * columns + c + 1) * length)),
+            })),
+        });
+        const source = await FileParquetDataSource.open(write_file(content));
+        try {
+            const reads = watch_reads();
+            expect(cells(source, 0)[255]![4]![0]).toBe(text.slice((255 * columns + 4) * length, (255 * columns + 5) * length));
+            const needed = asked_for(content, [0, 1, 2, 3, 4], [[0, 256]])
+                .reduce((sum, range) => sum + range.end - range.start, 0);
+            expect(total(reads)).toBeLessThanOrEqual(needed * 9 / 8);
         } finally {
             source.close();
         }
