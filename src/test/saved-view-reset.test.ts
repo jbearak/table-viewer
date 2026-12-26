@@ -229,12 +229,24 @@ it('keeps retention and copying independent of damaged views', async () => {
     expect((await opened.store.read('/draft.csv')).state).toEqual(draft);
 });
 
-it('still refuses to launch when a damaged flag could hide a draft', async () => {
+it.each([
+    ['flag', 'has_pending_edits = 2'],
+    ['cleared flag', 'has_pending_edits = 0'],
+    ['cleared flag and cut-off text', "has_pending_edits = 0, state_json = substr(state_json, 1, length(state_json) - 1)"],
+])('still refuses to launch when a damaged %s could hide a draft', async (_, damaged) => {
     await opened.close();
     peer.exec('PRAGMA ignore_check_constraints = ON');
-    peer.exec("UPDATE entries SET has_pending_edits = 2 WHERE path = '/draft.csv'");
+    peer.exec(`UPDATE entries SET ${damaged} WHERE path = '/draft.csv'`);
     await expect(open_sqlite_file_state_store(database.databasePath, database.options))
         .rejects.toMatchObject({ category: 'malformed-state' });
+});
+
+it('launches with an ordinary view of a sheet named like the draft key', async () => {
+    const view = { excelFirstRowHeaderActive: { pendingEdits: true } };
+    await opened.store.compare_and_set('/named.xlsx', 0, view);
+    await opened.close();
+    opened = await open_sqlite_file_state_store(database.databasePath, database.options);
+    expect((await opened.store.read('/named.xlsx')).state).toEqual(view);
 });
 
 it('does not offer to reset a damaged draft', async () => {

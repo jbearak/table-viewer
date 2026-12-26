@@ -574,10 +574,16 @@ function validate_snapshot(
     if (paged !== requiresPages || (paged && !row(database, 'SELECT 1 FROM draft_pages LIMIT 1'))) {
         throw sqlite_file_state_schema_error();
     }
-    // The filter relies on this flag, so a damaged one must not hide a draft.
-    // NOT INDEXED reads the rows themselves, not the index on the same flag.
-    if (row(database, `SELECT 1 FROM entries NOT INDEXED
-        WHERE has_pending_edits IS NOT 0 AND has_pending_edits IS NOT 1 LIMIT 1`)) {
+    // The filter relies on this flag, so a damaged one must not hide a draft:
+    // retention and clearing would then delete its edits. NOT INDEXED reads the
+    // rows themselves, and GLOB spares ordinary views the cost of parsing them.
+    if (row(database, `SELECT 1 FROM entries NOT INDEXED WHERE CASE has_pending_edits
+        WHEN 1 THEN 0
+        WHEN 0 THEN CASE
+            WHEN state_json NOT GLOB '*pendingEdits*' THEN 0
+            WHEN json_valid(state_json) THEN json_type(state_json, '$.pendingEdits') IS NOT NULL
+            ELSE 1 END
+        ELSE 1 END LIMIT 1`)) {
         throw sqlite_file_state_malformed_error();
     }
     // A detached draft must not disappear behind the ordinary-view filter.
