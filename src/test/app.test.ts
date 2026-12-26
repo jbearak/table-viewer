@@ -35005,6 +35005,19 @@ describe('the first rows of an .xlsx, shown while the rest is read', () => {
         expect(grid_stub().getAttribute('data-mount-id')).toBe(mounted);
     });
 
+    it('takes up the edits another window left meanwhile, when the whole is opened anew', async () => {
+        await show_first_rows();
+        const mounted = grid_stub().getAttribute('data-mount-id');
+        await dispatch_host_message(initial_snapshot_message(meta, {
+            capabilities: { ...caps, csvEditSessionId: 'taken-over' },
+            state: { pendingEdits: sheet_edits({ '0:0': { value: 'typed', base: 'a' } }) },
+        }));
+        expect(status()).toBeNull();
+        expect(grid_stub().getAttribute('data-mount-id')).not.toBe(mounted);
+        expect(grid_shell_mock.latest_props?.editing_session_held).toBe(true);
+        expect((grid_shell_mock.latest_props?.edit_session as EditSessionStore).get('0:0')).toMatchObject({ value: 'typed', base: 'a' });
+    });
+
     it.each(['has no result', 'reads an edited cell'])('calculates a formula past the first rows that %s', async (which) => {
         const [large] = make_meta(['Large']).sheets;
         const formulas = [599, 1];

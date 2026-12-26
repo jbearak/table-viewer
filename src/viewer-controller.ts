@@ -11159,6 +11159,11 @@ export function attach_viewer(
                         follow_reprojected_ledgers(adoption_state.state, fingerprints_before);
                     }
                     settle_header_on_adoption(adoption_state.state, fingerprints_before);
+                    // Edits another window left while only the first rows were
+                    // here: a window takes up a session's edits when it opens.
+                    if (first_rows !== undefined && !owned_before_projection && owns_edit_session()) {
+                        session.present_anew();
+                    }
                     session.replace_adoption(adoption, () => {
                         confirm_transfer();
                         source_observation = candidate.observation;

@@ -549,6 +549,11 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
         this.stale_adoption_epoch = this.current.epoch;
     }
 
+    /** Deliver the next source as a file just opened, not as a refresh of the one shown. */
+    present_anew(): void {
+        this.receiver_baseline_file_id = undefined;
+    }
+
     /** Restart a bounded retry burst without changing snapshot identity or contents. */
     wake_delivery(): void {
         if (this._lifecycle === 'disposed' || !this.desired) return;

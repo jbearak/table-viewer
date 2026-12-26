@@ -549,6 +549,25 @@ describe('an .xlsx whose first rows are shown while it parses', () => {
     /** Lets everything already due run, so that what is still missing was held. */
     const idle = async () => { for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve)); };
 
+    it('opens the workbook anew with the edits another window left meanwhile', async () => {
+        const viewer = await previewed();
+        const other = attach({ bytes: long_workbook(), store: viewer.store });
+        await other.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
+        await other.applied();
+        await other.send({ type: 'requestEditSession', requestId: 'edit' });
+        const grant = other.messages().find((message) => message.type === 'editSessionResult') as { editSessionId: string };
+        const edits = { '1:0': { value: 'typed', base: 'n2' } };
+        await other.send({ type: 'pendingEditsChanged', editSessionId: grant.editSessionId, sequence: 1, sheetIndex: 0, sheetName: 'Data', edits });
+        await vi.waitFor(() => expect(JSON.stringify(other.stored().pendingEdits)).toContain('typed'));
+        other.panel.dispose();
+        await other.controller.drain();
+        // As a refresh the window would not take them up: it edits nothing.
+        const opened = await whole(viewer);
+        expect(opened.presentation).toBe('initial');
+        expect(opened.capabilities.csvEditSessionId).toBeDefined();
+        expect(JSON.stringify(opened.state.pendingEdits)).toContain('typed');
+    });
+
     it('stores nothing until the workbook is here, which takes their place without moving a row', async () => {
         const viewer = await previewed();
         const first = viewer.snapshots()[0]!;
