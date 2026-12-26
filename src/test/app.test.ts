@@ -35248,32 +35248,69 @@ describe('the first rows of an .xlsx, shown while the rest is read', () => {
         expect(document.body.textContent).not.toContain('Search stopped');
     });
 
-    it('says nothing matches only once the whole workbook is here, with its formulas calculated', async () => {
+    describe('a search of them that finds nothing', () => {
         const [large] = make_meta(['Large']).sheets;
         const formulas = [1, 1];
-        const { post_message } = await render_app();
-        await dispatch_host_message(initial_snapshot_message({ hasFormatting: false, sheets: [large] }, { configuration: { firstRowsOf: 0 }, capabilities: caps }));
-        await dispatch_host_message({ type: 'editCommand', command: 'find' });
-        const input = document.querySelector<HTMLInputElement>('input[aria-label="Find"]')!;
         const said = () => document.querySelector('.find-bar-status')?.textContent;
-        grid_shell_mock.find.mockReset();
-        grid_shell_mock.find.mockResolvedValue({ kind: 'none' });
-        await act(async () => {
-            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '42');
-            input.dispatchEvent(new Event('input', { bubbles: true }));
+        /** Search for 42 in the first rows, then show the whole, whose formula is still to be calculated. */
+        async function search_then_show_whole() {
+            const { post_message } = await render_app();
+            await dispatch_host_message(initial_snapshot_message({ hasFormatting: false, sheets: [large] }, { configuration: { firstRowsOf: 0 }, capabilities: caps }));
+            await dispatch_host_message({ type: 'editCommand', command: 'find' });
+            const input = document.querySelector<HTMLInputElement>('input[aria-label="Find"]')!;
+            await act(async () => {
+                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '42');
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+            });
+            expect(grid_shell_mock.find).toHaveBeenCalledTimes(1);
+            expect(said()).toBe('Searching…');
+            await dispatch_host_message(refresh_snapshot_message(
+                { hasFormatting: false, sheets: [{ ...large, formulaCells: formulas, formulaDependencies: [], pendingFormulaCells: formulas }] },
+                { generation: 1, sourceGeneration: 1, reason: 'ready', capabilities: caps },
+            ));
+            expect(said()).toBe('Searching…');
+            return {
+                input,
+                async calculate() {
+                    const { requestId, sourceGeneration } = sent(post_message, 'requestFormulaCalculation').at(-1) as { requestId: string; sourceGeneration: number };
+                    await dispatch_host_message({ type: 'formulaCalculation', requestId, sourceGeneration, results: [{ sheetIndex: 0, row: 1, column: 1, value: '7' }] });
+                },
+            };
+        }
+
+        it('is made again once the whole workbook is here, with its formulas calculated, and only then says so', async () => {
+            grid_shell_mock.find.mockReset();
+            grid_shell_mock.find.mockResolvedValue({ kind: 'none' });
+            const { calculate } = await search_then_show_whole();
+            expect(grid_shell_mock.find).toHaveBeenCalledTimes(1);
+            await calculate();
+            expect(grid_shell_mock.find.mock.calls).toEqual([['42', 1, true], ['42', 1, true]]);
+            expect(said()).toBe('No matches');
         });
-        expect(grid_shell_mock.find).toHaveBeenCalledTimes(1);
-        expect(said()).toBe('Searching…');
-        await dispatch_host_message(refresh_snapshot_message(
-            { hasFormatting: false, sheets: [{ ...large, formulaCells: formulas, formulaDependencies: [], pendingFormulaCells: formulas }] },
-            { generation: 1, sourceGeneration: 1, reason: 'ready', capabilities: caps },
-        ));
-        expect(grid_shell_mock.find).toHaveBeenCalledTimes(1);
-        expect(said()).toBe('Searching…');
-        const { requestId, sourceGeneration } = sent(post_message, 'requestFormulaCalculation').at(-1) as { requestId: string; sourceGeneration: number };
-        await dispatch_host_message({ type: 'formulaCalculation', requestId, sourceGeneration, results: [{ sheetIndex: 0, row: 1, column: 1, value: '7' }] });
-        expect(grid_shell_mock.find.mock.calls).toEqual([['42', 1, true], ['42', 1, true]]);
-        expect(said()).toBe('No matches');
+
+        it('waits for them also when the rest of the workbook ended it', async () => {
+            let end!: (result: { kind: 'stopped' }) => void;
+            grid_shell_mock.find.mockReset();
+            grid_shell_mock.find.mockImplementationOnce(() => new Promise((resolve) => { end = resolve; }));
+            grid_shell_mock.find.mockImplementation(async () => ({ kind: 'none' }));
+            const { calculate } = await search_then_show_whole();
+            await act(async () => { end({ kind: 'stopped' }); });
+            expect(grid_shell_mock.find).toHaveBeenCalledTimes(2);
+            expect(said()).toBe('Searching…');
+            await calculate();
+            expect(grid_shell_mock.find).toHaveBeenCalledTimes(3);
+            expect(said()).toBe('No matches');
+        });
+
+        it('is dropped when the person has gone on in the grid', async () => {
+            grid_shell_mock.find.mockReset();
+            grid_shell_mock.find.mockResolvedValue({ kind: 'none' });
+            const { input, calculate } = await search_then_show_whole();
+            await act(async () => input.blur());
+            await calculate();
+            expect(grid_shell_mock.find).toHaveBeenCalledTimes(1);
+            expect(said()).toBe('');
+        });
     });
 
     it('takes the rows away when the workbook cannot be read', async () => {

@@ -5,6 +5,8 @@ export type FindStatus = 'idle' | 'searching' | 'none' | 'none-skipped' | 'stopp
 export interface FindBarHandle {
     /** Focus the input and select its text, so typing replaces the query. */
     focus_and_select(): void;
+    /** Whether the person is still in the bar, rather than back in the grid. */
+    has_focus(): boolean;
 }
 
 interface FindBarProps {
@@ -30,15 +32,17 @@ export const FindBar = forwardRef<FindBarHandle, FindBarProps>(function FindBar(
     { query, status, on_query_change, on_next, on_previous, on_close },
     ref,
 ) {
+    const bar_ref = useRef<HTMLDivElement>(null);
     const input_ref = useRef<HTMLInputElement>(null);
     useImperativeHandle(ref, () => ({
         focus_and_select() {
             input_ref.current?.focus();
             input_ref.current?.select();
         },
+        has_focus: () => bar_ref.current?.contains(document.activeElement) === true,
     }), []);
     return (
-        <div className="find-bar" role="search">
+        <div ref={bar_ref} className="find-bar" role="search">
             <input
                 ref={input_ref}
                 className="find-bar-input"

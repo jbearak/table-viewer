@@ -10435,7 +10435,10 @@ export function App(): React.JSX.Element {
     useEffect(() => {
         if (waiting_find === undefined || first_rows_of !== undefined || !source_formulas_ready) return;
         set_waiting_find(undefined);
-        if (waiting_find.sequence === find_sequence_ref.current) waiting_find.run();
+        if (waiting_find.sequence !== find_sequence_ref.current) return;
+        // A match would take the selection from someone who went on in the grid meanwhile.
+        if (find_bar_ref.current?.has_focus()) waiting_find.run();
+        else set_find_status('idle');
     }, [first_rows_of, source_formulas_ready, waiting_find]);
     // Capture phase, like the undo listener above: Glide consumes key events on
     // the way up. Stopping the chord here also keeps it from VS Code's workbench.
