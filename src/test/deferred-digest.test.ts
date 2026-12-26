@@ -461,6 +461,24 @@ describe('state written while the digest is read', () => {
         expect(await viewer.state()).toMatchObject(CHOICES[choice]![1]);
     });
 
+    it.each(['a sort', 'a highlight'])('stores nothing of %s sent by a page that reloads during the commit', async (choice) => {
+        const held = hold_digests();
+        const store = await new_store();
+        const viewer = await open(new_file(first), store);
+        const commit = hold_commit(store);
+        await viewer.read_digest(held[0]!);
+        await commit.begun;
+        const chosen = choose(viewer, choice);
+        await viewer.panel.__receive({ type: 'ready' });
+        await viewer.applied();
+        commit.end();
+        await chosen;
+        await viewer.digest_stored();
+        const stored = await viewer.state();
+        expect(stored.transforms ?? []).toEqual([]);
+        expect(stored.cellHighlights).toBeUndefined();
+    });
+
     it('clears the highlights of a changed file while its digest is committed, and after', async () => {
         const store = await new_store();
         const file = new_file(first);
@@ -772,6 +790,32 @@ describe('two windows on one file', () => {
         await a.read_digest(held[0]!);
         await vi.waitFor(() => expect(a.latest().sourceGeneration).toBe(2), { timeout: 10_000 });
         expect((await b.state()).cellHighlights).toBeUndefined();
+    });
+
+    it.each(choices)('stores nothing of %s made on a file whose path names one stored before again', async (choice) => {
+        const store = await new_store();
+        const file = new_file(second);
+        await open_once(file, store);
+        const name = (bytes: Uint8Array) => {
+            fs.writeFileSync(`${file}.new`, bytes);
+            fs.renameSync(`${file}.new`, file);
+        };
+        name(first);
+        const held = hold_digests();
+        const a = await open(file, store);
+        expect(await a.id_of_row(0)).toBe('0');
+        name(second);
+        const b = await open(file, store);
+        const before = await b.state();
+        await choose(a, choice);
+        expect(await b.state()).toEqual(before);
+        await vi.waitFor(() => expect(a.latest().sourceGeneration).toBe(2), { timeout: 10_000 });
+        expect(await a.id_of_row(0)).toBe('1000000');
+        void held[0]!.release();
+        // Shown again, the file takes what is chosen.
+        await a.applied();
+        await choose(a, choice);
+        expect(await b.state()).toMatchObject(CHOICES[choice]![1]);
     });
 
     it('marks nothing on a file that the path stopped naming while another window read the next', async () => {

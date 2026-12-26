@@ -5686,13 +5686,22 @@ export function attach_viewer(
     let digest_read: DigestRead | undefined;
     /** Whether the file is shown and its digest is not known. */
     const is_undigested = (): boolean => source !== undefined && source_observation === undefined;
+    /** The file last shown without its digest, at the revision shown. */
+    let undigested_file: string | undefined;
+    /** Whether the digest is not known, and another window read that of another file under the path. */
+    const is_superseded = (): boolean => is_undigested() && file_coordinator.another_file_noted(undigested_file);
+    /** Whether a state write checked against this authority may go on: it must be made on the file it is stored for. */
+    const state_write_is_current = (authority_revision: number): boolean =>
+        !is_superseded() && file_coordinator.state_write_is_current(authority_revision);
     /**
      * Another window may have recorded the digest this one is without: follow
-     * it, if it is of the very file shown here. The path may name another by now.
+     * it, if it is of the very file shown here. If the path names another by
+     * now, show that one.
      */
     function follow_other_windows(): void {
-        const shown_file = digest_read?.observation.fileRevision;
-        if (is_undigested() && shown_file !== undefined && file_coordinator.authority_is_of(shown_file)) {
+        if (is_superseded()) {
+            if (core !== undefined) reload_changed_source(core.source_generation);
+        } else if (is_undigested() && undigested_file !== undefined && file_coordinator.authority_is_of(undigested_file)) {
             follow_authority(file_coordinator.authority());
         }
     }
@@ -8845,7 +8854,7 @@ export function attach_viewer(
         const acknowledged_identity = session.acknowledged_identity();
         return !disposed
             && core !== undefined
-            && file_coordinator.state_write_is_current(expected_authority)
+            && state_write_is_current(expected_authority)
             && source_authority.authorityRevision === expected_authority
             && message.snapshotIdentity.authority.revision === window_authority().authorityRevision
             && message.sourceGeneration === core.source_generation
@@ -8933,7 +8942,7 @@ export function attach_viewer(
         return !disposed
             && core !== undefined
             && session.current_receiver_epoch === arrival.receiver_epoch
-            && file_coordinator.state_write_is_current(expected_authority)
+            && state_write_is_current(expected_authority)
             && source_authority.authorityRevision === expected_authority
             && message.snapshotIdentity.authority.revision === window_authority().authorityRevision
             && message.sourceGeneration === core.source_generation;
@@ -9092,7 +9101,7 @@ export function attach_viewer(
             // progress: the coordinator's authority advances before the new
             // source is adopted. The comparison beside it is half of the pair
             // every durable write here asks.
-            && file_coordinator.state_write_is_current(
+            && state_write_is_current(
                 authority.write_basis.expectedAuthorityRevision,
             )
             && source_authority.authorityRevision
@@ -9122,7 +9131,7 @@ export function attach_viewer(
                 if (disposed) return;
                 try {
                     if (
-                        file_coordinator.state_write_is_current(
+                        state_write_is_current(
                             authority.write_basis.expectedAuthorityRevision,
                         )
                         && source_authority.authorityRevision
@@ -9293,7 +9302,7 @@ export function attach_viewer(
             && session.current_receiver_epoch === authority.receiverEpoch
             && transform_authorities.get(message) === authority
             && latest_transform_authority_by_sheet.get(message.sheetIndex) === authority
-            && file_coordinator.state_write_is_current(authority.authorityRevision)
+            && state_write_is_current(authority.authorityRevision)
             && source_authority.authorityRevision === authority.authorityRevision
             && message.sourceGeneration === core?.source_generation;
     }
@@ -10158,7 +10167,7 @@ export function attach_viewer(
                 // window may show what the path named before: until the digest
                 // moves the authority, a choice made on its rows would be
                 // taken for one on these.
-                mayDeferDigest: initial && !compare_mode && file_coordinator.is_alone(),
+                mayDeferDigest: initial && !compare_mode && file_coordinator.may_defer_digest(),
                 load: request,
             });
             if (request.admission !== undefined) admitted_candidates.add(build.candidate);
@@ -11499,6 +11508,7 @@ export function attach_viewer(
             if (!adopted) throw new Error('The file changed while it was being opened.');
             const read: DigestRead = { source: shown, observation: candidate.observation, done: Promise.resolve() };
             digest_read = read;
+            undigested_file = candidate.observation.fileRevision;
             read.done = finish_digest_read(read);
         } finally {
             dispose_unadopted_candidate(candidate);
@@ -15100,7 +15110,7 @@ export function attach_viewer(
             let rebase_was_noop = false;
             const rebase_is_current = () => save_operation_is_current(operation)
                 && source_authority.authorityRevision === expected_authority
-                && file_coordinator.state_write_is_current(expected_authority);
+                && state_write_is_current(expected_authority);
             const structural_intent = transition_intent;
             let rekey_announcements: readonly string[] = [];
             let rebased = await update_file_state((current, sheets, revision) => {
@@ -15610,13 +15620,18 @@ export function attach_viewer(
         });
     }
 
-    const receive_webview_message = (msg: WebviewMessage): Promise<void> =>
-        STATE_WRITE_MESSAGES.has(msg.type) && (is_undigested() || file_coordinator.digest_commit() !== undefined)
-            ? file_coordinator.write_undigested(() => {
-                follow_other_windows();
-                return handle_webview_message(msg);
-            })
-            : handle_webview_message(msg);
+    const receive_webview_message = (msg: WebviewMessage): Promise<void> => {
+        if (!STATE_WRITE_MESSAGES.has(msg.type) || !(is_undigested() || file_coordinator.digest_commit() !== undefined)) {
+            return handle_webview_message(msg);
+        }
+        const receiver_epoch = session.current_receiver_epoch;
+        return file_coordinator.write_undigested(async () => {
+            // Sent by a page reloaded since: it would be read as the new page's.
+            if (session.current_receiver_epoch !== receiver_epoch) return;
+            follow_other_windows();
+            await handle_webview_message(msg);
+        });
+    };
 
     const handle_webview_message = async (msg: WebviewMessage): Promise<void> => {
         options.integrationTestPort?.on_webview_message(msg);
@@ -15799,7 +15814,7 @@ export function attach_viewer(
                                     && core === ready_core
                                     && ready_core.source_generation
                                         === ready_source_generation
-                                    && file_coordinator.state_write_is_current(
+                                    && state_write_is_current(
                                         source_authority.authorityRevision,
                                     );
                                 let cleanup_result: InvalidTransformCleanupResult = 'failed';
@@ -16228,7 +16243,7 @@ export function attach_viewer(
                                 === expected_projection_revision
                         )
                         && source_authority.physicalDigest === expected_physical_digest
-                        && file_coordinator.state_write_is_current(expected_authority);
+                        && state_write_is_current(expected_authority);
                 };
                 const reject_highlight_command = async (error: string) => {
                     let state = undefined;
@@ -16336,7 +16351,7 @@ export function attach_viewer(
                         && session.current_receiver_epoch === receiver_epoch
                         && acknowledged !== undefined
                         && same_snapshot_identity(message.snapshotIdentity, acknowledged)
-                        && file_coordinator.state_write_is_current(expected_authority)
+                        && state_write_is_current(expected_authority)
                         && source_authority.authorityRevision === expected_authority
                         && message.snapshotIdentity.authority.revision === window_authority().authorityRevision
                         && message.sourceGeneration === core?.source_generation;
@@ -17982,7 +17997,7 @@ export function attach_viewer(
                     || core !== publication_core
                     || publication_core.source_generation !== msg.sourceGeneration
                     || source_authority.authorityRevision !== publication_authority_revision
-                    || !file_coordinator.state_write_is_current(
+                    || !state_write_is_current(
                         publication_authority_revision,
                     )
                 ) {
@@ -18023,7 +18038,7 @@ export function attach_viewer(
                     && core === publication_core
                     && publication_core.source_generation === msg.sourceGeneration
                     && source_authority.authorityRevision === publication_authority_revision
-                    && file_coordinator.state_write_is_current(
+                    && state_write_is_current(
                         publication_authority_revision,
                     );
                 const write = Promise.all([
@@ -18923,7 +18938,7 @@ export function attach_viewer(
             && session.acknowledged_current()
             && source_authority.authorityRevision === expected_authority
             && source_authority.physicalRevision === expected_physical_revision
-            && file_coordinator.state_write_is_current(expected_authority)
+            && state_write_is_current(expected_authority)
             && (
                 row_admission_lease_id === undefined
                 || replay_row_admissions_for_structures(

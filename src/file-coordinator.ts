@@ -825,8 +825,14 @@ export interface FileCoordinatorAttachment {
     note_digest(digest: string, file_revision: string): void;
     /** Whether the digest of the authority is known to be of exactly this file, at this revision. */
     authority_is_of(file_revision: string): boolean;
-    /** Whether no other panel has the file open. */
-    is_alone(): boolean;
+    /** Whether the digest last read by any panel was of another file than this one, at this revision. */
+    another_file_noted(file_revision: string | undefined): boolean;
+    /**
+     * Whether this panel may show the file before its digest is read: when no
+     * other has it open. What was noted before is forgotten then, so that a
+     * note is always of what the path named later than this panel's file.
+     */
+    may_defer_digest(): boolean;
     dispose(): void;
 }
 
@@ -1683,7 +1689,14 @@ export function acquire_file_coordinator(
         authority_is_of: (file_revision) => entry.digestNoted?.fileRevision === file_revision
             && entry.digestNoted.digest === entry.authority.physicalDigest,
 
-        is_alone: () => entry.attachments <= 1,
+        another_file_noted: (file_revision) => entry.digestNoted !== undefined
+            && entry.digestNoted.fileRevision !== file_revision,
+
+        may_defer_digest() {
+            if (entry.attachments > 1) return false;
+            entry.digestNoted = undefined;
+            return true;
+        },
 
         dispose() {
             if (disposed) return;
