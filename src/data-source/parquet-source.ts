@@ -141,6 +141,22 @@ interface ColumnPlan {
     readonly copies: boolean;
 }
 
+/** One `readRowsAt` of scattered rows. */
+interface SparseCall {
+    readonly rows: number[];
+    /** Which of the columns wanted it reads. */
+    readonly positions: number[];
+    /** The columns' bounds over the rows' span; infinite for one read alone. */
+    bytes: number;
+    /**
+     * At most what its categorical text comes to with one copy for every row.
+     * The reader makes those unless all the rows are in one row group.
+     */
+    copied: number;
+    /** The row group of all its rows, if they are in one. */
+    row_group: number | undefined;
+}
+
 /** Columns read together, and those read alone. */
 interface ReadPlan {
     readonly batches: number[][];
@@ -1259,8 +1275,9 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         // The reader reads a call's rows in one pass, decompressing each page
         // once, and keeps no page between calls: batched calls of the same
         // columns are joined while their bounds together stay within
-        // `PARQUET_BLOCK_BUDGET`, up to `block_rows` rows a call.
-        const pending = new Map<string, { rows: number[]; positions: number[]; bytes: number }>();
+        // `PARQUET_BLOCK_BUDGET`, up to `block_rows` rows a call. So must what
+        // it copies, once they are not all in one row group.
+        const pending = new Map<string, SparseCall & { rows: number[] }>();
         for (const call of this.sparse_spans(rows, columns)) {
             if (!Number.isFinite(call.bytes)) {
                 yield call;
@@ -1268,17 +1285,21 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
             }
             const key = call.positions.join(',');
             const joined = pending.get(key);
+            const row_group = joined?.row_group === call.row_group ? call.row_group : undefined;
             if (
                 joined !== undefined
                 && joined.rows.length + call.rows.length <= this.block_rows
                 && joined.bytes + call.bytes <= PARQUET_BLOCK_BUDGET
+                && (row_group !== undefined || joined.copied + call.copied <= PARQUET_BLOCK_BUDGET)
             ) {
                 joined.rows.push(...call.rows);
                 joined.bytes += call.bytes;
+                joined.copied += call.copied;
+                joined.row_group = row_group;
                 continue;
             }
             if (joined !== undefined) yield joined;
-            pending.set(key, { rows: [...call.rows], positions: call.positions, bytes: call.bytes });
+            pending.set(key, { ...call, rows: [...call.rows] });
         }
         yield* pending.values();
     }
@@ -1290,7 +1311,7 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
     private *sparse_spans(
         rows: readonly number[],
         columns: readonly number[],
-    ): Generator<{ rows: number[]; positions: number[]; bytes: number }> {
+    ): Generator<SparseCall> {
         const position = new Map(columns.map((column, k) => [column, k]));
         // The rows each set of columns is read alone for.
         const alone: { columns: readonly number[]; rows: number[] }[] = [];
@@ -1298,11 +1319,22 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
             const [start, end] = [group[0], group[group.length - 1] + 1];
             const plan = this.plan_reads(columns, start, end, PARQUET_BLOCK_BUDGET, false);
             for (const batch of plan.batches) {
-                yield {
-                    rows: group,
-                    positions: batch.map((column) => position.get(column)!),
-                    bytes: batch.reduce((sum, column) => sum + this.bound(column, start, end), 0),
+                const call = (some: number[]): SparseCall => {
+                    const groups = some.map((row) => this.group_of(row));
+                    return {
+                        rows: some,
+                        positions: batch.map((column) => position.get(column)!),
+                        bytes: batch.reduce((sum, column) =>
+                            sum + this.bound(column, some[0], some[some.length - 1] + 1), 0),
+                        copied: batch.reduce((sum, column) => this.plans[column].cell !== 'categorical'
+                            ? sum
+                            : groups.reduce((all, g) => all + (this.plans[column].chunk_bytes[g] ?? 0), sum), 0),
+                        row_group: groups[0] === groups[groups.length - 1] ? groups[0] : undefined,
+                    };
                 };
+                const whole = call(group);
+                if (whole.row_group !== undefined || whole.copied <= PARQUET_BLOCK_BUDGET) yield whole;
+                else yield* this.by_row_group(group).map(call);
             }
             if (plan.alone.length === 0) continue;
             const same = alone.find(({ columns: held }) => held.length === plan.alone.length
@@ -1315,10 +1347,25 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
             const windows = wanted.map((row) => this.window_rows_at(row));
             for (const column of lone) {
                 for (const some of this.alone_calls(column, wanted, groups, windows)) {
-                    yield { rows: some, positions: [position.get(column)!], bytes: Number.POSITIVE_INFINITY };
+                    yield {
+                        rows: some, positions: [position.get(column)!], bytes: Number.POSITIVE_INFINITY,
+                        copied: 0, row_group: undefined,
+                    };
                 }
             }
         }
+    }
+
+    /** Sorted `rows`, those of each row group apart. */
+    private by_row_group(rows: readonly number[]): number[][] {
+        const parts = new Map<number, number[]>();
+        for (const row of rows) {
+            const group = this.group_of(row);
+            const part = parts.get(group);
+            if (part === undefined) parts.set(group, [row]);
+            else part.push(row);
+        }
+        return [...parts.values()];
     }
 
     /**

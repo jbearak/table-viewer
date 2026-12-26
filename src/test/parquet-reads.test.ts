@@ -1092,6 +1092,30 @@ describe('Parquet sorted and filtered views read in order', () => {
         }
     });
 
+    it('reads a row group at a time where a long category would be copied for every row', async () => {
+        const rows = scattered(undefined, 600);
+        const file = (long: string) => writeParquet({ variables: [
+            { name: 'n', type: 'long', values: rows.map(([n]) => n) },
+            { name: 'kind', type: 'categorical', values: {
+                kind: 'dictionary', codes: Uint32Array.from(rows, ([n]) => n % 2), values: ['c', long],
+            } },
+        ] }, { rowGroupSize: 100 });
+        const wanted = Array.from({ length: 300 }, (_, i) => 2 * i);
+        for (const [long, calls_made] of [['l', [300]], ['q'.repeat(200_000), Array(6).fill(50)]] as const) {
+            const source = await ParquetDataSource.create(file(long));
+            try {
+                const calls = spy_read_rows_at();
+                const shown = source.read_rows_ahead(0, wanted, 1e9)!.rows;
+                expect(shown.map((row) => row[1]?.raw)).toEqual(wanted.map((row) => rows[row][0] % 2 ? long : 'c'));
+                expect(calls.filter(({ columns }) => columns.includes(1)).map((call) => call.rows.length))
+                    .toEqual(calls_made);
+            } finally {
+                source.close();
+                vi.restoreAllMocks();
+            }
+        }
+    });
+
     it('does not read ahead in a file with a DELTA_BYTE_ARRAY column, which copies a value for every row', async () => {
         const source = await FileParquetDataSource.open(path.join(FIXTURES, 'pyarrow_delta.parquet'));
         try {
