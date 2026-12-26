@@ -601,6 +601,7 @@ describe('find_cells', () => {
             // Few rows of the first 256 are left to search, the match among them, and all of the next.
             for (const [from, found, direction, pageRows] of [
                 [125, 127, 1, 100], [10_242, 10_240, -1, 100], [19_000, 19_001, 1, 1], [900, 899, -1, 1],
+                [19_000, 19_000, 1, 1], [900, 900, -1, 1],
             ] as const) {
                 const near = sheet(new Set([kept[found]]));
                 let now = 0;
