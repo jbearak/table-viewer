@@ -3,15 +3,18 @@
 // results changes. Work is counted in cells read, never in time.
 import { describe, expect, it } from 'vitest';
 import type { ColumnWindow, DataSource, RenderedCell, WorkbookMeta } from '../data-source/interface';
+import { build_source_from_buffer } from '../data-source/from-buffer';
 import {
     calculate_workbook_formula_steps,
     calculate_workbook_formulas,
     calculate_workbook_formulas_bounded,
+    output_visit_budget,
     type FormulaCalculationAddress,
     type FormulaCalculationRequest,
     type FormulaCalculationResult,
 } from '../formula-calculation';
 import { FormulaRangeMemo } from '../formula-range-memo';
+import { build_fixture_xlsx, cell, row } from './helpers/xlsx-structure-fixture';
 
 type Cell = number | string | null;
 
@@ -151,6 +154,12 @@ describe('formulas whose ranges overlap', () => {
         expect(together(targets)).toEqual(alone);
         expect(together([...targets].reverse())).toEqual(alone);
         expect(together([...targets].sort((a, b) => a.row * 97 % 300 - b.row * 97 % 300))).toEqual(alone);
+    });
+
+    it('adds a shared range to what a sum already holds', () => {
+        const rows: Cell[][] = Array.from({ length: 50 }, (_, index) => [1, index === 0 ? '=SUM(A1:A50)' : index === 1 ? '=SUM(5,A1:A50)' : null]);
+        const results = calculate_workbook_formulas(workbook(rows).source, { edits: [], targets: [target(0, 1), target(1, 1)] });
+        expect(values(results)).toEqual(['50', '55']);
     });
 
     it('uses edited cells, and stops every range at the first error it reaches', () => {
@@ -304,6 +313,48 @@ describe('long chains of formulas', () => {
         const rows = chain(3_000).map(([formula]) => [`=${'('.repeat(20)}${String(formula).slice(1)}${')'.repeat(20)}`]);
         const results = calculate_workbook_formulas(workbook(rows).source, { edits: [], targets: [target(0, 0)] });
         expect(values(results)).toEqual(['3000']);
+    });
+});
+
+describe('formulas too deep for the native stack', () => {
+    it('follows a chain to one that cannot be calculated once, however many formulas wait for it', () => {
+        const length = 10_000;
+        const rows = Array.from({ length }, (_, index): Cell[] => [
+            index === length - 1 ? `=${'('.repeat(4_000)}1${')'.repeat(4_000)}` : `=A${index + 2}+1`, index === 0 ? '=2*3' : null,
+        ]);
+        const { source, cells_read } = workbook(rows);
+        const results = calculate_workbook_formulas(source, {
+            edits: [], targets: [...Array.from({ length: 200 }, (_, index) => target(index, 0)), target(0, 1), target(length - 1, 0)],
+        });
+        expect(results).toEqual([{ ...target(0, 1), value: '6' }]);
+        // Its outer formulas are run a second time, as any long chain's are.
+        expect(cells_read()).toBeLessThan(length * 3);
+    });
+
+    it("leaves what a deep chain used of a caller's budget used", async () => {
+        const remaining = async (length: number): Promise<number> => {
+            // Reading the amounts asks which array formulas write beside them, which the budget pays for.
+            const source = await build_source_from_buffer(build_fixture_xlsx({ sheets: [{
+                name: 'Data',
+                body: `<sheetData>${Array.from({ length }, (_, index) => row(index + 1, [
+                    cell(`A${index + 1}`, { f: index === length - 1 ? 'SUM(D1:D100)' : `A${index + 2}+SUM(D1:D100)` }),
+                    ...(index === 0 ? ['<c r="C1"><f t="array" ref="C1:C100">D1:D100*2</f><v>2</v></c>'] : []),
+                    ...(index < 100 ? [cell(`D${index + 1}`, 1)] : []),
+                    ...(index === 0 ? ['<c r="E1"><f t="array" ref="E1:E100">D1:D100*3</f><v>3</v></c>'] : []),
+                ])).join('')}</sheetData>`,
+            }] }), 'budget.xlsx');
+            const budget = output_visit_budget();
+            const steps = calculate_workbook_formula_steps(source, { edits: [], targets: [target(0, 0)] }, undefined, budget);
+            let step = steps.next();
+            while (!step.done) step = steps.next();
+            expect(values(step.value)).toEqual([String(length * 100)]);
+            return budget.remaining;
+        };
+        const start = output_visit_budget().remaining;
+        const shallow = start - await remaining(100);
+        expect(shallow).toBeGreaterThan(0);
+        // 150 formulas need a second stack; each one more costs the same.
+        expect((start - await remaining(150)) / 150).toBeCloseTo(shallow / 100, 0);
     });
 });
 

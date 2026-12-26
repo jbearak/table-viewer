@@ -726,6 +726,8 @@ export function* calculate_workbook_formula_steps(
     const visiting = new Set<string>();
     /** The cells of `visiting`, outermost first. */
     const unfinished: FormulaCalculationAddress[] = [];
+    /** Formulas that overflowed the native stack, and those that waited for them. */
+    const too_deep = new Set<string>();
     /** What is being evaluated inside one another on the current stack, and the cells read for it. */
     let nesting = 0;
     let held_cells = 0;
@@ -1299,6 +1301,7 @@ export function* calculate_workbook_formula_steps(
             return cached;
         }
         if (visiting.has(key)) return CYCLE;
+        if (too_deep.has(key)) throw FORMULA_TOO_DEEP;
 
         const edit = edits.get(key);
         if (!edit && check_intermediates && reads_output(address.sheetIndex, {
@@ -1424,15 +1427,18 @@ export function* calculate_workbook_formula_steps(
                         ? calculated.error
                         : 'numeric error' };
             } catch (error) {
+                const waiting = unfinished.splice(0);
                 visiting.clear();
-                unfinished.length = 0;
                 resume_at = undefined;
                 if (error === CALCULATION_WORK_EXHAUSTED) return false;
                 if (!is_stack_overflow(error)) throw error;
                 // Overflowed the native stack, in one formula's parentheses or
                 // in a chain on a single stack: this target gets no result, so
                 // Save leaves its cache for Excel to recalculate, and the rest
-                // still calculate. Only finished cells were memoized.
+                // still calculate. Only finished cells were memoized. A chain on
+                // many stacks can be long, and every formula of it would follow
+                // it to the same end; on a single stack, a later one may fit.
+                if (max_nesting !== Infinity) for (const cell of waiting) too_deep.add(address_key(cell));
             }
             yield;
         }
@@ -1441,23 +1447,24 @@ export function* calculate_workbook_formula_steps(
 
     const outputs_remaining = output_budget.remaining;
     const finished = yield* calculate_targets();
-    if (outgrew_stack) {
+    if (!finished && outgrew_stack) {
         // Formulas this deep can use up a budget that would have lasted for the
         // other targets had they overflowed the native stack and been skipped.
-        // So the caller's budget stays as it was, and if either ran out,
-        // everything is calculated once more on a single stack, which skips
+        // So everything is calculated once more on a single stack, which skips
         // the deepest. A save then takes at most twice its budget.
         output_budget.remaining = outputs_remaining;
-        if (!finished) {
-            max_nesting = Infinity;
-            work_remaining = max_work;
-            memo.clear();
-            range_memo = new FormulaRangeMemo();
-            yield* calculate_targets();
-        }
+        max_nesting = Infinity;
+        work_remaining = max_work;
+        memo.clear();
+        too_deep.clear();
+        range_memo = new FormulaRangeMemo();
+        yield* calculate_targets();
     }
     return results.filter((result) => result !== undefined);
 }
+
+/** Thrown for a formula in `too_deep`, in place of overflowing the stack once more. */
+const FORMULA_TOO_DEEP = new RangeError('Maximum call stack size exceeded');
 
 /**
  * Whether `error` is V8 running out of native stack. Usually a RangeError, but
