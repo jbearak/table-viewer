@@ -184,6 +184,9 @@ const MYERS_WORK_PER_CHECKPOINT = 1_000_000;
 const MYERS_TOTAL_WORK_CEILING = 100_000_000;
 /** The same for each row, for placing rows by what they hold after a diff that gave up or would have at once. */
 const PLACEMENT_WORK_PER_ROW = 5;
+/** What a diff of all the rows both sides have may take first, as a share of that and at least: a few ms. */
+const WHOLE_PLACEMENT_SHARE = 1 / 4;
+const LEAST_WHOLE_PLACEMENT_WORK = 1_000_000;
 /** Work between event-loop turns of an alignment of stored rows, in ms. */
 const STORED_TURN_MS = 8;
 /** Rows of a side hashed between its progress reports. */
@@ -1095,8 +1098,13 @@ async function align_stored_rows(
             used: 0,
         };
         placed = await place_by_content(
-            middle, prefix, suffix, turn,
-            (left, right) => myers_diff(left, right, max_distance, options, ceiling),
+            middle, prefix, suffix, turn, max_distance,
+            (left, right, all) => myers_diff(
+                left, right, max_distance, options,
+                all
+                    ? { limit: Math.max(LEAST_WHOLE_PLACEMENT_WORK, ceiling.limit * WHOLE_PLACEMENT_SHARE), used: 0 }
+                    : ceiling,
+            ),
         );
         if (placed === undefined) {
             rows = identity_alignment(original_rows, modified_rows);

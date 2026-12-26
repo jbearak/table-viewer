@@ -335,6 +335,25 @@ describe('reads of an alignment', () => {
         expect(held.values.some((value) => value !== undefined && value !== '')).toBe(false);
     });
 
+    it('stops copying long texts at the most it keeps', async () => {
+        const [rows, long] = [16_384, 30_000];
+        const levels = ['x'.repeat(long), 'y'.repeat(long)];
+        const column = (count: number): ParquetVariables => [{
+            name: 's', type: 'categorical', levels, values: Array.from({ length: count }, (_, row) => row % 2),
+        }];
+        const pair = stored_row_pair(await parquet(column(rows)), await parquet(column(rows / 8)), matched)!;
+        const few = Uint32Array.from({ length: rows / 8 }, (_, i) => i * 8);
+        const text = vi.spyOn(String.prototype, 'slice');
+        const counting = pair.count_differences(few, Uint32Array.from(few, (row) => row / 8), new Uint32Array(few.length));
+        let step = counting.next();
+        while (!step.done) step = counting.next();
+        const copied = text.mock.results.reduce((sum, { value }) => sum + (value as string).length, 0);
+        text.mockRestore();
+        expect(step.value).toBe(false);
+        // All of them are 60 million characters.
+        expect(copied).toBeLessThan(5_000_000);
+    });
+
     it('keeps the short texts it compares without the long ones read with them', async () => {
         const [rows, long] = [2000, 20_000];
         const short = (row: number) => `${row}`.padEnd(18, 's');
@@ -544,11 +563,15 @@ describe('rows the shortest diff cannot place', () => {
         });
     });
 
-    it('keeps many repeated rows in place rather than one of two rows that changed places around them', async () => {
-        const repeated = Array.from({ length: 400 }, (_, i) => `again ${i >> 1}`);
+    it.each([
+        ['each twice', 'A', (i: number) => `again ${i >> 1}`],
+        // The first of the rows equal to `no` is another on each side.
+        ['two kinds in turn, one of them the row that moved', 'no', (i: number) => i % 2 ? 'no' : 'yes'],
+    ])('keeps many repeated rows in place between two that changed places: %s', async (_name, first, row) => {
+        const repeated = Array.from({ length: 400 }, (_, i) => row(i));
         const alignment = await align_sheet(
-            csv(['A', ...repeated, 'B'].join('\n')),
-            csv(['B', ...repeated, 'A', ...lines.slice(0, 50)].join('\n')), matched, limit,
+            csv([first, ...repeated, 'B'].join('\n')),
+            csv(['B', ...repeated, first, ...lines.slice(0, 50)].join('\n')), matched, limit,
         );
         expect(alignment).toMatchObject({
             degraded: false, deletedRows: 0, addedRows: 50, changedCells: 0, movedRowIndices: [0, 401],

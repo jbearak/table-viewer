@@ -140,9 +140,11 @@ export interface PlacedRows {
 }
 
 /**
- * Align two sides by the rows they share. Rows that are once on each side and
- * keep their order stay where they are, and between two of those `diff` finds
- * what else stays. A row left over that is also left over on the other side
+ * Align two sides by the rows they share. Without the rows that only one side
+ * has, `diff` may find what stays: `diff(left, right, true)`, which may give up
+ * early. If not, rows that are once on each side and keep their order stay
+ * where they are, and between two of those `diff` finds what else stays. A row
+ * left over that is also left over on the other side
  * moved, the first to the first; unless rows that are there many times keep
  * their order over a longer run than all that stay, when it is they that stay.
  * What then remains between two rows that stay is a changed row where both
@@ -157,14 +159,23 @@ export async function place_by_content(
     prefix: number,
     suffix: number,
     turn: () => Promise<void> | undefined,
-    diff: (left: Uint32Array, right: Uint32Array) => Promise<EditScript>,
+    max_distance: number,
+    diff: (left: Uint32Array, right: Uint32Array, all?: boolean) => Promise<EditScript>,
 ): Promise<PlacedRows | undefined> {
     const on_original = id_counts(original, count);
     const on_modified = id_counts(modified, count);
-    let shared = prefix + suffix;
-    for (let id = 0; id < count; id++) shared += Math.min(on_original[id], on_modified[id]);
-    const shorter = prefix + suffix + Math.min(original.length, modified.length);
-    if (shared * 2 < shorter) return undefined;
+    let shared = 0;
+    let on_both = 0;
+    let once = 0;
+    for (let id = 0; id < count; id++) {
+        const [left, right] = [on_original[id], on_modified[id]];
+        if (left === 0 || right === 0) continue;
+        shared += Math.min(left, right);
+        on_both += left + right;
+        if (left === 1 && right === 1) once++;
+    }
+    const ends = prefix + suffix;
+    if ((ends + shared) * 2 < ends + Math.min(original.length, modified.length)) return undefined;
     await turn();
 
     // For each original row, the modified row it stays with.
@@ -173,7 +184,7 @@ export async function place_by_content(
 
     /** Find what stays of rows [left, left_end) and [right, right_end); false when `diff` gave up. */
     async function match_between(
-        left: number, left_end: number, right: number, right_end: number,
+        left: number, left_end: number, right: number, right_end: number, all = false,
     ): Promise<boolean> {
         while (left < left_end && right < right_end && original[left] === modified[right]) {
             stays[left++] = right++;
@@ -200,6 +211,7 @@ export async function place_by_content(
         const script = await diff(
             Uint32Array.from(from_left, (row) => original[row]),
             Uint32Array.from(from_right, (row) => modified[row]),
+            all,
         );
         if (script.degraded) return false;
         let i = 0;
@@ -219,7 +231,10 @@ export async function place_by_content(
     }
     const only = await run_in_turns(only_partners({ original, modified, count }, on_original, on_modified));
     const anchors = await run_in_turns(longest_run_in_order(only));
-    for (let n = 0, left = 0, right = 0; n <= anchors.length; n++) {
+    // As in `too_far_apart`, of the rows on both sides.
+    const near = on_both - 2 * (shared - once + anchors.length) <= max_distance;
+    const matched_all = near && await match_between(0, original.length, 0, modified.length, true);
+    for (let n = 0, left = 0, right = 0; !matched_all && n <= anchors.length; n++) {
         const left_end = n < anchors.length ? anchors[n] : original.length;
         const right_end = n < anchors.length ? only[anchors[n]] : modified.length;
         if (left < left_end && right < right_end

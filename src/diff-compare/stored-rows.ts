@@ -434,7 +434,7 @@ class TableRowPair implements StoredRowPair {
         counts.fill(0, 0, original.length);
         let text = 0;
         for (const found of rows_in_parts(this.original, original)) {
-            text += hold(found, this.room_for(found.part.column, original.length));
+            text += hold(found, this.room_for(found.part.column, original.length), HELD_TEXT - text);
             if (text > HELD_TEXT && original.length > 1) {
                 this.rows_per_comparison = original.length >>> 1;
                 // A smaller batch writes over only some of it.
@@ -621,8 +621,8 @@ function text_in(column: StoredColumn, count: number, index_of: (i: number) => n
     return text;
 }
 
-/** Keep a part's values of the rows asked for; the characters of text kept. */
-function hold({ part, sorted, from, to, shift, order }: RowsInPart, held: HeldColumn): number {
+/** Keep a part's values of the rows asked for, up to the first past `most` characters; the characters kept. */
+function hold({ part, sorted, from, to, shift, order }: RowsInPart, held: HeldColumn, most: number): number {
     const column = part.values;
     if (held.kind === 'number') {
         const { values, missing } = column as NumberColumn;
@@ -646,6 +646,7 @@ function hold({ part, sorted, from, to, shift, order }: RowsInPart, held: HeldCo
         if (copies && typeof value === 'string') value = ` ${value}`.slice(1);
         held.values[order === undefined ? i : order[i]] = value;
         if (typeof value === 'string' || value instanceof Uint8Array) text += value.length;
+        if (text > most) break;
     }
     return text;
 }
