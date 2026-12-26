@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as vscode from 'vscode';
 import { attach_viewer, profile_for, type ViewerController } from '../viewer-controller';
 import { with_in_memory_authority_transactions } from '../state-authority';
+import { content_digest } from '../content-digest';
 import { XlsxDataSource } from '../data-source/xlsx-source';
 import { transform_schema_for_sheet, type HostMessage, type PerFileState, type WebviewMessage } from '../types';
 import type { WorkbookSnapshot } from '../viewer-snapshot';
@@ -97,6 +98,12 @@ function attach(options: { compare?: boolean; opener?: ReturnType<typeof held_op
             return answer.rows.map((row) => row[0]?.raw);
         },
     };
+}
+
+function deferred() {
+    let resolve!: () => void;
+    const promise = new Promise<void>((settle) => { resolve = settle; });
+    return { promise, resolve };
 }
 
 type Viewer = ReturnType<typeof attach>;
@@ -293,36 +300,98 @@ describe('an .xlsx parsed off the main thread', () => {
         expect(JSON.stringify(viewer.stored())).toContain('Paid');
     });
 
-    it('refuses a save made on another program\'s rows while the file goes back to what was saved before', async () => {
-        const viewer = await opened({ bytes: workbook('Alice', 'Bob', 'Open', 'Open') });
-        const session = async (requestId: string) => {
+    /** Sessions and saves of the first worksheet, and whether each save went through. */
+    const saving = (viewer: Viewer) => ({
+        async session(requestId: string) {
             await viewer.send({ type: 'requestEditSession', requestId });
             return (viewer.messages().find((message) => (
                 message.type === 'editSessionResult' && message.requestId === requestId && message.granted
             )) as { editSessionId: string }).editSessionId;
-        };
-        const save = (editSessionId: string, saveRequestId: string, key: string, value: string) => viewer.send({
+        },
+        /** Save one cell, edited on the rows of the file as it was in `shown`. */
+        save: (editSessionId: string, saveRequestId: string, key: string, value: string, shown = viewer.file.bytes) => viewer.send({
             type: 'saveCsv', operation: { editSessionId, saveRequestId, worksheets: [{
-                sheetIndex: 0, sheetName: 'Data', edits: { [key]: value }, dirtyEdits: { [key]: { value, base: 'Open' } },
+                sheetIndex: 0, sheetName: 'Data', edits: { [key]: value },
+                dirtyEdits: { [key]: { value, base: 'Open', baseDigest: content_digest(shown) } },
             }] },
-        });
-        const results = () => viewer.messages().flatMap((message) => (message.type === 'saveResult' ? [message.success] : []));
+        }),
+        results: () => viewer.messages().flatMap((message) => (message.type === 'saveResult' ? [message.success] : [])),
+    });
+
+    it('refuses a save made on another program\'s rows while the file goes back to what was saved before', async () => {
+        const viewer = await opened({ bytes: workbook('Alice', 'Bob', 'Open', 'Open') });
+        const { session, save, results } = saving(viewer);
         viewer.opener.hold();
         await save(await session('first'), 'first', '3:0', '=1+1');
         await parsing(viewer, 2);
         const saved = viewer.file.bytes;
         viewer.opener.hold(false);
-        await viewer.change(workbook('Bob', 'Alice', 'Open', '2'));
+        const swapped = workbook('Bob', 'Alice', 'Open', '2');
+        await viewer.change(swapped);
         expect(await viewer.column('swapped')).toEqual(['Bob', 'Alice', 'Open', '2']);
         await viewer.applied();
         const second = await session('second');
         viewer.opener.hold();
         const back = viewer.change(saved);
         await parsing(viewer, 4);
-        const saving = save(second, 'second', '2:0', 'Paid');
+        const held = save(second, 'second', '2:0', 'Paid', swapped);
         viewer.opener.hold(false);
         viewer.opener.jobs.at(-1)!.finish();
-        await Promise.all([back, saving]);
+        await Promise.all([back, held]);
+        await viewer.controller.drain();
+        expect(results()).toEqual([true, false]);
+        expect(viewer.file.bytes).toBe(saved);
+    });
+
+    it('refuses a save made on rows another program wrote while the one before it was written', async () => {
+        const viewer = await opened({ bytes: workbook('Alice', 'Bob', 'Open', 'Open') });
+        const { session, save, results } = saving(viewer);
+        const first = await session('first');
+        // A report of a change is being looked at when the save begins.
+        const looking = deferred();
+        const writing = deferred();
+        const read = deferred();
+        const stat = vi.fn(async () => {
+            if (stat.mock.calls.length === 1) await looking.promise;
+            return { size: viewer.file.bytes.length, mtime: viewer.file.mtime };
+        });
+        vscode_mock.__setStatImplementation(stat);
+        const watched = vscode_mock.__getActiveWatchers()[0]!.__fireChange();
+        await vi.waitFor(() => expect(stat).toHaveBeenCalled());
+        const swapped = workbook('Bob', 'Alice', 'Open', 'Open');
+        const put = (bytes: Uint8Array) => { viewer.file.bytes = bytes; viewer.file.mtime += 1; };
+        let saved: Uint8Array | undefined;
+        vscode_mock.__setWriteFileImplementation(async (_resource, bytes) => {
+            if (saved !== undefined) return put(bytes);
+            saved = bytes;
+            put(swapped);
+            looking.resolve();
+            await writing.promise;
+        });
+        const saved_first = save(first, 'first', '3:0', '=1+1');
+        await vi.waitFor(() => expect(saved).toBeDefined());
+        await watched;
+        await vi.waitFor(async () => expect(await viewer.column(`swapped ${viewer.messages().length}`)).toEqual(['Bob', 'Alice', 'Open', 'Open']));
+        await viewer.applied();
+        vscode_mock.__setReadFileImplementation(async () => {
+            if (results().length > 0) await read.promise;
+            return viewer.file.bytes;
+        });
+        const jobs = viewer.opener.jobs.length;
+        viewer.opener.hold();
+        put(saved!);
+        writing.resolve();
+        await saved_first;
+        expect(results()).toEqual([true]);
+        // Still the other program's rows, until the save is read back.
+        expect(await viewer.column('settled')).toEqual(['Bob', 'Alice', 'Open', 'Open']);
+        const second = await session('second');
+        read.resolve();
+        await parsing(viewer, jobs + 1);
+        const held = save(second, 'second', '2:0', 'Paid', swapped);
+        viewer.opener.hold(false);
+        viewer.opener.jobs.at(-1)!.finish();
+        await held;
         await viewer.controller.drain();
         expect(results()).toEqual([true, false]);
         expect(viewer.file.bytes).toBe(saved);

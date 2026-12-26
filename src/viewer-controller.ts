@@ -14297,6 +14297,8 @@ export function attach_viewer(
         }
 
         const save_core = core;
+        // Before anything is awaited: another load can be adopted while this Save writes.
+        const save_generation = core.source_generation;
         let plan: SavePlan;
         let write_worksheets: readonly CsvSaveWorksheetOperation[];
         const versioned = file_format.id === 'xlsx' && renderer_understands_versions;
@@ -15294,7 +15296,7 @@ export function attach_viewer(
         own_saved = {
             digest: saved_digest,
             saveRequestId: identity.saveRequestId,
-            made_on: identity.worksheets.some(({ structuralChanges }) => structuralChanges !== undefined) ? undefined : save_core.source_generation,
+            made_on: identity.worksheets.some(({ structuralChanges }) => structuralChanges !== undefined) ? undefined : save_generation,
         };
         void refresh_subscription.request('postSave', saved_digest).catch((error) => {
             if (disposed) return;
