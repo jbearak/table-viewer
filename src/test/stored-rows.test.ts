@@ -235,6 +235,21 @@ describe('stored table rows', () => {
         expect(await differences(await one(missing('.b')), await parquet([numbers(null)]))).toBe(1);
     });
 
+    it('tells rows of a few small whole numbers apart by their hashes', async () => {
+        const [rows, columns] = [100_000, 9];
+        const random = random_numbers(11);
+        const values = Array.from({ length: columns }, () => Array.from({ length: rows }, () => random(11) - 5));
+        const answers = await parquet(values.map((of, i) => ({ name: `x${i}`, type: 'long', values: of })));
+        const hashes = { a: new Int32Array(rows), b: new Int32Array(rows) };
+        for (const _ of stored_row_pair(answers, answers, matched)!.hash_rows('original', 0, rows, hashes, 0));
+        const [seen, different] = [new Set<string>(), new Set<string>()];
+        for (let row = 0; row < rows; row++) {
+            seen.add(`${hashes.a[row]},${hashes.b[row]}`);
+            different.add(values.map((of) => of[row]).join());
+        }
+        expect(seen.size).toBe(different.size);
+    });
+
     it('compares Stata strings and strLs by their text', async () => {
         const fixed = await stata([{ name: 's', type: 'str8', values: ['one', '', 'two'] }]);
         const long = await stata([{ name: 's', type: 'strL', values: ['one', '', 'TWO'] }]);

@@ -701,8 +701,10 @@ function hash_numbers(
             low = 0;
             high = 0x7ff80000;
         }
-        a[into + i] += mix_a(mix_a(key_a, low), high);
-        b[into + i] += mix_b(mix_b(key_b, low), high);
+        // Small whole numbers differ in a few bits of the last word only. Mixed
+        // once, those of several columns add up alike far too often.
+        a[into + i] += mix_a(mix_a(mix_a(key_a, low), high), 0);
+        b[into + i] += mix_b(mix_b(mix_b(key_b, low), high), 0);
     }
 }
 
