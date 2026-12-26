@@ -1,6 +1,6 @@
 # Parquet fixtures from other libraries
 
-`parquet-source.test.ts` opens every file here as Frames does and
+`parquet-source.test.ts` opens every file here as Table Viewer does and
 checks each cell against what pyarrow reads from the file (`expected/`).
 Every value is synthetic: scripts made each one, and none comes from a
 dataset. `expected/` gives each column's Arrow type and values as pyarrow
@@ -36,7 +36,7 @@ versions that wrote them.
 | `parquet2_default`, `parquet2_zstd_pages`, `parquet2_brotli` | Parquet2.jl (Julia) | Julia's types: unsigned integers, `Time`, `DateTime`, a `Dec64` decimal; snappy, zstd, brotli |
 | `hyparquet_default`, `hyparquet_delta` | hyparquet-writer (JavaScript) | DECIMAL in a BYTE_ARRAY, ENUM, UINT_32, JSON, UUID; DELTA and BYTE_STREAM_SPLIT |
 
-pyarrow reads an ENUM column as bytes; Frames shows the text it
+pyarrow reads an ENUM column as bytes; Table Viewer shows the text it
 holds, and the test compares the two so.
 
 ## From the scripts in `make/`
@@ -86,7 +86,7 @@ the reader, a footer that puts a dictionary page at byte 0, and a footer
 that counts no rows. `parquet-testing/expected/` is what pyarrow reads.
 
 `int96_from_spark` has INT96 timestamps from 9999 and 290000, which
-nanoseconds since 1970 cannot hold; the test checks that Frames
+nanoseconds since 1970 cannot hold; the test checks that Table Viewer
 says so (pyarrow shows wrong dates).
 
 pqparser's own tests read all 70 files of that corpus.

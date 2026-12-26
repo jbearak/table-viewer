@@ -26,7 +26,7 @@ test('the startup preference gates the independent update window', async () => {
             () => app!.windows().some((page) => page.url().endsWith('welcome.html')),
         ).toBe(true);
         expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some(
-            (window) => window.getTitle() === 'Frames Update',
+            (window) => window.getTitle() === 'Table Viewer Update',
         ))).toBe(false);
     } finally {
         await close(app);
@@ -44,7 +44,7 @@ test('update progress and readiness use one non-modal top-level window', async (
         );
         await expect.poll(update_page).toBeTruthy();
         const page = update_page()!;
-        await expect(page.locator('#heading')).toHaveText('Downloading Frames 2.0.0');
+        await expect(page.locator('#heading')).toHaveText('Downloading Table Viewer 2.0.0');
         await expect(page.locator('#progressBar')).toHaveAttribute('value', '46');
 
         const window_state = await app.evaluate(({ BrowserWindow }) => {

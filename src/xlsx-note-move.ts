@@ -451,7 +451,7 @@ export function layout_range_matcher(size: number, key: (index: number) => strin
  */
 const MAX_STORED_WIDTH = 255 + 184 / 256;
 
-/** An attribute Frames can't read as a number where one must be. */
+/** An attribute Table Viewer can't read as a number where one must be. */
 class UnreadableNumber extends Error {}
 
 /**

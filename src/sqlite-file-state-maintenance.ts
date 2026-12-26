@@ -39,6 +39,16 @@ export type { StoredFileStateEntry };
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
+/**
+ * How many files the listing looks for at once.
+ *
+ * Node does all file work on a few shared threads, in order. Asking about ten
+ * thousand files together would hold every open, read, and save in the app
+ * behind all of them, for as long as a slow network drive takes to answer.
+ * Fewer than this makes the listing itself slower on a fast disk.
+ */
+const MAX_DISK_CHECKS = 16;
+
 export interface StoredFileStateInventory {
     readonly entries: readonly StoredFileStateEntry[];
     readonly totalEntryCount: number;
@@ -158,13 +168,23 @@ export function create_sqlite_file_state_maintenance(
             ...(row.touchedAtMs === undefined ? {} : { touchedAtMs: row.touchedAtMs }),
         }));
         if (!checkDisk) return entries;
-        // Not every key is a filesystem path. Virtual providers and untitled
-        // buffers are stored under synthetic keys that no stat could ever find,
-        // so asking about them would report every one of them as missing.
-        const missing = await Promise.all(entries.map(async (entry) => (
-            is_provider_state_key(entry.path) ? false : !await file_exists(entry.path)
-        )));
-        return entries.map((entry, index) => ({ ...entry, isMissing: missing[index] }));
+        const checked: StoredFileStateEntry[] = [...entries];
+        let next = 0;
+        const check_in_turn = async (): Promise<void> => {
+            while (next < entries.length) {
+                const index = next++;
+                const entry = entries[index];
+                // Not every key is a filesystem path. Virtual providers and untitled
+                // buffers are stored under synthetic keys that no stat could ever find,
+                // so asking about them would report every one of them as missing.
+                const isMissing = is_provider_state_key(entry.path)
+                    ? false
+                    : !await file_exists(entry.path);
+                checked[index] = { ...entry, isMissing };
+            }
+        };
+        await Promise.all(Array.from({ length: MAX_DISK_CHECKS }, check_in_turn));
+        return checked;
     }
 
     function select(

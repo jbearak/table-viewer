@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { readFileSync } from 'node:fs';
+import { pack_row_page } from '../row-page-codec';
 import { XlsxDataSource } from '../data-source/xlsx-source';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -7731,7 +7732,7 @@ describe('editing session save and release', () => {
         // The design's two lines and three actions, not the pending-row notice.
         expect([...notice!.querySelectorAll('p')].map((line) => line.textContent)).toEqual([
             'Sheet1 changed on disk after you inserted, deleted, or moved rows or columns.',
-            "Frames can't tell where those changes belong in the new version.",
+            "Table Viewer can't tell where those changes belong in the new version.",
         ]);
         expect([...notice!.querySelectorAll('button')].map((button) => button.textContent)).toEqual([
             'Keep new rows at the end',
@@ -13671,7 +13672,7 @@ describe('editing session save and release', () => {
         const review_text = container!
             .querySelector('.external-change-review')?.textContent ?? '';
         expect(review_text).toContain(
-            'Frames can\'t confirm this cell\'s stored type after another change to the file. Check it, then Save again.',
+            'Table Viewer can\'t confirm this cell\'s stored type after another change to the file. Check it, then Save again.',
         );
         expect(review_text).not.toContain('Type changed in the file');
     });
@@ -14974,7 +14975,7 @@ describe('sorting and filtering', () => {
 
         // The file changed on disk: the host answers rows unavailable.
         await dispatch_host_message({
-            type: 'rowData', sheetIndex: 0, startRow: 0, rows: [], sourceRows: [],
+            type: 'rowData', sheetIndex: 0, startRow: 0, rows: pack_row_page([]), sourceRows: [],
             unavailable: true, requestId: 'rows-x', generation: 1,
         });
         post_message.mockClear();
@@ -18530,6 +18531,44 @@ describe('stale-view banner', () => {
         expect_no_call_to_action();
     });
 
+    it('reads the unsaved edits once per change, not once per render', async () => {
+        await session_sorted_on_column_0();
+        // Walking the edit map lists its keys, so each walk is counted there.
+        let walks = 0;
+        const counted = (edits: Record<string, CsvDirtyEntry>) => new Proxy(edits, {
+            ownKeys(target) {
+                walks += 1;
+                return Reflect.ownKeys(target);
+            },
+        });
+        const edits = counted({
+            '0:0': { value: 'moved', base: 'x', movedFrom: { row: 1, col: 1, order: 1 } },
+            '1:1': { value: '', base: 'moved', observedBase: { value: 'changed' } },
+        });
+        await report_grid_editing(true, true, ['1:1'], edits);
+        expect(banner()?.textContent).toContain(BANNER_TEXT);
+        expect(walks).toBe(1);
+
+        // Opening an editor reports the same map again; nothing in it changed.
+        await report_grid_editing(true, true, ['1:1'], edits);
+        await report_grid_editing(true, true, ['1:1'], edits);
+        expect(walks).toBe(1);
+
+        // The review is the one reader of the related-cell counts.
+        await click_button('Review changes');
+        expect(get_button('Discard all pending edits in 2 related cells')).toBeDefined();
+        await report_grid_editing(true, true, ['1:1'], edits);
+        expect(walks).toBe(2);
+
+        // A new map is read again, by the open review too.
+        await report_grid_editing(true, true, ['1:1'], counted({
+            '1:1': { value: 'alone', base: 'moved', observedBase: { value: 'changed' } },
+        }));
+        expect(get_button('Discard my pending edit')).toBeDefined();
+        expect(banner()).toBeNull();
+        expect(walks).toBe(4);
+    });
+
     it('pluralizes the hidden-cell sentence as one phrase', async () => {
         await session_sorted_on_column_0();
         await report_grid_editing(true, true, [], dirty('0:1', '1:1'));
@@ -20057,7 +20096,7 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
             .map((message) => message.message);
         await vi.waitUntil(() => warnings().length > 0);
         expect(warnings()).toEqual([
-            "Can't undo appended rows saved by an older version of Frames: "
+            "Can't undo appended rows saved by an older version of Table Viewer: "
                 + "what it recorded can't show that they are safe to remove."
                 + ' The rows were kept, and history moved past this step.',
         ]);

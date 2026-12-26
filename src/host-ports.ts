@@ -6,6 +6,7 @@ import type { FileRefreshWatcherFactory } from './file-refresh-watcher';
 import type { GitLfsPointer } from './git-lfs-pointer';
 import type { ResourceUriLike } from './resource-identity';
 import { table_format_for } from './table-format';
+import type { XlsxWorkbookOpenerPort } from './xlsx-workbook-opener';
 import type { XlsxWorkbookWriterPort } from './xlsx-workbook-write-job';
 
 /** Minimal disposable, structurally compatible with vscode.Disposable. */
@@ -155,7 +156,7 @@ export function file_size_limit_dialog_detail(
     const size = estimatedOpenBytes === undefined
         ? `The file is ${mib(actualBytes)} MiB.`
         : `The file is ${mib(actualBytes)} MiB, but opening it may take up to about ${mib(estimatedOpenBytes)} MiB of memory.`;
-    return `${size} Frames is configured to ask before opening files larger than ${mib(limitBytes)} MiB. Opening it may use significant memory or take some time, depending on your computer and the file.`;
+    return `${size} Table Viewer is configured to ask before opening files larger than ${mib(limitBytes)} MiB. Opening it may use significant memory or take some time, depending on your computer and the file.`;
 }
 
 /** User-facing notifications and modal decision dialogs. */
@@ -197,6 +198,8 @@ export interface ViewerHost {
     /** Absent on hosts that cannot run git-lfs; pointers are then reported
      *  without a resolve action rather than not reported at all. */
     readonly gitLfs?: GitLfsPort;
+    /** Absent on hosts that parse XLSX workbooks on the calling thread. */
+    readonly xlsxWorkbookOpener?: XlsxWorkbookOpenerPort;
     /** Absent on hosts that write XLSX workbooks on the calling thread. */
     readonly xlsxWorkbookWriter?: XlsxWorkbookWriterPort;
     /** Capture on the gesture's immutable source while the UI stays responsive. */

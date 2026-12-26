@@ -185,16 +185,21 @@ export interface KeyedStateReadTransaction {
     read_entry_metadata(path: string): PersistedKeyedStateEntryMetadata | undefined;
     read_entry(path: string): PersistedCompleteKeyedStateEntry | undefined;
     read_authority_stages(path: string): readonly PersistedAuthorityStageRecord[];
-    scan_entry_metadata(): readonly PersistedKeyedStateEntryMetadata[];
+    count_entries(): number;
+    /** Paths of the stored entries, least recently used first; of all of them without a limit. */
+    entry_paths(limit?: number): readonly string[];
+    paths_with_pending_edits(): readonly string[];
+    paths_with_authority_stages(): readonly string[];
     /**
-     * Leased by *this* session — not by any session.
+     * Leased by *this* session — not by any session. A path may repeat, and may
+     * have no entry yet: a window leases its file before anything is stored.
      *
      * A lease from another session cannot be shown to mean anything: it outlives
      * a process that did not close cleanly, and nothing reclaims it. Treating
      * those as protective pinned entries in the store forever. See the eviction
      * comment below, and the maintenance module for the same reasoning.
      */
-    entry_is_leased_here(path: string): boolean;
+    paths_leased_here(): readonly string[];
 }
 
 /** A proposal owns the state before joining the queue. A backend can prepare
@@ -613,17 +618,15 @@ export function create_keyed_file_state_persistence(
                     structuredClone(stage)
                 ));
             },
-            scan_entry_metadata: () => ordered_paths().map((path) => (
-                metadata_from_entry(path, all.entries[path], order.get(path) ?? 0n)
-            )),
+            count_entries: () => Object.keys(all.entries).length,
+            entry_paths: (limit) => ordered_paths().slice(0, limit),
+            paths_with_pending_edits: () => Object.keys(all.entries)
+                .filter((path) => state_has_pending_edits(all.entries[path].state)),
+            paths_with_authority_stages: () => Object.keys(all.entries)
+                .filter((path) => Object.keys(all.entries[path].stages ?? {}).length > 0),
             // Already session-scoped by construction: this medium's leases live
             // in a per-runtime map, so it has no way to see another session's.
-            entry_is_leased_here(path) {
-                for (const leasedPath of transactionLeases.values()) {
-                    if (leasedPath === path) return true;
-                }
-                return false;
-            },
+            paths_leased_here: () => [...transactionLeases.values()],
             allocate_revision() {
                 if (all.nextRevision >= EXHAUSTION_SENTINEL) {
                     throw new RangeError('File-state revision space is exhausted.');
@@ -841,24 +844,40 @@ function cleanup_stale_stages(
     return affectedPaths.length > 0;
 }
 
+/**
+ * Keep at most `max` ordinary entries, removing the least recently used.
+ *
+ * An entry with unsaved edits, an authority stage, or a lease of this session is
+ * exempt, and so is a path the caller protects: it is never removed, and does not
+ * count towards the limit.
+ *
+ * This runs inside every write, so it never reads every entry. It asks how many
+ * there are and which few are exempt, and the rest are ordinary.
+ */
 function evict_entries(
     tx: KeyedStateWriteTransaction,
     max: number,
     protectedPaths: ReadonlySet<string>,
 ): boolean {
-    const ordinary = tx.scan_entry_metadata().filter((entry) => (
-        !protectedPaths.has(entry.path)
-        && !tx.entry_is_leased_here(entry.path)
-        && !entry.hasPendingEdits
-        && entry.authorityStageCount === 0
-    ));
-    const excess = ordinary.length - Math.max(1, max);
+    const limit = Math.max(1, max);
+    const stored = tx.count_entries();
+    if (stored <= limit) return false;
+    const exempt = new Set([
+        ...tx.paths_with_pending_edits(),
+        ...tx.paths_with_authority_stages(),
+    ]);
+    for (const path of [...tx.paths_leased_here(), ...protectedPaths]) {
+        // Only a stored entry may be subtracted from the number stored.
+        if (!exempt.has(path) && tx.read_entry_metadata(path)) exempt.add(path);
+    }
+    const excess = stored - exempt.size - limit;
     if (excess <= 0) return false;
-    const victims = ordinary
-        .sort((left, right) => left.recencyOrder < right.recencyOrder ? -1 : 1)
+    // However the exempt entries are spread, this many hold `excess` ordinary ones.
+    const victims = tx.entry_paths(excess + exempt.size)
+        .filter((path) => !exempt.has(path))
         .slice(0, excess);
     const absenceRevision = tx.allocate_revision();
-    for (const victim of victims) tx.delete_entry(victim.path);
+    for (const victim of victims) tx.delete_entry(victim);
     tx.set_absence_revision(absenceRevision);
     return true;
 }
@@ -950,13 +969,13 @@ function canonicalize_in_transaction(
     canonicalKey: (filePath: string) => string,
     policy: CanonicalizationRevisionPolicy,
 ): ReadonlySet<string> | undefined {
-    const matches = tx.scan_entry_metadata().filter((entry) => (
-        entry.path === canonicalPath || canonicalKey(entry.path) === canonicalPath
+    const matches = tx.entry_paths().filter((path) => (
+        path === canonicalPath || canonicalKey(path) === canonicalPath
     ));
-    if (matches.length <= 1 && matches[0]?.path === canonicalPath) return undefined;
+    if (matches.length <= 1 && matches[0] === canonicalPath) return undefined;
     if (matches.length === 0) return undefined;
-    const candidates = matches.map((metadata) => {
-        const complete = tx.read_entry(metadata.path);
+    const candidates = matches.map((path) => {
+        const complete = tx.read_entry(path);
         if (!complete) throw new Error('Canonicalization candidate disappeared inside its transaction.');
         return complete;
     });
