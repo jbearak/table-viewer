@@ -162,6 +162,12 @@ export function blank_row_weight(columns: number): number {
 export class RowTextWeights {
     private readonly weights: Float64Array;
     private readonly memo = new TextUnitMemo();
+    /**
+     * Once finished, the bytes the heaviest page has left: while cells grow by
+     * no more than this in all, every page still fits and no row is withheld.
+     * Undefined for a sheet whose pages already do not fit.
+     */
+    spare_bytes: number | undefined;
 
     constructor(row_count: number, blank_row = 0) {
         this.weights = new Float64Array(Math.max(0, row_count)).fill(blank_row);
@@ -216,7 +222,10 @@ export class RowTextWeights {
         let rows = 0;
         let total = 0;
         while (rows < heap.length && total + heap[rows] <= MAX_SOURCE_BYTES_PER_PAGE) total += heap[++rows - 1];
-        if (rows >= page_rows || rows === heap.length) return undefined;
+        if (rows >= page_rows || rows === heap.length) {
+            this.spare_bytes = MAX_SOURCE_BYTES_PER_PAGE - total;
+            return undefined;
+        }
         // One row is heavier than a page: say how heavy, so the grid also
         // keeps fewer such pages and copies fewer such rows.
         if (rows === 0) return heap[0];

@@ -46,7 +46,7 @@ function watch(file_path: string) {
 describe('VS Code file refresh watcher when VS Code loses events', () => {
     it('notices an external rewrite that VS Code never reports', async () => {
         const target = path.join(temp_dir, 'book.xlsx');
-        await fs.promises.writeFile(target, 'saved by Frames');
+        await fs.promises.writeFile(target, 'saved by Table Viewer');
         const { events } = watch(target);
 
         fs.writeFileSync(target, 'reset by git');
@@ -56,7 +56,7 @@ describe('VS Code file refresh watcher when VS Code loses events', () => {
 
     it('notices a replacement that VS Code never reports', async () => {
         const target = path.join(temp_dir, 'book.xlsx');
-        await fs.promises.writeFile(target, 'saved by Frames');
+        await fs.promises.writeFile(target, 'saved by Table Viewer');
         const { events } = watch(target);
 
         // `git checkout` and `git reset` unlink the file and create a new one.
@@ -68,7 +68,7 @@ describe('VS Code file refresh watcher when VS Code loses events', () => {
 
     it('notices the end of a write VS Code reported only partway through', async () => {
         const target = path.join(temp_dir, 'book.xlsx');
-        await fs.promises.writeFile(target, 'saved by Frames');
+        await fs.promises.writeFile(target, 'saved by Table Viewer');
         const { events, vscode_watcher } = watch(target);
 
         fs.writeFileSync(target, 'PK');
@@ -81,7 +81,7 @@ describe('VS Code file refresh watcher when VS Code loses events', () => {
 
     it('does not report a change again once VS Code reported it', async () => {
         const target = path.join(temp_dir, 'book.xlsx');
-        await fs.promises.writeFile(target, 'saved by Frames');
+        await fs.promises.writeFile(target, 'saved by Table Viewer');
         const { events, vscode_watcher } = watch(target);
 
         fs.writeFileSync(target, 'first external change');
@@ -97,7 +97,7 @@ describe('VS Code file refresh watcher when VS Code loses events', () => {
 
     it('stops polling after dispose', async () => {
         const target = path.join(temp_dir, 'book.xlsx');
-        await fs.promises.writeFile(target, 'saved by Frames');
+        await fs.promises.writeFile(target, 'saved by Table Viewer');
         const disposed_events: string[] = [];
         const disposed = new VscodeFileRefreshWatcherFactory({ poll_interval_ms: POLL_MS })
             .create(file_refresh_watch_identity(vscode_mock.Uri.file(target)));

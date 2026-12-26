@@ -609,7 +609,7 @@ describe('SQLite file-state persistence', () => {
         expect(instrumented.counts).toEqual({ reads: 0, writes: 0, replacements: 0 });
     });
 
-    it('scans metadata without decoding each logical state payload', async () => {
+    it('reads metadata without decoding the logical state payload', async () => {
         const database = freshDatabase();
         const persistence = await database.openPersistence();
         const store = create_keyed_authority_store(persistence);
@@ -622,8 +622,8 @@ describe('SQLite file-state persistence', () => {
         );
         direct.close();
 
-        const [metadata] = await persistence.read_transaction((tx) => tx.scan_entry_metadata());
-        expect(metadata).toMatchObject({ path: '/metadata.csv', stateRevision: 1 });
+        await expect(persistence.read_transaction((tx) => tx.read_entry_metadata('/metadata.csv')))
+            .resolves.toMatchObject({ path: '/metadata.csv', stateRevision: 1 });
         await expect(persistence.read_transaction((tx) => tx.read_entry('/metadata.csv')))
             .rejects.toMatchObject({ category: 'malformed-state' });
         await persistence.close();
@@ -700,6 +700,35 @@ describe('SQLite file-state persistence', () => {
         expect(plans).toContain('entries_by_recency');
         expect(plans).toContain('authority_stages_by_age');
         expect(plans).toContain('entry_leases_by_path');
+        expect(plans).not.toMatch(/SCAN entries(?! USING COVERING INDEX)/);
         expect(plans).not.toContain('state_json');
+    });
+
+    it('answers what a write asks about the other entries from indexes', async () => {
+        const database = freshDatabase();
+        const opened = await open_sqlite_file_state_store(database.databasePath, database.options, () => 2);
+        await opened.store.compare_and_set('/first', 0, { activeSheetIndex: 1 });
+        await opened.store.compare_and_set('/second', 0, { activeSheetIndex: 2 });
+
+        // The statements the store itself prepares, for a write that evicts.
+        const prepare = vi.spyOn(DatabaseSync.prototype, 'prepare');
+        await opened.store.compare_and_set('/third', 0, { activeSheetIndex: 3 });
+        const queries = [...new Set(prepare.mock.calls.map(([sql]) => sql))]
+            .filter((sql) => /^\s*SELECT/i.test(sql));
+        prepare.mockRestore();
+        await opened.close();
+        expect(Object.keys(database.inspect().entries)).toEqual(['/second', '/third']);
+
+        const direct = new DatabaseSync(database.databasePath, { readOnly: true });
+        const plans = queries
+            .flatMap((sql) => direct.prepare(`EXPLAIN QUERY PLAN ${sql}`).all())
+            .map((row) => String(row.detail));
+        direct.close();
+
+        const used = plans.join('\n');
+        expect(used).toContain('entries_by_recency');
+        expect(used).toContain('entry_leases_by_session');
+        expect(used).toContain('entries_with_pending_edits');
+        expect(plans.filter((plan) => /^SCAN (entries|e|entry_leases)\b(?!.* COVERING INDEX)/.test(plan))).toEqual([]);
     });
 });

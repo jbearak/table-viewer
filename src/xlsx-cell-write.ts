@@ -17,6 +17,7 @@ import {
     get_tag_attr,
     ignorable_ranges,
     index_of_bytes,
+    index_row_elements,
     indexOf_live,
     is_self_closing,
     is_tag_boundary,
@@ -31,6 +32,7 @@ import {
     xml_character_data,
     type ScanRowsOptions,
     type QualifiedElementSpan,
+    type RowElementIndex,
     type Span,
 } from './ooxml-worksheet-scan';
 import { OoxmlRefusalError, type OoxmlRefusalCode } from './ooxml-refusal';
@@ -239,10 +241,14 @@ export interface XlsxWriteOptions {
     /**
      * Told of each cell element this write replaces or inserts, from the pass
      * that writes it: the element it replaces (`null` where none was) and
-     * the one it writes. For a Save's receipt of what it wrote over, at no
-     * cost of another read of the worksheet.
+     * the one it writes (`''` where it leaves none). For a Save's receipt of
+     * what it wrote over, at no cost of another read of the worksheet.
+     * `uncovered` when it only removed one, of a cell the file stores twice,
+     * and `after` is the element of the file's own that shows then.
      */
-    readonly on_cell_written?: (row: number, col: number, before: XlsxWrittenCellXml | null, after: string) => void;
+    readonly on_cell_written?: (
+        row: number, col: number, before: XlsxWrittenCellXml | null, after: string, uncovered?: boolean,
+    ) => void;
 }
 
 /** A stored `<c>` as written: its qualified name, opening tag and inner XML. */
@@ -1544,7 +1550,7 @@ export function writable_worksheet_sheet_data(xml: Uint8Array): {
     return { name, element, rows };
 }
 
-function spreadsheetml_dimension(xml: Uint8Array): Span | null {
+export function spreadsheetml_dimension(xml: Uint8Array): Span | null {
     const located = scan_worksheet_structure(xml).dimension?.element;
     if (located !== undefined) return located;
     // `widen_dimension` is also a small public XML helper and historically
@@ -2765,6 +2771,7 @@ export function apply_cell_edits(
     edits: readonly XlsxCellEdit[],
     options: XlsxWriteOptions,
     source_formula_tags?: FormulaTagSummary,
+    on_row_elements?: (index: RowElementIndex) => void,
 ): Uint8Array;
 export function apply_cell_edits(
     source: Uint8Array | string,
@@ -2777,6 +2784,8 @@ export function apply_cell_edits(
      * during the call.
      */
     source_formula_tags?: FormulaTagSummary,
+    /** Told where the written worksheet's rows are, unless the edits add one. */
+    on_row_elements?: (index: RowElementIndex) => void,
 ): Uint8Array | string {
     if (edits.length === 0) return source;
     const return_text = typeof source === 'string';
@@ -2786,6 +2795,7 @@ export function apply_cell_edits(
         canonical_edits(edits),
         options,
         source_formula_tags,
+        on_row_elements,
     );
     return return_text ? utf8_text(updated) : updated;
 }
@@ -2803,6 +2813,7 @@ function apply_cell_edits_bytes(
     edits: readonly XlsxCellEdit[],
     options: XlsxWriteOptions,
     source_formula_tags?: FormulaTagSummary,
+    on_row_elements?: (index: RowElementIndex) => void,
 ): Uint8Array {
     const structure = scan_worksheet_structure(xml);
     const sheet_data = structure.sheet_data;
@@ -2838,7 +2849,7 @@ function apply_cell_edits_bytes(
             end: element_end,
             text: `${open_tag}</${sheet_data_name}>`,
         }]);
-        return apply_cell_edits_bytes(expanded, edits, options, source_formula_tags);
+        return apply_cell_edits_bytes(expanded, edits, options, source_formula_tags, on_row_elements);
     }
 
     // Formula caches are rewritten as a separate streaming pass before cell
@@ -2896,7 +2907,7 @@ function apply_cell_edits_bytes(
             ...options,
             formula_result_invalidations: [],
             formula_group_caches_invalidated: true,
-        }, source_formula_tags);
+        }, source_formula_tags, on_row_elements);
     }
 
     // Group edits by row before scanning, so cell spans are retained only for
@@ -2909,6 +2920,9 @@ function apply_cell_edits_bytes(
         else by_row.set(e.row, [e]);
     }
     const cells_by_row = new Map<number, Map<number, Span>>();
+    // Where a file names a cell twice, the element before the last: the one
+    // that shows once the last is taken out.
+    const shadowed = new Map<string, Span>();
     const rows = assert_writable_sheet_data(xml, structure, {
         capture_cell: (row) => by_row.has(row),
         on_cell: (row, col, cell) => {
@@ -2917,6 +2931,8 @@ function apply_cell_edits_bytes(
                 cells = new Map();
                 cells_by_row.set(row, cells);
             }
+            const earlier = cells.get(col);
+            if (earlier !== undefined) shadowed.set(`${row}:${col}`, earlier);
             cells.set(col, cell);
         },
     });
@@ -3047,13 +3063,14 @@ function apply_cell_edits_bytes(
                         existing_date_serial(xml, cell_span, existing_type, xf, options),
                     );
                 splices.push({ start: cell_span.start, end: cell_span.end, text });
+                const left = text === '' ? shadowed.get(`${e.row}:${e.col}`) : undefined;
                 options.on_cell_written?.(e.row, e.col, {
                     name: /^<([^\s/>]+)/.exec(cell_open_tag)?.[1] ?? 'c',
                     open: cell_open_tag,
                     inner: cell_span.inner_end > cell_span.inner_start
                         ? utf8_text(xml, cell_span.inner_start, cell_span.inner_end)
                         : '',
-                }, text);
+                }, left === undefined ? text : utf8_text(xml, left.start, left.end), left !== undefined);
             } else {
                 let inserts = inserts_by_owner.get(row_span);
                 if (!inserts) {
@@ -3156,7 +3173,39 @@ function apply_cell_edits_bytes(
         insert_before(Infinity, inner_end);
     }
 
+    if (new_rows.length === 0) on_row_elements?.(row_elements_after(rows, splices));
     return apply_utf8_splices(xml, splices);
+}
+
+/**
+ * Where `scan_rows` finds the rows once `splices` are applied, from where it
+ * found them before. The splices are all inside rows.
+ */
+function row_elements_after(rows: ReadonlyMap<number, readonly Span[]>, splices: readonly Splice[]): RowElementIndex {
+    const ordered = in_order(splices);
+    /** By how much the bytes after the first `i` splices move. */
+    const moved = [0];
+    for (const { start, end, text } of ordered) {
+        moved.push(moved[moved.length - 1] + Buffer.byteLength(text, 'utf8') - (end - start));
+    }
+    const after = (at: number): number => {
+        let low = 0;
+        let high = ordered.length;
+        while (low < high) {
+            const middle = (low + high) >>> 1;
+            if (ordered[middle].start < at) low = middle + 1;
+            else high = middle;
+        }
+        return at + moved[low];
+    };
+    // A row several elements describe has no place, and keeps none.
+    return index_row_elements(rows).map((value, at) => at % 3 === 0 || value === 0 ? value : after(value));
+}
+
+/** The order `splices` are applied in. A sort keeps the order of those it finds equal. */
+function in_order(splices: readonly Splice[]): Splice[] {
+    return [...splices].sort((a, b) => (a.start - b.start)
+        || ((a.end === a.start ? 0 : 1) - (b.end === b.start ? 0 : 1)));
 }
 
 /**
@@ -3170,16 +3219,7 @@ function apply_cell_edits_bytes(
  */
 export function apply_utf8_splices(xml: Uint8Array, splices: readonly Splice[]): Uint8Array {
     if (splices.length === 0) return xml;
-    const ordered = splices
-        .map((splice, index) => ({
-            splice,
-            index,
-            bytes: Buffer.from(splice.text, 'utf8'),
-        }))
-        .sort((a, b) => (a.splice.start - b.splice.start)
-            || ((a.splice.end === a.splice.start ? 0 : 1)
-                - (b.splice.end === b.splice.start ? 0 : 1))
-            || (a.index - b.index));
+    const ordered = in_order(splices).map((splice) => ({ splice, bytes: Buffer.from(splice.text, 'utf8') }));
     let length = xml.length;
     let previous_end = 0;
     for (const { splice, bytes } of ordered) {

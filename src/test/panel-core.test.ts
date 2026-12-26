@@ -7,21 +7,21 @@ import {
     adopt_source_into_core,
     transform_states_equal,
 } from '../panel-core';
-import {
-    DEFERRED_FILTER_IDENTITY,
-    type DataSource,
-    type RenderedCell,
-    type RowWindow,
-    type WorkbookMeta,
+import type {
+    DataSource,
+    RenderedCell,
+    RowWindow,
+    WorkbookMeta,
 } from '../data-source/interface';
 import { MAX_ROW_HEIGHT_PX, MIN_ROW_HEIGHT_PX } from '../webview/row-heights';
+import type { ColumnAnalysisLruCache } from '../column-analysis-cache';
 import type {
+    FilterEntry,
     HostMessage,
     SheetTransformState,
     SheetViewRecord,
     WebviewMessage,
 } from '../types';
-import { FILTER_DISTINCT_VALUE_BYTE_LIMIT } from '../types';
 
 class StubSource implements DataSource {
     read_rows_calls = 0;
@@ -137,48 +137,6 @@ class TrackingIdentityColumnSource extends TrackingColumnSource {
             rows: window.rows.map((row) => row.map((cell) => cell === null
                 ? null
                 : { ...cell, filterKey: `identity:${cell.raw}` })),
-        };
-    }
-}
-
-class TrackingDeferredIdentityColumnSource extends TrackingColumnSource {
-    resolve_calls = 0;
-
-    constructor(readonly identity: string) {
-        super(
-            2,
-            1,
-            3,
-            (_sheet, column) => String.fromCharCode('a'.charCodeAt(0) + column),
-        );
-    }
-
-    override read_columns(
-        sheet: number,
-        start: number,
-        count: number,
-        columns: readonly number[],
-    ): RowWindow {
-        const window = super.read_columns(sheet, start, count, columns);
-        return {
-            ...window,
-            rows: window.rows.map((row) => row.map((cell, offset) => {
-                if (cell === null || columns[offset] !== 0) return cell;
-                const deferred = {
-                    ...cell,
-                    rawByteLength: FILTER_DISTINCT_VALUE_BYTE_LIMIT + 1,
-                };
-                Object.defineProperty(deferred, DEFERRED_FILTER_IDENTITY, {
-                    value: {
-                        cachedKey: () => undefined,
-                        resolveKey: async () => {
-                            this.resolve_calls += 1;
-                            return this.identity;
-                        },
-                    },
-                });
-                return deferred;
-            })),
         };
     }
 }
@@ -1184,13 +1142,13 @@ describe('ViewerPanelCore', () => {
             'not-a-key': '5',
         });
         expect(reapplied).toEqual([last, ...saved_order.slice(0, -1)]);
-        // A request without them reads saved values again, and the column analysis
-        // it reads was never replaced by the unsaved one.
+        // A request without them orders the saved values again: the column kept
+        // from the first sort served all three, and never took the unsaved one in.
         expect(await install('saved-again', sort)).toEqual(saved_order);
         // (Pages read every column at once; the transform reads one column at a time.)
         expect(source.column_reads
             .map((read) => read.columns)
-            .filter((columns) => columns.length === 1)).toEqual([[0], [0]]);
+            .filter((columns) => columns.length === 1)).toEqual([[0]]);
 
         // A filter keeps or drops a row by its unsaved value too.
         const filtered = await install('filter', {
@@ -2129,11 +2087,12 @@ describe('ViewerPanelCore', () => {
         expect(second.column_reads.map((read) => read.columns)).toEqual([[0]]);
     });
 
-    it('bounds retained transform columns by total cells using LRU eviction', async () => {
+    it('bounds retained transform columns using LRU eviction', async () => {
         const { panel } = make_panel();
         const source = new TrackingColumnSource(3);
         const core = new ViewerPanelCore(panel, source, {
-            maxCachedTransformCells: 6,
+            // Two three-row columns and their value lists, not a third.
+            maxCachedTransformBytes: 500,
         });
         const apply = async (column: number, requestId: string) => {
             await core.handle_message({
@@ -2157,149 +2116,12 @@ describe('ViewerPanelCore', () => {
         ]);
     });
 
-    it('charges retained string allocations to analysis admission', async () => {
-        const { panel } = make_panel();
-        const source = new TrackingColumnSource(
-            10,
-            1,
-            1,
-            (_sheet, _column, row) => String.fromCharCode('a'.charCodeAt(0) + row),
-        );
-        const core = new ViewerPanelCore(panel, source, {
-            maxCachedTransformCells: 100,
-            maxCachedTransformBytes: 2_000,
-        });
-        const apply = async (direction: 'asc' | 'desc', requestId: string) => {
-            await core.handle_message({
-                type: 'setTransform', sheetIndex: 0, requestId,
-                generation: core.generation, sourceGeneration: core.source_generation,
-                intent: 'user', state: {
-                    sort: [{ colIndex: 0, direction }], filters: [],
-                    schema: '["Sheet1",1,null]',
-                },
-            });
-        };
-
-        await apply('asc', 'first');
-        await apply('desc', 'second');
-
-        expect(source.column_reads.map((read) => read.columns)).toEqual([[0], [0]]);
-    });
-
-    it('rejects an individually oversized analysis without evicting retained entries', async () => {
-        const { panel } = make_panel();
-        const source = new TrackingColumnSource(
-            2,
-            1,
-            2,
-            (_sheet, column) => column === 0 ? 'x' : 'x'.repeat(200),
-        );
-        const core = new ViewerPanelCore(panel, source, {
-            maxCachedTransformCells: 100,
-            maxCachedTransformBytes: 1_500,
-        });
-        const apply = async (column: number, requestId: string) => {
-            await core.handle_message({
-                type: 'setTransform', sheetIndex: 0, requestId,
-                generation: core.generation, sourceGeneration: core.source_generation,
-                intent: 'user', state: {
-                    sort: [{ colIndex: column, direction: 'asc' }], filters: [],
-                    schema: '["Sheet1",2,null]',
-                },
-            });
-        };
-
-        await apply(0, 'short');
-        await apply(1, 'long');
-        await apply(0, 'short-cached');
-        await apply(1, 'long-reread');
-
-        expect(source.column_reads.map((read) => read.columns)).toEqual([
-            [0], [1], [1],
-        ]);
-    });
-
-    it('bounds aggregate analysis bytes with LRU recency', async () => {
-        const { panel } = make_panel();
-        const lengths = [1, 20, 30];
-        const source = new TrackingColumnSource(
-            2,
-            1,
-            3,
-            (_sheet, column) => 'x'.repeat(lengths[column]),
-        );
-        const core = new ViewerPanelCore(panel, source, {
-            maxCachedTransformCells: 100,
-            maxCachedTransformBytes: 1_500,
-        });
-        const apply = async (column: number, requestId: string) => {
-            await core.handle_message({
-                type: 'setTransform', sheetIndex: 0, requestId,
-                generation: core.generation, sourceGeneration: core.source_generation,
-                intent: 'user', state: {
-                    sort: [{ colIndex: column, direction: 'asc' }], filters: [],
-                    schema: '["Sheet1",3,null]',
-                },
-            });
-        };
-
-        await apply(0, 'zero');
-        await apply(1, 'one');
-        await apply(0, 'touch-zero');
-        await apply(2, 'two');
-        await apply(1, 'one-reread');
-
-        expect(source.column_reads.map((read) => read.columns)).toEqual([
-            [0], [1], [2], [1],
-        ]);
-    });
-
-    it('does not touch an incomplete entry when an oversized upgrade is rejected', async () => {
-        const { panel } = make_panel();
-        const identity = `identity:${'i'.repeat(400)}`;
-        const source = new TrackingDeferredIdentityColumnSource(identity);
-        const core = new ViewerPanelCore(panel, source, {
-            maxCachedTransformCells: 100,
-            maxCachedTransformBytes: 1_300,
-        });
-        const sort = async (column: number, requestId: string) => {
-            await core.handle_message({
-                type: 'setTransform', sheetIndex: 0, requestId,
-                generation: core.generation, sourceGeneration: core.source_generation,
-                intent: 'user', state: {
-                    sort: [{ colIndex: column, direction: 'asc' }], filters: [],
-                    schema: '["Sheet1",3,null]',
-                },
-            });
-        };
-
-        await sort(0, 'incomplete-a');
-        await sort(1, 'retain-b');
-        await core.handle_message({
-            type: 'setTransform', sheetIndex: 0, requestId: 'upgrade-a',
-            generation: core.generation, sourceGeneration: core.source_generation,
-            intent: 'user', state: {
-                sort: [], filters: [{
-                    id: 'identity-a', colIndex: 0, operator: 'isOneOf',
-                    excludedValues: [identity], caseSensitive: false, enabled: true,
-                }], schema: '["Sheet1",3,null]',
-            },
-        });
-        await sort(2, 'admit-c');
-        await sort(1, 'reuse-b');
-
-        expect(source.resolve_calls).toBe(2);
-        expect(source.column_reads.map((read) => read.columns)).toEqual([
-            [0], [1], [0], [2],
-        ]);
-    });
-
-    it('charges filter-identity slots to the transform-column cache bound', async () => {
+    it('charges filter identities to the transform-column cache bound', async () => {
         const { panel } = make_panel();
         const source = new TrackingIdentityColumnSource(3);
         const core = new ViewerPanelCore(panel, source, {
-            // One three-row column with both values arrays exactly fills the cache.
-            maxCachedTransformCells: 6,
+            // Room for either column, not for both beside their exact identities.
+            maxCachedTransformBytes: 700,
         });
         const apply = async (
             column: number,
@@ -2331,6 +2153,93 @@ describe('ViewerPanelCore', () => {
         expect(source.column_reads.map((read) => read.columns)).toEqual([
             [0], [1], [0],
         ]);
+    });
+
+    describe('over a sheet of many rows', () => {
+        const ROWS = 3_000;
+        /** Less than the 72 bytes a row a kept column once cost at the least. */
+        const BYTES = ROWS * 60;
+        const SCHEMA = '["Sheet1",2,null]';
+        const make = () => {
+            const { panel, posted } = make_panel();
+            const source = new TrackingColumnSource(
+                ROWS, 1, 2, (_sheet, column, row) => (column === 0
+                    ? `Name ${(row * 617) % ROWS}`
+                    : String(row % 40)),
+            );
+            const core = new ViewerPanelCore(panel, source, { maxCachedTransformBytes: BYTES });
+            const send = (requestId: string, state: Partial<SheetTransformState>) => core.handle_message({
+                type: 'setTransform', sheetIndex: 0, requestId,
+                generation: core.generation, sourceGeneration: core.source_generation,
+                intent: 'user', state: { sort: [], filters: [], schema: SCHEMA, ...state },
+            });
+            const answers = () => posted
+                .filter((message) => /^transform(Installed|Refused)$/.test(message.type))
+                .map((message) => `${message.type} ${message.requestId}`);
+            return { core, source, send, answers };
+        };
+        const by = (colIndex: number, direction: 'asc' | 'desc' = 'asc') => (
+            { sort: [{ colIndex, direction }] }
+        );
+
+        it('reads each column once for a sort, its reverse, a second key and a filter', async () => {
+            const { source, send, answers } = make();
+            const more_than_9 = (value: string): FilterEntry => ({
+                id: 'f', colIndex: 1, operator: 'greaterThan', value, caseSensitive: false, enabled: true,
+            });
+            await send('sort', by(0));
+            await send('reverse', by(0, 'desc'));
+            await send('second-key', { sort: [...by(1).sort, ...by(0).sort] });
+            await send('filter', { ...by(0), filters: [more_than_9('9')] });
+            await send('changed-filter', { ...by(0), filters: [more_than_9('30')] });
+            await send('no-filter', by(0));
+            expect(answers()).toHaveLength(6);
+            expect(source.column_reads.filter(({ start }) => start === 0).map(({ columns }) => columns))
+                .toEqual([[0], [1]]);
+        });
+
+        it.each([
+            ['reverse', by(0, 'desc')],
+            ['hide', { ...by(0), hiddenRows: [4] }],
+            ['clear', {}],
+        ])('stops a sort that is reading its column for a newer %s', async (name, state) => {
+            const { source, send, answers } = make();
+            let newer: Promise<void> | undefined;
+            let reads_when_sent = 0;
+            source.on_read = () => {
+                if (source.column_reads.length !== 5) return;
+                newer = send(name, state);
+                reads_when_sent = source.column_reads.length;
+            };
+            const older = send('older', by(0));
+            await older;
+            await newer;
+            expect(answers()).toEqual([`transformInstalled ${name}`]);
+            // The older sort read no further, and none of what it read was kept.
+            const starts = source.column_reads.slice(reads_when_sent).map(({ start }) => start);
+            expect(starts).toEqual(name === 'clear'
+                ? []
+                : Array.from({ length: Math.ceil(ROWS / 128) }, (_, index) => index * 128));
+        });
+
+        it('frees the columns of a view that is cleared, and of a core that closes', async () => {
+            const { core, source, send } = make();
+            const total_of = async (action: () => unknown) => {
+                source.column_reads.length = 0;
+                await action();
+                return source.column_reads.filter(({ start }) => start === 0).length;
+            };
+            await send('sort', by(0));
+            expect(await total_of(() => send('sorted', by(0, 'desc')))).toBe(0);
+            await send('cleared', {});
+            expect(await total_of(() => send('sorted-again', by(0)))).toBe(1);
+
+            const cache = (core as unknown as { column_analysis_cache: ColumnAnalysisLruCache })
+                .column_analysis_cache;
+            expect(cache.get(0, 0)).toBeDefined();
+            core.dispose();
+            expect(cache.get(0, 0)).toBeUndefined();
+        });
     });
 
     it('keys retained transform columns by sheet as well as column', async () => {
@@ -3131,7 +3040,22 @@ describe('ViewerPanelCore', () => {
         const { panel, posted } = make_panel();
         const previous = new CloseAwareSource(2_001);
         const core = new ViewerPanelCore(panel, previous);
-        const work = core.handle_message({
+        previous.close = () => {
+            expect(core.has_transform_work).toBe(false);
+            expect(core.generation).toBe(2);
+            expect(core.source_generation).toBe(2);
+            previous.closed = true;
+        };
+        const read_rows = previous.read_rows.bind(previous);
+        previous.read_rows = (...args) => {
+            const window = read_rows(...args);
+            // Replaced while the first of many reads is being scanned.
+            if (previous.read_rows_calls === 1) {
+                adopt_source_into_core(core, panel, previous, new StubSource(5));
+            }
+            return window;
+        };
+        await core.handle_message({
             type: 'setTransform',
             sheetIndex: 0,
             requestId: 'old-source',
@@ -3144,24 +3068,6 @@ describe('ViewerPanelCore', () => {
                 schema: '["Sheet1",2,null]',
             },
         });
-        while (previous.read_rows_calls === 0) {
-            await new Promise<void>((resolve) => setImmediate(resolve));
-        }
-        expect(previous.read_rows_calls).toBe(1);
-        previous.close = () => {
-            expect(core.has_transform_work).toBe(false);
-            expect(core.generation).toBe(2);
-            expect(core.source_generation).toBe(2);
-            previous.closed = true;
-        };
-
-        adopt_source_into_core(
-            core,
-            panel,
-            previous,
-            new StubSource(5),
-        );
-        await work;
 
         expect(previous.closed).toBe(true);
         expect(previous.read_rows_calls).toBe(1);

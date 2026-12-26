@@ -414,11 +414,11 @@ describe('FileStateStore versioned state', () => {
         backing.failNextWrite();
         await expect(persistence.write_transaction('lease', (tx) => {
             tx.insert_lease('exact-lease', '/alias');
-            expect(tx.entry_is_leased_here('/alias')).toBe(true);
+            expect(tx.paths_leased_here()).toContain('/alias');
             tx.set_updated_at(1);
         })).rejects.toThrow('injected write failure');
-        await expect(persistence.read_transaction((tx) => tx.entry_is_leased_here('/alias')))
-            .resolves.toBe(false);
+        await expect(persistence.read_transaction((tx) => tx.paths_leased_here()))
+            .resolves.toEqual([]);
 
         await persistence.write_transaction('lease', (tx) => {
             tx.insert_lease('exact-lease', '/alias');
@@ -427,24 +427,22 @@ describe('FileStateStore versioned state', () => {
         backing.failNextWrite();
         await expect(persistence.write_transaction('canonicalize', (tx) => {
             tx.move_leases(['/alias'], '/canonical');
-            expect(tx.entry_is_leased_here('/alias')).toBe(false);
-            expect(tx.entry_is_leased_here('/canonical')).toBe(true);
+            expect(tx.paths_leased_here()).not.toContain('/alias');
+            expect(tx.paths_leased_here()).toContain('/canonical');
             tx.set_updated_at(3);
         })).rejects.toThrow('injected write failure');
-        await expect(persistence.read_transaction((tx) => ({
-            alias: tx.entry_is_leased_here('/alias'),
-            canonical: tx.entry_is_leased_here('/canonical'),
-        }))).resolves.toEqual({ alias: true, canonical: false });
+        await expect(persistence.read_transaction((tx) => tx.paths_leased_here()))
+            .resolves.toEqual(['/alias']);
 
         backing.failNextWrite();
         await expect(persistence.write_transaction('releaseLease', (tx) => {
             expect(tx.delete_lease('different-lease')).toBe(false);
             expect(tx.delete_lease('exact-lease')).toBe(true);
-            expect(tx.entry_is_leased_here('/alias')).toBe(false);
+            expect(tx.paths_leased_here()).not.toContain('/alias');
             tx.set_updated_at(4);
         })).rejects.toThrow('injected write failure');
-        await expect(persistence.read_transaction((tx) => tx.entry_is_leased_here('/alias')))
-            .resolves.toBe(true);
+        await expect(persistence.read_transaction((tx) => tx.paths_leased_here()))
+            .resolves.toEqual(['/alias']);
 
         await persistence.write_transaction('releaseLease', (tx) => {
             expect(tx.delete_lease('exact-lease')).toBe(true);
@@ -452,8 +450,8 @@ describe('FileStateStore versioned state', () => {
         await persistence.write_transaction('releaseLease', (tx) => {
             expect(tx.delete_lease('exact-lease')).toBe(false);
         });
-        await expect(persistence.read_transaction((tx) => tx.entry_is_leased_here('/alias')))
-            .resolves.toBe(false);
+        await expect(persistence.read_transaction((tx) => tx.paths_leased_here()))
+            .resolves.toEqual([]);
         await persistence.close();
     });
 
@@ -473,7 +471,7 @@ describe('FileStateStore versioned state', () => {
                 ...tx,
                 insert_lease(leaseId, path) {
                     tx.insert_lease(leaseId, path);
-                    expect(tx.entry_is_leased_here(path)).toBe(true);
+                    expect(tx.paths_leased_here()).toContain(path);
                     events.push({ kind, operation: 'insert', leaseId, path });
                 },
                 move_leases(sourcePaths, destinationPath) {
@@ -526,11 +524,11 @@ describe('FileStateStore versioned state', () => {
             ...base,
             read_transaction: (body) => base.read_transaction((tx) => body({
                 ...tx,
-                entry_is_leased_here: (path) => path === '/backend-owned' || tx.entry_is_leased_here(path),
+                paths_leased_here: () => ['/backend-owned', ...tx.paths_leased_here()],
             })),
             write_transaction: (kind, body) => base.write_transaction(kind, (tx) => body({
                 ...tx,
-                entry_is_leased_here: (path) => path === '/backend-owned' || tx.entry_is_leased_here(path),
+                paths_leased_here: () => ['/backend-owned', ...tx.paths_leased_here()],
             })),
         };
         const store = create_keyed_authority_store(persistence, () => 1);

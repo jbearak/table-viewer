@@ -14,7 +14,7 @@ import {
 } from './stored-cell-receipt';
 import type { StoredCellWrite } from './stored-cell';
 import type { CsvDirtyEntry, CsvSaveWorksheetOperation, PerFileState, StoredPerFileState, WorksheetPendingEdits, WorksheetTarget } from './types';
-import { xlsx_stored_cell_reader, xlsx_version_styles } from './xlsx-package';
+import { xlsx_stored_cell_reader, xlsx_version_styles, type XlsxWrittenCells } from './xlsx-package';
 
 /** Only the worker and its owning host exchange these records. */
 export interface CopyCaptureJob {
@@ -64,12 +64,16 @@ export function version_keys(
 /**
  * Read the two actual revisions where the writer ran. A move may already
  * have changed the XML seen by onCellWritten and a hyperlink can create a
- * new cell after that callback. Both sides are bounded together before the
- * worker posts its reply. The controller counts omitted cells by key.
+ * new cell after that callback, so only a worksheet the writer vouches for
+ * (`written`, its `onWrittenCells`) is read from what it saw, and only when
+ * it wrote every cell asked for. Any other is scanned in both revisions.
+ * Both sides are bounded together before the worker posts its reply. The
+ * controller counts omitted cells by key.
  */
 export function capture_written_cells(
     before: Uint8Array, after: Uint8Array, sheets: readonly WorksheetStoredCellKeys[],
     report: (index: number, cells: readonly StoredCellWrite[]) => void,
+    written?: ReadonlyMap<number, XlsxWrittenCells>,
 ): void {
     let count = 0;
     let bytes = 0;
@@ -82,8 +86,10 @@ export function capture_written_cells(
         });
         const cells: StoredCellWrite[] = [];
         try {
-            const input = xlsx_stored_cell_reader(before, sheetIndex, coordinates);
-            const output = xlsx_stored_cell_reader(after, sheetIndex, coordinates);
+            const seen = written?.get(sheetIndex);
+            const complete = seen !== undefined && coordinates.every((_, i) => seen.has(keys[i]!));
+            const input = complete ? { get: seen.before } : xlsx_stored_cell_reader(before, sheetIndex, coordinates);
+            const output = complete ? { get: seen.after } : xlsx_stored_cell_reader(after, sheetIndex, coordinates);
             for (let i = 0; i < coordinates.length; i++) {
                 const [sourceRow, sourceColumn] = coordinates[i]!;
                 const key = keys[i]!;

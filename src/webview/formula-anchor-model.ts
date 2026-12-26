@@ -53,7 +53,7 @@ import { MAX_WORKBOOK_FORMULAS } from '../spreadsheet-safety';
 import type { WorkbookCellAddress, WorkbookFormulaImpact } from '../formula-dependencies';
 import { xlsx_edit_writes_formula } from '../xlsx-cell-value';
 import type { PendingFormulaCalculationEdit } from './edit-session-registry';
-import type { SheetMeta } from '../data-source/interface';
+import type { PackedNumbers, SheetMeta } from '../data-source/interface';
 import { header_body_start } from '../worksheet-layout';
 import type { WorksheetTarget } from '../types';
 import { UNKNOWN_XLSX_FORMULA_RESULT, type FormulaReferenceIssue } from '../xlsx-formula';
@@ -454,7 +454,7 @@ export function layout_affected_formula_cells(
     if (!stored) {
         const direct = new Set(changed);
         sheets.forEach((sheet, index) => {
-            const read = (packed: readonly number[] | undefined, stride: number) => {
+            const read = (packed: PackedNumbers | undefined, stride: number) => {
                 if (!packed) return;
                 for (let i = 0; i + stride <= packed.length; i += stride) {
                     const source = packed[i + 2];
