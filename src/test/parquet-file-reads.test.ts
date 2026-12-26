@@ -74,7 +74,7 @@ function watch_reads(): typeof io.reads {
 
 const total = (reads: readonly { length: number }[]) => reads.reduce((sum, { length }) => sum + length, 0);
 
-/** The ranges the reader itself asks for, for the same rows and columns, one call for all. */
+/** The ranges the reader itself asks for, for the same rows and columns, one call for all, in the order it first does. */
 function asked_for(content: Uint8Array, columns: readonly number[], rows: readonly RowRange[]) {
     const asked: { start: number; end: number }[] = [];
     let opened = false;
@@ -89,7 +89,7 @@ function asked_for(content: Uint8Array, columns: readonly number[], rows: readon
         reader.close();
     }
     const unique = new Map(asked.map((range) => [`${range.start}-${range.end}`, range]));
-    return [...unique.values()].sort((a, b) => a.start - b.start);
+    return [...unique.values()];
 }
 
 function page_map(content: Uint8Array): ParquetPageMap | undefined {
@@ -453,6 +453,9 @@ describe('ParquetFileReads', () => {
         it('does not read a page so early that it is gone when it is used', () => {
             // The second pages of the first four are used after 24 MB of the others.
             expect(read_runs([...of(4, { page: 450 * kb, pages: 2 }), ...of(4, { page: 770 * kb, pages: 16 })], 16).bytes).toBe(1);
+            // A small page beside a large one, which leaves no room for the page after them.
+            const uneven = [[1500, 2], [300, 3], [6400, 2]].map(([page, pages]) => ({ page: page * kb, pages }));
+            expect(read_runs(uneven, 1).bytes).toBe(1);
             // A column's last page lies next to the first of the column after it.
             expect(read_runs(of(8, { page: mb, pages: 4 }), 4).bytes).toBe(1);
         });
@@ -525,6 +528,7 @@ describe('ParquetFileReads', () => {
 describe('ParquetPageMap', () => {
     it('names the bytes the reader asks for, in every file with a page index', () => {
         let columns = 0;
+        let pages_in_order = 0;
         for (const name of fs.readdirSync(FIXTURES).filter((entry) => entry.endsWith('.parquet'))) {
             const content = fs.readFileSync(path.join(FIXTURES, name));
             const map = page_map(content);
@@ -536,6 +540,8 @@ describe('ParquetPageMap', () => {
             // Some writers index only the column chunks of many pages.
             const indexed = reader.variables.flatMap((variable, i) => variable.columnKind !== null
                 && rowGroups.every(({ firstRow }) => map.ranges(i, [[firstRow, 1]]).length > 0) ? [i] : []);
+            const dictionaries = new Set(indexed.flatMap((column) => rowGroups.flatMap(({ firstRow, rows }, group) => (
+                reader.variables[column].chunks[group]?.dictionaryPageBytes ? [map.ranges(column, [[firstRow, rows]])[0].start] : []))));
             reader.close();
             columns += indexed.length;
             for (const rows of [
@@ -550,8 +556,23 @@ describe('ParquetPageMap', () => {
                     expect(asked.length - planned.length, `${name} ${column}`).toBeLessThanOrEqual(rowGroups.length);
                 }
             }
+            // And in the order of their steps, for ranges that end pages after they start too.
+            const third = Math.floor(count / 3);
+            for (const rows of [
+                [[0, count]], [[1, count - 1]], [[1, third], [2 * third, third]], [[0, 2], [5, third], [2 * third, 1]],
+            ] satisfies RowRange[][]) {
+                const planned = indexed.flatMap((column, i) => map.ranges(column, rows).map((page) => ({ ...page, i })))
+                    .sort((a, b) => a.step - b.step || a.i - b.i || a.start - b.start).map(({ start }) => start);
+                // Dictionaries are read next to the first page that uses them, before or after it.
+                const pages = new Set(indexed.flatMap((column) => map.ranges(column, [[0, count]])
+                    .filter(({ start }) => !dictionaries.has(start)).map(({ start }) => start)));
+                const asked = asked_for(content, indexed, rows).map(({ start }) => start).filter((start) => pages.has(start));
+                expect(planned.filter((start) => pages.has(start)), `${name} ${JSON.stringify(rows)}`).toEqual(asked);
+                pages_in_order += asked.length;
+            }
         }
         expect(columns).toBeGreaterThan(100);
+        expect(pages_in_order).toBeGreaterThan(1_000);
     });
 
     it('gives no ranges, and does not hang, for a damaged footer or page index', () => {

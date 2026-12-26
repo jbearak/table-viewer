@@ -15,10 +15,11 @@ const STRETCH_BYTES = 8 * 1024;
  */
 const MAX_WASTE = 1 / 8;
 /**
- * Bytes used from the first page of a read to its last, at most, when not all
- * that is expected can be kept. The other reads made meanwhile bring in as
- * many early, so this is under a quarter of `PARQUET_HELD_BYTES`: a page read
- * early is still kept when it is used.
+ * Bytes used from the first page of a read to the last, both included, at
+ * most, when not all that is expected can be kept. The other reads made
+ * meanwhile bring in as many early, and a read that does not fit at the end of
+ * the buffer leaves up to as many there, so this is under a quarter of
+ * `PARQUET_HELD_BYTES`: a page read early is still kept when it is used.
  */
 const MAX_EARLY_BYTES = 3 * 1024 * 1024;
 /** How far one read goes past what was asked for in a file that does not say where its pages are. */
@@ -26,7 +27,7 @@ const MAX_AHEAD_BYTES = 256 * 1024;
 /** Read first when a file opens: most footers and page indexes fit, as Arrow's readers assume. */
 const TAIL_BYTES = 64 * 1024;
 
-/** Columns (as the reader counts them) and rows about to be read. */
+/** Columns (as the reader counts them) and rows about to be read in one call of the reader. */
 export interface ExpectedRead {
     readonly columns: readonly number[];
     readonly rows: readonly RowRange[];
@@ -281,7 +282,7 @@ function last_before(ranges: readonly ByteRange[], offset: number): number {
 function joined(pages: readonly PlannedPage[], most_early: number): PlannedRead[] {
     const reads: PlannedRead[] = [];
     let needed = 0;
-    // When the first and the last of the read's pages are used.
+    // How much is used before the read's pages, and up to the last of them.
     let from = 0;
     let to = 0;
     for (const { start, end, used_at } of pages) {
@@ -292,16 +293,17 @@ function joined(pages: readonly PlannedPage[], most_early: number): PlannedRead[
         if (
             last !== undefined && end - last.start <= PARQUET_READ_BYTES
             && end - last.start <= (needed + more) * (1 + MAX_WASTE)
-            && Math.max(to, used_at) - Math.min(from, used_at) <= most_early
+            && Math.max(to, used_at + end - start) - Math.min(from, used_at) <= most_early
         ) {
             last.end = end;
             needed += more;
             from = Math.min(from, used_at);
-            to = Math.max(to, used_at);
+            to = Math.max(to, used_at + end - start);
         } else {
             reads.push({ start: Math.max(start, last?.end ?? start), end });
             needed = more;
-            from = to = used_at;
+            from = used_at;
+            to = used_at + end - start;
         }
     }
     return reads;

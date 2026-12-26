@@ -16,9 +16,10 @@ export interface ByteRange {
 /** A page, or a chunk's dictionary. */
 export interface PageRange extends ByteRange {
     /**
-     * When the reader first uses it: the reader takes one row group after
-     * another, in each one range of rows after another, and for each of those
-     * all of one column after another.
+     * When the reader first uses it. In one call it takes one range of rows
+     * after another. For each it first goes to the page the range starts in, in
+     * every column, unless it starts with the page. Then it reads the rest,
+     * one column after another.
      */
     readonly step: number;
 }
@@ -341,7 +342,7 @@ export class ParquetPageMap {
     ranges(column: number, rows: readonly RowRange[]): PageRange[] {
         const ranges: PageRange[] = [];
         let r = 0;
-        for (const [g, group] of this.groups.entries()) {
+        for (const group of this.groups) {
             while (r < rows.length && rows[r][0] + rows[r][1] <= group.first_row) r++;
             if (r === rows.length) break;
             if (rows[r][0] >= group.end_row) continue;
@@ -354,13 +355,14 @@ export class ParquetPageMap {
                 const page_end = p + 1 < pages.rows.length ? group.first_row + pages.rows[p + 1] : group.end_row;
                 while (k < rows.length && rows[k][0] + rows[k][1] <= page_start) k++;
                 if (k === rows.length || rows[k][0] >= page_end) continue;
+                const step = 2 * k + (rows[k][0] > page_start ? 0 : 1);
                 if (
                     ranges.length === first && chunk.start > 0 && chunk.start < pages.starts[0]
                     && (p === 0 || chunk.all_dictionary)
                 ) {
-                    ranges.push({ start: chunk.start, end: pages.starts[0], step: g + k });
+                    ranges.push({ start: chunk.start, end: pages.starts[0], step });
                 }
-                ranges.push({ start: pages.starts[p], end: pages.ends[p], step: g + k });
+                ranges.push({ start: pages.starts[p], end: pages.ends[p], step });
             }
         }
         return ranges;

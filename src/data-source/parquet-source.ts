@@ -923,7 +923,7 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         return false;
     }
 
-    /** Tell `reads` which rows of which columns are read next. */
+    /** Tell `reads` which rows of which columns are read next, a call of the reader after another. */
     private expect_reads(...reads: { columns: readonly number[]; start: number; count: number }[]): void {
         this.reads?.expect(reads.map(({ columns, start, count }) => ({
             columns: columns.map((column) => this.plans[column].reader_index),
@@ -987,8 +987,8 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
             for (const column of plan.alone) block.alone.add(column);
         }
         this.expect_reads(
-            { columns: batches.flat(), start: block.start, count: block.count },
-            { columns: columns.filter((column) => block.alone.has(column)), start, count },
+            ...batches.map((batch) => ({ columns: batch, start: block.start, count: block.count })),
+            ...columns.filter((column) => block.alone.has(column)).map((column) => ({ columns: [column], start, count })),
         );
         for (const batch of batches) {
             let decoded: TableColumn[];
@@ -1034,7 +1034,7 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
     ): void {
         const position = new Map(columns.map((column, k) => [column, k]));
         const plan = this.plan_reads(columns, start, start + count, budget, false);
-        this.expect_reads({ columns, start, count });
+        this.expect_reads(...[...plan.batches, ...plan.alone.map((column) => [column])].map((read) => ({ columns: read, start, count })));
         for (const batch of plan.batches) {
             this.decode_batch(batch, start, count, (j, decoded, at, n) => {
                 sink(position.get(batch[j])!, decoded, 0, at, n);
