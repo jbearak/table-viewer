@@ -35126,6 +35126,15 @@ describe('the first rows of an .xlsx, shown while the rest is read', () => {
         expect(grid_shell_mock.copy_sheet).not.toHaveBeenCalled();
     });
 
+    it('copies no worksheet asked for before the whole is opened anew', async () => {
+        await show_first_rows();
+        grid_shell_mock.copy_sheet.mockClear();
+        await choose_on_tab('Other', 'Copy sheet');
+        await dispatch_host_message(initial_snapshot_message(meta, { capabilities: caps }));
+        await click_sheet_tab('Other');
+        expect(grid_shell_mock.copy_sheet).not.toHaveBeenCalled();
+    });
+
     it('copies no worksheet left before it was here', async () => {
         await show_first_rows();
         grid_shell_mock.copy_sheet.mockClear();

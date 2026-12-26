@@ -10222,10 +10222,13 @@ export function attach_viewer(
      * Whether `next` is the whole of the workbook whose first rows are shown,
      * with those rows, and the header taken from them, as they are on screen.
      */
-    function completes_first_rows(candidate: SourceCandidate, next: DataSource): boolean {
+    function completes_first_rows(candidate: SourceCandidate, next: DataSource, state: PerFileState): boolean {
         if (
             first_rows === undefined
             || source_observation !== undefined
+            // Edits another window left meanwhile: this one may take them up,
+            // which starts it over, and what it asked for before is then void.
+            || has_any_pending_edits(state.pendingEdits)
             || candidate.observation.digest !== first_rows.adoption.authority.physicalDigest
             || !candidates_keeping_first_rows.has(candidate)
         ) return false;
@@ -10973,7 +10976,12 @@ export function attach_viewer(
                 panel,
                 undefined,
                 next,
-                { ...core_options(), completesFirstRows: completes_first_rows(candidate, next) },
+                {
+                    ...core_options(),
+                    completesFirstRows: completes_first_rows(
+                        candidate, next, (projected_state ?? committed.receipt.stateSnapshot).state as PerFileState,
+                    ),
+                },
                 (installed) => {
                     installed.begin_receiver_epoch(session.current_receiver_epoch);
                     const material = installed.snapshot_material();

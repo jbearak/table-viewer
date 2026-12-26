@@ -551,6 +551,9 @@ describe('an .xlsx whose first rows are shown while it parses', () => {
 
     it('opens the workbook anew with the edits another window left meanwhile', async () => {
         const viewer = await previewed();
+        const [first] = viewer.snapshots();
+        // Held for the whole workbook; the window forgets it when that opens anew.
+        const sorting = sort(viewer, 'sort', 0);
         const other = attach({ bytes: long_workbook(), store: viewer.store });
         await other.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
         await other.applied();
@@ -566,6 +569,12 @@ describe('an .xlsx whose first rows are shown while it parses', () => {
         expect(opened.presentation).toBe('initial');
         expect(opened.capabilities.csvEditSessionId).toBeDefined();
         expect(JSON.stringify(opened.state.pendingEdits)).toContain('typed');
+        expect(opened.sourceGeneration).toBeGreaterThan(first!.sourceGeneration);
+        await sorting;
+        await idle();
+        expect(viewer.stored().transforms ?? []).toEqual([]);
+        await viewer.send({ type: 'requestRows', sheetIndex: 0, generation: opened.generation, startRow: 500, count: 100, requestId: 'more' });
+        expect(rows(viewer, 'more')).toBeDefined();
     });
 
     it('stores nothing until the workbook is here, which takes their place without moving a row', async () => {

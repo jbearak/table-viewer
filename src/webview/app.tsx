@@ -5917,7 +5917,7 @@ export function App(): React.JSX.Element {
                             )
                             : undefined;
                     // One asked for on a sheet still loading was for the sheet that was there.
-                    if (sheets_moved) set_pending_sheet_action(null);
+                    if (sheets_moved || snapshot.presentation === 'initial') set_pending_sheet_action(null);
                     // The rest of a workbook follows its first rows. The host
                     // stores nothing for those, so the layout chosen on them is
                     // only here, and is sent again below. What was not chosen
