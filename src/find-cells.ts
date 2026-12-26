@@ -47,6 +47,11 @@ const ON_DEMAND_READ_ROWS = 256;
 const SORTED_ORDER_SHARE = 1 / 128;
 /** Rows of it read together then: each costs a read of its own, about 0.5 ms. */
 const SCATTERED_READ_ROWS = 16;
+/**
+ * In the file's order, where a view shows one row in this many or fewer, only
+ * those rows are read. Of heavy rows, only those shown are always read.
+ */
+const SPARSE_ROWS = 8;
 /** An answer is posted once it holds this much; the window asks for the rest. */
 const MAX_FOUND_CELLS = 4_096;
 const MAX_FOUND_BYTES = 4 * 1024 * 1024;
@@ -103,7 +108,7 @@ class CellSearch {
     private bytes = 0;
     private skipped = false;
     /** When the first cell of the answer was found, or `inParts` the search began. */
-    private held_since = performance.now();
+    private held_since = 0;
     private slice_began = performance.now();
 
     constructor(
@@ -124,6 +129,7 @@ class CellSearch {
 
     async run(): Promise<FindCellsAnswer> {
         const { direction, from, to, pageRows } = this.request;
+        this.held_since = performance.now();
         const { on_demand } = this;
         const max_read_rows = on_demand ? this.on_demand_rows : MAX_READ_ROWS;
         // A grid page or less, and no fewer rows later on: a read that is slow
@@ -135,9 +141,11 @@ class CellSearch {
         let read_rows = least_read_rows;
         // The host answers a changed cell in the order it is shown, so a sheet
         // with one is read in that order. These sources are read-only.
+        const shown_rows = Math.abs(to.row - from.row) + 1;
         let left_in_shown_order = !on_demand || this.indices === undefined || this.request.changed.length > 0
             ? Infinity
-            : is_ascending(this.indices) ? 0 : Math.ceil(this.sheet.rowCount * SORTED_ORDER_SHARE);
+            : is_ascending(this.indices) ? 0
+                : Math.ceil(Math.min(this.sheet.rowCount, shown_rows * SPARSE_ROWS) * SORTED_ORDER_SHARE);
         this.assert_file_unchanged();
         for (const run of runs_between(this.request.rowRuns, from.row, to.row, direction)) {
             // The run's last display row in walking order, and the next one.
@@ -236,7 +244,7 @@ class CellSearch {
      * page of the grid that leaves empty is known only in the shown order.
      */
     private async in_file_order(from_row: number): Promise<FindCellsAnswer | undefined> {
-        const { rowRuns, columns, direction, formatted, to } = this.request;
+        const { rowRuns, columns, direction, formatted, pageRows, to } = this.request;
         const grid_rows = new Int32Array(this.sheet.rowCount).fill(-1);
         for (const run of runs_between(rowRuns, from_row, to.row, direction)) {
             for (let i = 0; i < run.count; i += 1) grid_rows[this.indices![run.display + i]] = run.grid + i;
@@ -245,32 +253,55 @@ class CellSearch {
         const comes_first = (grid_row: number) => (
             grid_row !== -1 && (best === undefined || (best.position.row - grid_row) * direction > 0)
         );
+        const test = (rows: readonly ReadRow[], grid_row_at: (index: number) => number) => rows.forEach((row, index) => {
+            const grid_row = grid_row_at(index);
+            if (!comes_first(grid_row)) return;
+            if (row.withheld !== undefined) this.skipped = true;
+            const [first, last] = this.columns_of(grid_row);
+            for (let column = first; (last - column) * direction >= 0; column += direction) {
+                const cell = row.cells[columns[column]] ?? null;
+                if (!this.matches(persisted_displayed_text(cell, formatted))) continue;
+                best = { position: { row: grid_row, column }, row, cell };
+                return;
+            }
+        });
         const window_rows = this.on_demand_rows;
         const windows = Math.ceil(grid_rows.length / window_rows);
-        for (let i = 0; i < windows; i += 1) {
-            const start = (direction === 1 ? i : windows - 1 - i) * window_rows;
-            const shown = grid_rows.subarray(start, start + window_rows);
-            if (!shown.some(comes_first)) continue;
-            let rows: ReadRow[];
-            try {
-                rows = this.rows.read_projected(start, shown.length);
-            } catch (error) {
-                if (is_source_file_changed(error)) throw error;
-                return undefined;
-            }
-            rows.forEach((row, offset) => {
-                const grid_row = shown[offset];
-                if (!comes_first(grid_row)) return;
-                if (row.withheld !== undefined) this.skipped = true;
-                const [first, last] = this.columns_of(grid_row);
-                for (let column = first; (last - column) * direction >= 0; column += direction) {
-                    const cell = row.cells[columns[column]] ?? null;
-                    if (!this.matches(persisted_displayed_text(cell, formatted))) continue;
-                    best = { position: { row: grid_row, column }, row, cell };
-                    return;
+        const ascending = is_ascending(this.indices!);
+        const sparse_rows = pageRows < GRID_PAGE_ROWS ? 1 : SPARSE_ROWS;
+        // Rows of sparse windows, read together: a page of the grid or more,
+        // because some files take as long to read one row as to read that many.
+        let few: number[] = [];
+        let few_together = Math.min(pageRows, window_rows);
+        const read_few = () => {
+            const wanted = few.filter((row) => comes_first(grid_rows[row])).sort((left, right) => left - right);
+            few = [];
+            if (wanted.length === 0) return;
+            const began = performance.now();
+            test(this.rows.read_projected_rows(wanted), (index) => grid_rows[wanted[index]]);
+            if (performance.now() - began < READ_MS / 2) few_together = Math.min(window_rows, few_together * 2);
+        };
+        try {
+            for (let i = 0; i < windows; i += 1) {
+                const start = (direction === 1 ? i : windows - 1 - i) * window_rows;
+                const shown = grid_rows.subarray(start, start + window_rows);
+                const wanted: number[] = [];
+                shown.forEach((grid_row, offset) => { if (comes_first(grid_row)) wanted.push(start + offset); });
+                if (wanted.length * sparse_rows <= shown.length) {
+                    if (few.length + wanted.length > window_rows) read_few();
+                    few.push(...wanted);
+                    if (few.length >= few_together) read_few();
+                } else {
+                    test(this.rows.read_projected(start, shown.length), (offset) => shown[offset]);
                 }
-            });
-            await this.pause();
+                if (this.slice_over()) await this.pause();
+                // The file has its rows in the order shown: only those put off can still come first.
+                if (best !== undefined && ascending) break;
+            }
+            read_few();
+        } catch (error) {
+            if (is_source_file_changed(error) || error instanceof SearchCancelled) throw error;
+            return undefined;
         }
         if (best === undefined) return this.answer(to);
         this.found(best.position, best.row, best.cell);
@@ -402,10 +433,7 @@ class RowReader {
         const span = Math.abs(display_rows[count - 1] - display_rows[0]) + 1;
         if (span !== count) {
             // Rows left after a text screen, whose source reads any row.
-            const projected = display_rows.map((row) => indices?.[row] ?? row);
-            const source_rows = read_source_row_indices(source, sheetIndex, projected);
-            return read_source_rows_indexed(source, sheetIndex, projected).rows
-                .map((cells, i) => this.as_sent(cells, source_rows[i]));
+            return this.indexed(display_rows.map((row) => indices?.[row] ?? row));
         }
         let rows: ReadRow[];
         try {
@@ -421,6 +449,20 @@ class RowReader {
     read_projected(first: number, count: number): ReadRow[] {
         this.memo.clear();
         return this.window(first, count, undefined);
+    }
+
+    /** Any rows, by where the source's own order has them. */
+    read_projected_rows(projected: readonly number[]): ReadRow[] {
+        this.memo.clear();
+        return this.indexed(projected);
+    }
+
+    private indexed(projected: readonly number[]): ReadRow[] {
+        const { source } = this;
+        const { sheetIndex } = this.request;
+        const source_rows = read_source_row_indices(source, sheetIndex, projected);
+        return read_source_rows_indexed(source, sheetIndex, projected).rows
+            .map((cells, i) => this.as_sent(cells, source_rows[i]));
     }
 
     private window(first: number, count: number, indices: Uint32Array | undefined): ReadRow[] {

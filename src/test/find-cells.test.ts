@@ -432,12 +432,14 @@ describe('find_cells', () => {
             });
             // Row 200 is shown after row 100, and both ways the answer ends in the first run.
             const rowRuns = [0, 0, 101, 101, 200, 1, 102, 101, 99, 201, 201, 99];
-            for (const [from, to, reached] of [[0, 299, 100], [100, 0, 0]] as const) {
+            for (const [from, to, changed, found, reached] of [
+                [0, 299, 50, 50, 100], [100, 0, 50, 50, 0], [200, 0, 150, 151, 102],
+            ] as const) {
                 const direction = from < to ? 1 : -1;
                 expect(await search(source, {
-                    rowRuns, direction, changed: [0, 50, 50],
+                    rowRuns, direction, changed: [0, changed, changed],
                     from: { row: from, column: 0 }, to: { row: to, column: 0 },
-                })).toMatchObject({ cells: [{ row: 50 }], reached: { row: reached } });
+                })).toMatchObject({ cells: [{ row: found }], reached: { row: reached } });
             }
         } finally {
             clock.mockRestore();
@@ -532,12 +534,16 @@ describe('find_cells', () => {
 
         it('finds the match that comes first as shown, from any cell, either way', async () => {
             const random = random_from(11);
-            const order = shuffled();
             const matching = new Set(Array.from({ length: 25 }, () => random.below(rows)));
-            const matched_rows = [...order.keys()].filter((row) => matching.has(order[row]));
             const { source } = sheet(matching);
-            const last = order.length - 1;
-            for (let round = 0; round < 60; round += 1) {
+            // Most rows shown, few, and few in parts of the file; and a filter alone.
+            const kept = (row: number) => matching.has(row) || (row >> 12) % 3 === 0 || row % 97 === 0;
+            const orders = [shuffled(), shuffled().filter((row) => matching.has(row) || row % 97 === 0), shuffled().filter(kept)];
+            orders.push(orders[2].slice().sort());
+            for (let round = 0; round < 120; round += 1) {
+                const order = orders[round % orders.length];
+                const matched_rows = [...order.keys()].filter((row) => matching.has(order[row]));
+                const last = order.length - 1;
                 const direction = random.pick([1, -1] as const);
                 const from = { row: random.below(order.length), column: random.below(3) };
                 const to = direction === 1 ? { row: last, column: 2 } : { row: 0, column: 0 };
@@ -567,11 +573,47 @@ describe('find_cells', () => {
             }
         });
 
-        it('reads heavy rows a page at a time, and no page without one shown', async () => {
-            const { source, read_rows } = sheet(new Set());
-            const kept = Uint32Array.of(6, 7, 300, 20_001);
+        it('reads heavy rows a page at a time, and only those shown', async () => {
+            const { source, read_rows, read_rows_indexed } = sheet(new Set());
+            const kept = Uint32Array.of(6, 7, 300, 20_001, 20_002, 20_003, 30_000);
             await search(source, { rowRuns: [0, 0, kept.length], pageRows: 4, to: { row: kept.length - 1, column: 2 } }, kept);
-            expect(read_rows.mock.calls.map(([, start, count]) => [start, count])).toEqual([[4, 4], [300, 4], [20_000, 4]]);
+            expect(read_rows_indexed.mock.calls.map(([, wanted]) => Array.from(wanted)))
+                .toEqual([[6, 7, 300], [20_001, 20_002, 20_003, 30_000]]);
+            expect(read_rows).not.toHaveBeenCalled();
+        });
+
+        it('reads only the rows shown, many together, when a filter leaves few', async () => {
+            const kept = Uint32Array.from({ length: rows / 100 }, (_, row) => row * 100);
+            for (const order of [kept, kept.slice().reverse()]) {
+                const none = sheet(new Set());
+                await search(none.source, { rowRuns: [0, 0, order.length], to: { row: order.length - 1, column: 2 } }, order);
+                expect(alone(none)).toBe(kept.length);
+                const reads = none.read_rows_indexed.mock.calls.map(([, wanted]) => Array.from(wanted));
+                expect(reads.length).toBeLessThan(7);
+                // The rest is read in the file's order after few in the order shown, which can be slow.
+                expect(reads.filter((wanted) => wanted[0] > wanted.at(-1)!).flat().length).toBeLessThan(50);
+                expect(none.read_rows).not.toHaveBeenCalled();
+            }
+        });
+
+        it('lets other work in while it passes by rows that cannot come first', async () => {
+            const order = shuffled();
+            // Past the rows read as shown, but near the start of the file.
+            const early = order.slice(400, 2_000).indexOf(Math.min(...order.slice(400, 2_000))) + 400;
+            const { source, read_rows_indexed } = sheet(new Set([order[early]]));
+            let now = 0;
+            const clock = vi.spyOn(performance, 'now').mockImplementation(() => now += 0.01);
+            try {
+                let turns = 0;
+                expect(await find_cells(source, order, request_of(source, {
+                    rowRuns: [0, 0, order.length], pageRows: 1, to: { row: order.length - 1, column: 2 },
+                }), () => { turns += 1; return false; })).toMatchObject({ reached: { row: early } });
+                // The clock is looked at for each of 40,000 pages of one row, few of them read.
+                expect(read_rows_indexed.mock.calls.length).toBeLessThan(3_000);
+                expect(turns).toBeGreaterThan(40);
+            } finally {
+                clock.mockRestore();
+            }
         });
 
         it('goes back to the shown order when the file has a part it cannot read', async () => {
