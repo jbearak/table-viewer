@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { writeDtaFile } from '@jbearak/dta-parser/node';
 import { describe, expect, it, vi } from 'vitest';
 import { DtaDataSource } from '../data-source/dta-source';
 import {
@@ -226,5 +227,78 @@ describe('opening something that is not a regular file', () => {
         } finally {
             fs.rmSync(dir, { recursive: true, force: true });
         }
+    });
+});
+
+describe('.dta tables too wide to keep a whole window of', () => {
+    /** Rows `spy_decodes` saw read, as [start, count]. */
+    function spy_decodes(source: FileDtaDataSource): [number, number][] {
+        const reads: [number, number][] = [];
+        const decoder = source as unknown as {
+            decode(columns: readonly number[], start: number, count: number): unknown[];
+        };
+        const original = decoder.decode;
+        vi.spyOn(decoder, 'decode').mockImplementation(function (columns, start, count) {
+            reads.push([start, count]);
+            return original.call(source, columns, start, count);
+        });
+        return reads;
+    }
+
+    async function with_table(
+        rows: number,
+        columns: number,
+        run: (source: FileDtaDataSource, reads: [number, number][]) => void,
+    ): Promise<void> {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-dta-wide-'));
+        const file = path.join(directory, 'wide.dta');
+        writeDtaFile(file, {
+            variables: Array.from({ length: columns }, (_, c) => c % 3 === 0
+                ? { name: `s${c}`, type: 'str12', values: Array.from({ length: rows }, (_, r) => `${r}:${c}`) }
+                : {
+                    name: `n${c}`, type: 'double', format: '%9.2f', valueLabels: c % 3 === 1 ? 'sevens' : undefined,
+                    values: Float64Array.from({ length: rows }, (_, r) => (r * 7 + c) % 50),
+                }),
+            valueLabels: { sevens: new Map([[7, 'seven'], [14, 'fourteen']]) },
+        });
+        const source = await FileDtaDataSource.open(file);
+        try {
+            run(source, spy_decodes(source));
+        } finally {
+            source.close();
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    }
+
+    it('decodes the rows each page asks for, not the 256 around them', async () => {
+        await with_table(600, 300, (source, reads) => {
+            const pages: unknown[][] = [];
+            // Pages crossing the 256-row windows' edges, and the short last one.
+            for (let start = 0; start < 600; start += 40) pages.push(...source.read_rows(0, start, 40).rows);
+            expect(reads.reduce((rows, [, count]) => rows + count, 0)).toBe(600);
+            expect(reads.every(([start, count]) => Math.floor(start / 256) === Math.floor((start + count - 1) / 256)))
+                .toBe(true);
+            reads.length = 0;
+            // Narrow projections still decode whole windows, and show the same cells.
+            const [left, right] = [0, 150].map((from) =>
+                source.read_columns(0, 0, 600, Array.from({ length: 150 }, (_, k) => from + k)).rows);
+            expect(reads).toEqual([[0, 256], [256, 256], [512, 88], [0, 256], [256, 256], [512, 88]]);
+            expect(pages).toEqual(left.map((row, r) => [...row, ...right[r]]));
+        });
+    });
+
+    it('keeps the page it decoded for the same rows asked for again', async () => {
+        await with_table(300, 300, (source, reads) => {
+            const first = source.read_rows(0, 100, 50).rows;
+            expect(source.read_rows(0, 100, 50).rows).toEqual(first);
+            expect(reads).toEqual([[100, 50]]);
+        });
+    });
+
+    it('still decodes a window once for all its pages when it can keep it', async () => {
+        await with_table(300, 256, (source, reads) => {
+            for (let start = 0; start < 300; start += 50) source.read_rows(0, start, 50);
+            expect(reads).toEqual([[0, 256], [256, 44]]);
+        });
     });
 });
