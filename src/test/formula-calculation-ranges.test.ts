@@ -320,6 +320,22 @@ describe('long chains of formulas', () => {
         expect(results).toEqual(others.map(() => '6'));
     });
 
+    it('keeps the error a loop showed before the budget ran out', () => {
+        // The chain enters the loop at B2, where B1 closes it. Without the chain it would be entered at B1.
+        const rows = Array.from({ length: 3_000 }, (_, index): Cell[] => [
+            index < 127 ? `=A${index + 2}+1` : index === 127 ? '=B2+1' : null,
+            ['=B2', '=D1+B1', '=SUM(C1:C3000)'][index] ?? null, 1, index === 0 ? '=#REF!' : null,
+        ]);
+        const steps = calculate_workbook_formula_steps(workbook(rows).source, {
+            edits: [], targets: [target(0, 0), target(0, 1), target(1, 1), target(2, 1)],
+        }, 2_500);
+        let step = steps.next();
+        while (!step.done) step = steps.next();
+        expect(step.value.map(({ row, column, error }) => [row, column, error])).toEqual([
+            [0, 0, 'invalid reference'], [0, 1, 'cycle'], [1, 1, 'invalid reference'],
+        ]);
+    });
+
     it('calculates a chain through parentheses, which take stack too', () => {
         const rows = chain(3_000).map(([formula]) => [`=${'('.repeat(20)}${String(formula).slice(1)}${')'.repeat(20)}`]);
         const results = calculate_workbook_formulas(workbook(rows).source, { edits: [], targets: [target(0, 0)] });

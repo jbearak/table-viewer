@@ -1465,7 +1465,9 @@ export function* calculate_workbook_formula_steps(
             resume_at = undefined;
             try {
                 const calculated = yield* evaluate_target(target);
-                results[index] = calculated.kind === 'number'
+                // The first pass's stands: the error of a cell in a loop depends
+                // on where the loop was entered, and only that pass kept the order.
+                results[index] ??= calculated.kind === 'number'
                     ? { ...target, value: result_text(calculated.value) }
                     : { ...target, error: calculated.kind === 'unknown'
                         ? calculated.error
