@@ -734,14 +734,15 @@ export function* calculate_workbook_formula_steps(
     let held_cells = 0;
     /**
      * What happens to formulas nested past `MAX_NESTING_PER_STACK`: they go on
-     * a stack of their own, their target is put off, or they recurse until the
-     * native stack is full.
+     * a stack of their own, they recurse until the native stack is full, or
+     * their target is skipped.
      */
-    let nested_deep: 'stack' | 'put off' | 'recurse' = 'stack';
+    let nested_deep: 'stack' | 'recurse' | 'skip' = 'stack';
     /** Whether any formula has needed a stack of its own. */
     let outgrew_stack = false;
-    /** Targets put off, and the formulas on the way to where one of them was too deep. */
-    const put_off: number[] = [];
+    /** The formulas that read one still being evaluated. */
+    const closed_loops = new Set<string>();
+    /** The formulas on the way to where a skipped target was too deep. */
     const leads_deep = new Set<string>();
     /**
      * Set while a formula starts on a new stack, or a dropped one runs again:
@@ -1304,13 +1305,16 @@ export function* calculate_workbook_formula_steps(
     evaluate_cell = function* (address, supplied): CalculationSteps<Scalar> {
         if (!valid_address(address)) return PARSE_ERROR;
         const key = address_key(address);
-        if (nested_deep === 'put off' && leads_deep.has(key)) throw NESTED_TOO_DEEP;
         const cached = memo.get(key);
         if (cached) {
             if (key === resume_at) resume_at = undefined;
             return cached;
         }
-        if (visiting.has(key)) return CYCLE;
+        if (visiting.has(key)) {
+            closed_loops.add(address_key(unfinished[unfinished.length - 1]));
+            return CYCLE;
+        }
+        if (leads_deep.has(key)) throw NESTED_TOO_DEEP;
         const overflowed = waited_for.get(key);
         const tried_as = overflowed && address_key(overflowed);
         // Tried again before the formulas between: they can be many, and it can
@@ -1369,9 +1373,8 @@ export function* calculate_workbook_formula_steps(
         if (evaluates_formula) {
             if (key === resume_at) resume_at = undefined;
             if (nesting >= MAX_NESTING_PER_STACK && nested_deep !== 'recurse') {
-                if (nested_deep === 'put off') throw NESTED_TOO_DEEP;
+                if (nested_deep === 'skip') throw NESTED_TOO_DEEP;
                 outgrew_stack = true;
-                for (const waiting of unfinished.slice(-MAX_NESTING_PER_STACK)) leads_deep.add(address_key(waiting));
                 yield address;
                 return memo.get(key)!;
             }
@@ -1459,31 +1462,27 @@ export function* calculate_workbook_formula_steps(
     };
 
     const results: (FormulaCalculationResult | undefined)[] = request.targets.map(() => undefined);
-    const keep_result = (index: number, calculated: Scalar): void => {
+    /** Gives a target its result, unless it has one. */
+    const settle = (index: number, calculated: Scalar): void => {
         const target = request.targets[index];
-        results[index] = calculated.kind === 'number'
+        results[index] ??= calculated.kind === 'number'
             ? { ...target, value: result_text(calculated.value) }
             : { ...target, error: calculated.kind === 'unknown'
                 ? calculated.error
                 : 'numeric error' };
     };
     /** Returns whether the budgets lasted. */
-    const calculate_targets = function* (indexes: Iterable<number>): Generator<void, boolean, void> {
-        for (const index of indexes) {
-            if (results[index] !== undefined) continue;
+    const calculate_targets = function* (): Generator<void, boolean, void> {
+        for (let index = 0; index < request.targets.length; index += 1) {
             resume_at = undefined;
             try {
-                keep_result(index, yield* evaluate_target(request.targets[index]));
+                settle(index, yield* evaluate_target(request.targets[index]));
             } catch (error) {
-                const too_deep = error === NESTED_TOO_DEEP || is_stack_overflow(error);
-                if (too_deep && nested_deep === 'put off') {
-                    put_off.push(index);
-                    for (const key of visiting) leads_deep.add(key);
-                }
+                if (error === NESTED_TOO_DEEP) for (const key of visiting) leads_deep.add(key);
                 visiting.clear();
                 unfinished.length = 0;
                 if (error === CALCULATION_WORK_EXHAUSTED) return false;
-                if (!too_deep) throw error;
+                if (error !== NESTED_TOO_DEEP && !is_stack_overflow(error)) throw error;
                 // Overflowed the native stack, in one formula's parentheses or
                 // in a chain on a single stack: this target gets no result, so
                 // Save leaves its cache for Excel to recalculate, and the rest
@@ -1495,36 +1494,30 @@ export function* calculate_workbook_formula_steps(
     };
 
     const outputs_remaining = output_budget.remaining;
-    const finished = yield* calculate_targets(request.targets.keys());
-    if (!finished && outgrew_stack) {
+    if (!(yield* calculate_targets()) && outgrew_stack) {
+        // What is finished is kept, also of targets that come later.
+        for (const [index, target] of request.targets.entries()) {
+            const calculated = memo.get(address_key(target));
+            if (calculated) settle(index, calculated);
+        }
         // Formulas this deep can use up a budget that would have lasted for the
         // other targets had they overflowed the native stack and been skipped.
-        // So the others are calculated again without them, and then the deep
-        // ones by themselves on a single stack, which skips the deepest. Each
-        // time has the whole budget: a save takes at most three times its own.
-        // What is finished stays: the error of a cell in a loop depends on
-        // where the loop was entered, and only the first pass kept the order.
-        // Reading it costs nothing now. A formula that needed another stack for
-        // it is still put off, or it could use up this budget as well.
-        const restore_budgets = (): void => {
+        // So all is calculated again the way plain recursion would. How deep
+        // the native stack goes varies, so if that runs out as well, then once
+        // more without the deep ones. Each time has the whole budget: a save
+        // takes at most three times its own.
+        for (nested_deep of ['recurse', 'skip'] as const) {
             output_budget.remaining = outputs_remaining;
             work_remaining = max_work;
-        };
-        request.targets.forEach((target, index) => {
-            const finished_value = memo.get(address_key(target));
-            if (finished_value !== undefined && results[index] === undefined) keep_result(index, finished_value);
-        });
-        restore_budgets();
-        waited_for.clear();
-        range_memo = new FormulaRangeMemo();
-        nested_deep = 'put off';
-        yield* calculate_targets(request.targets.keys());
-        const outputs_charged = outputs_remaining - output_budget.remaining;
-        restore_budgets();
-        nested_deep = 'recurse';
-        leads_deep.clear();
-        yield* calculate_targets(put_off);
-        output_budget.remaining -= outputs_charged;
+            // Which error a loop shows depends on where it was entered, so it
+            // stays closed where it was: every formula shows the same as before.
+            const closed = [...closed_loops].map((key) => [key, memo.get(key)] as const);
+            memo.clear();
+            for (const [key, value] of closed) if (value) memo.set(key, value);
+            waited_for.clear();
+            range_memo = new FormulaRangeMemo();
+            if (yield* calculate_targets()) break;
+        }
     }
     return results.filter((result) => result !== undefined);
 }

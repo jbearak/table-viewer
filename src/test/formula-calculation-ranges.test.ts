@@ -323,33 +323,33 @@ describe('long chains of formulas', () => {
     it('keeps the error a loop showed before the budget ran out', () => {
         // The chain enters the loop at B2, where B1 closes it. Without the chain it would be entered at B1.
         const rows = Array.from({ length: 3_000 }, (_, index): Cell[] => [
-            index < 127 ? `=A${index + 2}+1` : index === 127 ? '=B2+1' : null,
+            index < 299 ? `=A${index + 2}+1` : index === 299 ? '=B2+1' : null,
             ['=B2', '=D1+B1', '=B1', '=SUM(C1:C2400)', '=B1', '=SUM(C1:C3000)'][index] ?? null, 1, index === 0 ? '=#REF!' : null,
         ]);
         const steps = calculate_workbook_formula_steps(workbook(rows).source, {
             edits: [], targets: [target(0, 0), ...Array.from({ length: 6 }, (_, row) => target(row, 1))],
-        }, 2_500);
+        }, 4_000);
         let step = steps.next();
         while (!step.done) step = steps.next();
-        // It ran out at the first sum, and in the second pass, without the chain, at the second one.
+        // It ran out at the first sum, and in the last pass, without the chain, at the second one.
         expect(step.value.map(({ row, column, value, error }) => [row, column, value ?? error])).toEqual([
             [0, 0, 'invalid reference'], [0, 1, 'cycle'], [1, 1, 'invalid reference'], [2, 1, 'cycle'], [3, 1, '2400'], [4, 1, 'cycle'],
         ]);
     });
 
-    it.each([['fits', 2_300], ['is too much', 2_700]])('keeps the other results when a deep formula uses up the budget, and alone %s', (alone, cells) => {
-        // The total reads a chain of 300 and then more cells than are left of the budget.
-        const rows = Array.from({ length: cells }, (_, index): Cell[] => [
-            index < 300 ? `=A${index + 2}+1` : null, index === 0 ? `=A1+SUM(C1:C${cells})` : index <= 200 ? '=C1*2' : null, 1,
+    it.each([
+        ['fits the native stack', 300, 200, 9_000, 10_000, 30],
+        ['overflows it', 20_000, 1, 20_000, 200_000, 300],
+    ])('keeps the other results when a deep formula uses up the budget and its chain %s', (_, length, chain_targets, summed, budget, others_deep) => {
+        const others = Array.from({ length: 200 }, (_, index) => target(index + 1, 1));
+        const rows = Array.from({ length: Math.max(length, summed) }, (_, index): Cell[] => [
+            index < length ? `=A${index + 2}+1` : null,
+            index === 0 ? `=A1+SUM(C1:C${summed})` : index <= others.length ? `=A${length - others_deep + 1}` : null, 1,
         ]);
-        const steps = calculate_workbook_formula_steps(workbook(rows).source, {
-            edits: [], targets: [...Array.from({ length: 201 }, (_, row) => target(row, 1)), ...Array.from({ length: 300 }, (_, row) => target(row, 0))],
-        }, 2_600);
-        let step = steps.next();
-        while (!step.done) step = steps.next();
-        const values = (column: number) => step.value!.filter((result) => result.column === column).map(({ value }) => value);
-        expect(values(1)).toEqual([...(alone === 'fits' ? ['2600'] : []), ...Array.from({ length: 200 }, () => '2')]);
-        expect(values(0)).toEqual(Array.from({ length: 300 }, (_, row) => String(300 - row)));
+        const chain = Array.from({ length: chain_targets }, (_, index) => target(index, 0));
+        const results = with_budget(workbook(rows).source, { edits: [], targets: [target(0, 1), ...chain, ...others] }, budget);
+        // The total takes more than the budget. What was finished for it is kept.
+        expect(results).toEqual([...chain.map(({ row }) => String(length - row)), ...others.map(() => String(others_deep))]);
     });
 
     it('calculates a chain through parentheses, which take stack too', () => {
