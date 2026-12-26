@@ -11583,9 +11583,11 @@ export function attach_viewer(
     async function settle_digest_read(force: boolean): Promise<void> {
         const read = digest_read;
         if (read === undefined) return;
-        if (!force && read.source.file_changed?.() !== true) {
+        if (!force) {
             try {
-                // Which file it is, too: a link can name another of the same size and time.
+                // Which file it is, too: a link can name another of the same
+                // size and time. Asked of the path, not of the file open: the
+                // drive that is on may have stopped answering.
                 await assert_file_revision(uri.fsPath, read.observation.fileRevision!, file_format.id);
                 return await read.done;
             } catch {

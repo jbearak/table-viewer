@@ -581,7 +581,12 @@ describe('a file that changes while its digest is read', () => {
         const viewer = await open(link, await new_store());
         fs.unlinkSync(link);
         fs.symlinkSync(next, link);
+        // The drive of the old one may be silent, which would stop the app.
+        const looked = vi.spyOn(FileDtaDataSource.prototype, 'file_changed');
+        const opens = vi.spyOn(FileDtaDataSource, 'open_observed');
         await viewer.fire();
+        await vi.waitFor(() => expect(opens).toHaveBeenCalled(), { timeout: 10_000 });
+        expect(looked).not.toHaveBeenCalled();
         await vi.waitFor(() => expect(viewer.latest().sourceGeneration).toBe(2), { timeout: 10_000 });
         expect(held[0]!.cancelled()).toBe(true);
         await viewer.applied();
