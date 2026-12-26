@@ -300,16 +300,20 @@ describe('compare dialog renderer', () => {
 
     describe('on a drive that is slow to answer', () => {
         /** Paths under `/slow` are answered only when a test says so. */
-        const answers: Array<(check: ComparePathCheck) => void> = [];
-        const check_path = () => vi.fn((path: string) => (
-            path.startsWith('/slow')
-                ? new Promise<ComparePathCheck>((resolve) => { answers.push(resolve); })
-                : Promise.resolve(ok())
-        ));
+        let answers: Array<(check: ComparePathCheck) => void> = [];
+        const check_path = () => {
+            // Not a later test's, when a check put off by typing comes that late.
+            const mine = answers;
+            return vi.fn((path: string) => (
+                path.startsWith('/slow')
+                    ? new Promise<ComparePathCheck>((resolve) => { mine.push(resolve); })
+                    : Promise.resolve(ok())
+            ));
+        };
         const still_checking = () => vi.waitFor(() => {
             expect(element('originalError').textContent).toMatch(/still checking/iu);
         });
-        beforeEach(() => { answers.length = 0; });
+        beforeEach(() => { answers = []; });
 
         it('says it is still checking, and takes the answer when it comes', async () => {
             await mount({ check_path: check_path() });
@@ -333,6 +337,27 @@ describe('compare dialog renderer', () => {
             answers[1](ok());
             await settle();
             expect(element('originalError').hidden).toBe(true);
+            expect(compare_button().disabled).toBe(false);
+        });
+
+        it('submits no unfinished path when leaving the field asks about it again', async () => {
+            const api = await mount({ check_path: check_path() });
+            await type_into('modifiedPath', 'b.csv');
+            // Typed, and the field not left: its completion is known, not filled in.
+            input('originalPath').value = '/slow/a';
+            input('originalPath').dispatchEvent(new Event('input'));
+            await vi.waitFor(() => expect(answers).toHaveLength(1));
+            answers[0](completable('/tmp/a.csv'));
+            await settle();
+            // Compare asks, then leaving the field does: the first answer is not used.
+            compare_button().click();
+            input('originalPath').dispatchEvent(new Event('blur'));
+            answers[1](completable('/tmp/a.csv'));
+            await settle();
+            expect(api.submit).not.toHaveBeenCalled();
+            answers[2](completable('/tmp/a.csv'));
+            await settle();
+            expect(input('originalPath').value).toBe('/tmp/a.csv');
             expect(compare_button().disabled).toBe(false);
         });
 

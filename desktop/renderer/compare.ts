@@ -235,8 +235,11 @@ compare_button.addEventListener('click', () => {
         await Promise.all(SIDES
             .filter((side) => completion_of(side) !== undefined)
             .map((side) => complete_and_check(side)));
-        // Other files meanwhile, if any, were not the ones to compare.
-        if (compare_button.disabled || choices_made !== chosen) return;
+        // Other files meanwhile, if any, were not the ones to compare. And a
+        // path still unfinished is being checked anew, for leaving the field
+        // or a second click.
+        const unfinished = SIDES.some((side) => (completion_of(side) ?? inputs[side].value) !== inputs[side].value);
+        if (compare_button.disabled || unfinished || choices_made !== chosen) return;
         // Submitted as typed, for the same reason `check_side` checks as
         // typed: the path that was validated has to be the path opened.
         const submitted = { original: inputs.original.value, modified: inputs.modified.value };

@@ -23,6 +23,7 @@ import {
 } from 'electron';
 import { autoUpdater } from 'electron-updater';
 import { stop_drive_calls } from '../../src/drive-queue';
+import { canonical_file_key } from '../../src/resource-identity';
 import type { OpenedSqliteFileStateStore } from '../../src/sqlite-file-state-persistence';
 import {
     canonical_existing_path,
@@ -223,8 +224,14 @@ let state_inspector_window: BrowserWindow | undefined;
 /** Opens the last session's files again, as far as a quit lets it. */
 const previous_windows = new PreviousWindows(
     () => lifecycle.phase === 'ready',
-    (file) => open_files([file]),
+    (file) => {
+        const asked_for = files_asked_for;
+        open_files([file]);
+        files_asked_for = asked_for;
+    },
 );
+/** The files a person asked for last, to come forward when startup is done. */
+let files_asked_for: readonly string[] = [];
 /** Open launcher windows; tracked so opening a file can replace the one it was
  *  launched from (a viewer window that opens a file keeps its own file). */
 const welcome_windows = new Set<BrowserWindow>();
@@ -654,6 +661,8 @@ function register_app_protocol(): void {
  * launcher, so it steps aside once it has produced a viewer window.
  */
 function submit_window_request(request: DesktopWindowRequest, source?: BrowserWindow): void {
+    if ('files' in request) files_asked_for = request.files;
+    else if (request.kind !== 'activate') files_asked_for = [];
     lifecycle.submit(() => {
         const action = route_desktop_window_request(request, {
             hasViewerWindow: previous_windows.waiting.length > 0
@@ -1944,22 +1953,26 @@ if (!got_lock) {
         lifecycle.become_ready();
 
         // The files this launch was asked for come first, whatever the previous
-        // session's are waiting on. Asked for again afterwards, they come forward
-        // over the windows that opened after them, and head the Recent list.
+        // session's are waiting on. Afterwards they, or those asked for while it
+        // waited, come forward over the windows that opened after them, and
+        // head the Recent list.
         const requested = file_args(without_portable_update_arguments(
             process.argv.slice(app.isPackaged ? 1 : 2),
         ));
         const previous = take_open_window_paths(user_data_dir, is_supported_file);
+        let startup_files: readonly string[] = requested;
         if (previous.length > 0) {
-            open_files(requested);
+            if (requested.length > 0) open_files(requested);
             await previous_windows.reopen(previous);
+            const open = new Set(viewer_windows.open_file_paths().map((file) => canonical_file_key(file)));
+            startup_files = files_asked_for.filter((file) => open.has(canonical_file_key(file)));
         }
         // Or, when there are none and nothing else has produced a window, a
         // buffered open-file from a Finder double-click included, a launcher.
         // Every one of these goes through the gate like every other
         // window-creating path, so a drain that began during the flush above
         // cannot be followed by a new window.
-        submit_window_request({ kind: 'startup', files: requested });
+        submit_window_request({ kind: 'startup', files: startup_files });
         await acknowledge_windows_portable_update(
             user_data_dir,
             portable_update_acknowledgement(process.argv),
