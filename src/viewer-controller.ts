@@ -10014,6 +10014,7 @@ export function attach_viewer(
     function withdraw_first_rows(): void {
         if (first_rows === undefined || source_observation !== undefined) return;
         first_rows.withdrawn = true;
+        session.withdraw_current();
         void post_to_receiver({ type: 'firstRowsWithdrawn' });
     }
 
@@ -15732,10 +15733,15 @@ export function attach_viewer(
                             || ready_core.source_generation !== ready_source_generation
                         ) continue;
 
-                        const transform_admission: TransformAdmission = editing_supported
-                            ? begin_transform_admission()
-                            : { operation: Symbol(file_key) };
-                        if ('refusal' in transform_admission) {
+                        // A sort another window stored is for the whole workbook:
+                        // on the first rows alone nothing is sorted (see
+                        // `ViewerPanelCore.adopt_source`).
+                        const transform_admission: TransformAdmission | undefined = first_rows?.adoption === ready_adoption
+                            ? undefined
+                            : editing_supported
+                                ? begin_transform_admission()
+                                : { operation: Symbol(file_key) };
+                        if (transform_admission === undefined || 'refusal' in transform_admission) {
                             // Every still-refusing phase reaches here — a sibling's
                             // session, a claim, a release, cleanup, or uncertainty —
                             // and keeps the installed view natural. Ready must still

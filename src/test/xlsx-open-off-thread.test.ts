@@ -461,7 +461,7 @@ describe('an .xlsx whose first rows are shown while it parses', () => {
     });
 
     /** A viewer showing first rows, reading the workbook again since another window changed its header row. */
-    async function headed_elsewhere(): Promise<Viewer> {
+    async function headed_elsewhere(): Promise<Viewer & { other: Viewer }> {
         // The file is known already, so the change is to the very revision shown.
         const loaded = async (store?: Viewer['store']) => {
             const viewer = attach({ bytes: long_workbook(), store });
@@ -486,7 +486,7 @@ describe('an .xlsx whose first rows are shown while it parses', () => {
         await other.send({ type: 'setExcelFirstRowHeader', requestId: 'header', sheetIndex: 0, sheetName: 'Data', enabled: true,
             generation: shown.generation, sourceGeneration: shown.sourceGeneration } as WebviewMessage);
         await parsing(viewer, 2);
-        return viewer;
+        return { ...viewer, other };
     }
 
     it('reads the workbook again, still showing first rows, when another window changes the header row', async () => {
@@ -561,6 +561,44 @@ describe('an .xlsx whose first rows are shown while it parses', () => {
         await viewer.applied();
         const last = await whole(viewer, 2);
         expect(last.meta.sheets[0]).toMatchObject({ rowCount: LONG - 1, excelFirstRowHeader: { active: true } });
+    });
+
+    it('does not show them again after a load failed when another window starts editing', async () => {
+        const { other, ...viewer } = await headed_elsewhere();
+        viewer.opener.jobs[1]!.fail(Object.assign(new Error('no memory'), { code: 'ERR_WORKER_OUT_OF_MEMORY' }));
+        await vi.waitFor(() => expect(viewer.messages()).toContainEqual({ type: 'firstRowsWithdrawn' }));
+        const shown = viewer.snapshots().length;
+        await other.applied();
+        await other.send({ type: 'requestEditSession', requestId: 'edit' });
+        await vi.waitFor(() => expect(other.messages().find((message) => message.type === 'editSessionResult')).toMatchObject({ granted: true }));
+        await idle();
+        expect(viewer.snapshots()).toHaveLength(shown);
+    });
+
+    it('sorts none of them by a sort another window stored, in a window that reloads', async () => {
+        const viewer = await previewed();
+        const other = attach({ bytes: long_workbook(), store: viewer.store });
+        await other.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
+        await other.applied();
+        await sort(other, 'elsewhere', 0);
+        await settled(other, 'elsewhere');
+
+        await viewer.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
+        await viewer.applied();
+        const shown = viewer.snapshots().at(-1)!;
+        expect(shown.configuration.firstRowsOf).toBe(0);
+        request(viewer, 'before', 0);
+        await vi.waitFor(() => expect(rows(viewer, 'before')).toBeDefined());
+        expect(rows(viewer, 'before')!.sourceRows.slice(0, 2)).toEqual([0, 1]);
+        // It asks for the sort it was told of, which has to wait, and is refused while the other window edits.
+        void viewer.send({ type: 'setTransform', sheetIndex: 0, requestId: 'restore', generation: shown.generation,
+            sourceGeneration: shown.sourceGeneration, intent: 'restore', state: shown.state.transforms![0]! });
+        await other.send({ type: 'requestEditSession', requestId: 'edit' });
+        const last = await whole(viewer);
+        request(viewer, 'after', 0);
+        await vi.waitFor(() => expect(rows(viewer, 'after')).toBeDefined());
+        // Under the same generation the window keeps the rows it has.
+        expect([last.generation, rows(viewer, 'after')!.sourceRows.slice(0, 2)]).toEqual([shown.generation, [0, 1]]);
     });
 
     it('stops the worker when the panel closes over them, and stores nothing', async () => {
