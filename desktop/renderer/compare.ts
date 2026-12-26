@@ -13,7 +13,7 @@ import { SYSTEM_FONT, font_family_with_fallback } from '../main/theme-palette';
 import { install_titlebar_from_api } from '../shared/titlebar';
 import {
     dialog_state,
-    path_error,
+    path_message,
     path_state,
     type ComparePathState,
 } from '../shared/compare-dialog-model';
@@ -21,6 +21,7 @@ import {
 const compare_api = (window as unknown as { compareApi: CompareApi }).compareApi;
 
 type Side = 'original' | 'modified';
+const SIDES = ['original', 'modified'] as const;
 
 const element = <T extends HTMLElement>(id: string): T =>
     document.getElementById(id) as T;
@@ -38,27 +39,37 @@ const compare_button = element<HTMLButtonElement>('compare');
 const cancel_button = element<HTMLButtonElement>('cancel');
 const swap_button = element<HTMLButtonElement>('swap');
 
-/** The last check answered for each side's current text. Cleared on every
- *  keystroke so a stale verdict can never gate the button. */
-const checks: Record<Side, ComparePathCheck | undefined> = {
+/** The last check answered for each side's current text, or `checking` once
+ *  one has been out for a while. Cleared on every keystroke so a stale verdict
+ *  can never gate the button. */
+const checks: Record<Side, ComparePathCheck | 'checking' | undefined> = {
     original: undefined,
     modified: undefined,
 };
 /** Guards against an out-of-order check: only the newest request per side may
  *  write its answer, or a slow check of an old path overwrites a new one. */
 const check_tokens: Record<Side, number> = { original: 0, modified: 0 };
+/** How often the user has put something else in the fields. */
+let choices_made = 0;
 
 function state_of(side: Side): ComparePathState {
     return path_state(inputs[side].value, checks[side]);
 }
 
+function completion_of(side: Side): string | undefined {
+    const state = state_of(side);
+    return state.kind === 'incomplete' ? state.completion : undefined;
+}
+
 function render(): void {
     const states = { original: state_of('original'), modified: state_of('modified') };
-    for (const side of ['original', 'modified'] as const) {
-        const message = path_error(states[side]);
+    for (const side of SIDES) {
+        const message = path_message(states[side]);
+        const is_error = message !== undefined && states[side].kind !== 'checking';
         errors[side].textContent = message ?? '';
         errors[side].hidden = message === undefined;
-        inputs[side].classList.toggle('invalid', message !== undefined);
+        errors[side].classList.toggle('error', is_error);
+        inputs[side].classList.toggle('invalid', is_error);
     }
     const dialog = dialog_state(states.original, states.modified);
     compare_button.disabled = !dialog.canCompare;
@@ -67,7 +78,12 @@ function render(): void {
     warning.hidden = dialog.warning === undefined;
 }
 
-async function check_side(side: Side): Promise<void> {
+/** How long a check is out before the field says so. */
+const CHECKING_NOTICE_MS = 300;
+
+/** Check the side's path as it stands. False when the text moved on before the
+ *  answer came, however long that took. */
+async function check_side(side: Side): Promise<boolean> {
     const token = ++check_tokens[side];
     // Checked as typed. A filename may legitimately begin or end with a space,
     // so trimming before the check asks about a different file than the one
@@ -76,12 +92,18 @@ async function check_side(side: Side): Promise<void> {
     if (path.trim() === '') {
         checks[side] = undefined;
         render();
-        return;
+        return true;
     }
-    const result = await compare_api.check_path(path);
-    if (check_tokens[side] !== token) return;
+    const notice = setTimeout(() => {
+        if (check_tokens[side] !== token) return;
+        checks[side] = 'checking';
+        render();
+    }, CHECKING_NOTICE_MS);
+    const result = await compare_api.check_path(path).finally(() => clearTimeout(notice));
+    if (check_tokens[side] !== token) return false;
     checks[side] = result;
     render();
+    return true;
 }
 
 /**
@@ -119,8 +141,8 @@ const MAX_COMPLETION_STEPS = 8;
 
 async function complete_and_check(side: Side): Promise<void> {
     for (let step = 0; step < MAX_COMPLETION_STEPS; step++) {
-        await check_side(side);
-        const completion = checks[side]?.completion;
+        if (!await check_side(side)) return;
+        const completion = completion_of(side);
         if (completion === undefined || completion === inputs[side].value) return;
         inputs[side].value = completion;
         checks[side] = undefined;
@@ -129,8 +151,9 @@ async function complete_and_check(side: Side): Promise<void> {
     await check_side(side);
 }
 
-for (const side of ['original', 'modified'] as const) {
+for (const side of SIDES) {
     inputs[side].addEventListener('input', () => {
+        choices_made += 1;
         // Drop the stale verdict immediately, so the button cannot stay enabled
         // on the strength of a check of the previous text. Retire the in-flight
         // token too: its answer describes text that is no longer there.
@@ -160,6 +183,7 @@ const browse = async (side: Side): Promise<void> => {
         : inputs[side].value;
     const chosen = await compare_api.browse(side, near.trim() === '' ? undefined : near);
     if (chosen === undefined) return;
+    choices_made += 1;
     inputs[side].value = chosen;
     if (check_timers[side] !== undefined) {
         clearTimeout(check_timers[side]);
@@ -178,6 +202,7 @@ element('browseOriginal').addEventListener('click', () => void browse('original'
 element('browseModified').addEventListener('click', () => void browse('modified'));
 
 swap_button.addEventListener('click', () => {
+    choices_made += 1;
     const original = inputs.original.value;
     inputs.original.value = inputs.modified.value;
     inputs.modified.value = original;
@@ -192,8 +217,8 @@ swap_button.addEventListener('click', () => {
     // A side whose verdict had not arrived yet has nothing to swap, so re-ask
     // for it. Sides that already answered are left alone rather than re-checked,
     // which would flash the fields empty for no reason.
-    const pending: Side[] = (['original', 'modified'] as const)
-        .filter((side) => checks[side] === undefined && inputs[side].value.trim() !== '');
+    const pending: Side[] = SIDES
+        .filter((side) => typeof checks[side] !== 'object' && inputs[side].value.trim() !== '');
     render();
     for (const side of pending) void check_side(side);
 });
@@ -206,24 +231,38 @@ compare_button.addEventListener('click', () => {
         // letter, and refusing that is the complaint this answers. A side that
         // completes into something unusable fails the check below and reports
         // itself rather than being submitted.
-        await Promise.all((['original', 'modified'] as const)
-            .filter((side) => checks[side]?.completion !== undefined)
+        const chosen = choices_made;
+        await Promise.all(SIDES
+            .filter((side) => completion_of(side) !== undefined)
             .map((side) => complete_and_check(side)));
-        if (compare_button.disabled) return;
+        // Other files meanwhile, if any, were not the ones to compare. And a
+        // path still unfinished is being checked anew, for leaving the field
+        // or a second click.
+        const unfinished = SIDES.some((side) => (completion_of(side) ?? inputs[side].value) !== inputs[side].value);
+        if (compare_button.disabled || unfinished || choices_made !== chosen) return;
+        // Submitted as typed, for the same reason `check_side` checks as
+        // typed: the path that was validated has to be the path opened.
+        const submitted = { original: inputs.original.value, modified: inputs.modified.value };
         const result = await compare_api.submit({
-            // Submitted as typed, for the same reason `check_side` checks as
-            // typed: the path that was validated has to be the path opened.
-            originalPath: inputs.original.value,
-            modifiedPath: inputs.modified.value,
+            originalPath: submitted.original,
+            modifiedPath: submitted.modified,
         });
         // Accepted means the window is opening and this dialog is closing, so
         // there is nothing left to render. A rejection means main re-checked
         // and found a file gone or unreadable since the dialog last asked;
         // adopting those verdicts is what puts the error under the field and
         // takes Compare out of the enabled state the stale check left it in.
+        // A side without a verdict is one whose drive did not answer in time:
+        // ask again, and wait for it.
         if (result.accepted || !result.checks) return;
-        checks.original = result.checks.original;
-        checks.modified = result.checks.modified;
+        for (const side of SIDES) {
+            if (inputs[side].value !== submitted[side]) continue;
+            // An answer still out, as to leaving the field, must not replace it.
+            check_tokens[side]++;
+            const check = result.checks[side];
+            checks[side] = check ?? 'checking';
+            if (check === undefined) void check_side(side);
+        }
         render();
     })();
 });

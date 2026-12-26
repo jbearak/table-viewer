@@ -608,15 +608,22 @@ describe('a list too long to draw whole', () => {
     /** How tall a row is at the window's width. */
     let row_height: number;
 
-    /** jsdom lays nothing out, so stand in for the few numbers the list reads. */
+    /**
+     * jsdom lays nothing out, so stand in for the few numbers the list reads. It
+     * reads them for every row, and `children` and `style` are slow there.
+     */
     beforeEach(() => {
         row_height = ROW;
         const height_of = (node: Element): number => {
             if (node.tagName === 'THEAD') return HEADER;
             if (node instanceof HTMLTableRowElement) {
-                return node.style.height ? parseFloat(node.style.height) : row_height;
+                return node.hasAttribute('style') ? parseFloat(node.style.height) : row_height;
             }
-            return Array.from(node.children).reduce((total, child) => total + height_of(child), 0);
+            let total = 0;
+            for (let child = node.firstElementChild; child; child = child.nextElementSibling) {
+                total += height_of(child);
+            }
+            return total;
         };
         const top_of = (node: Element): number => {
             let top = node instanceof HTMLTableRowElement ? top_of(node.parentElement!) : 0;
@@ -883,6 +890,10 @@ describe('a list too long to draw whole', () => {
     });
 
     it('goes on to the end when rows drawn on the way there moved it', async () => {
+        // The list tells one trip from the next by the time between two scrolls,
+        // so a slow machine must not add to it.
+        let now = 1_000;
+        vi.spyOn(performance, 'now').mockImplementation(() => now);
         const { root } = await mount(MANY);
         const scroller = root.querySelector('.table-scroll')!;
         const stop_at = (top: number): void => {
@@ -919,8 +930,7 @@ describe('a list too long to draw whole', () => {
         // Nor one long after, as when a screen reader moves the focus.
         press('End');
         stop_at(1500 * ROW);
-        const now = performance.now();
-        vi.spyOn(performance, 'now').mockReturnValue(now + 1_500);
+        now += 1_500;
         stop_at(1400 * ROW);
         expect(scroller.scrollTop).toBe(1400 * ROW);
         // Nor is one that resizing the window causes.
