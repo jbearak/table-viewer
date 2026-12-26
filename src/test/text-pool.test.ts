@@ -30,7 +30,9 @@ describe('TextPool', () => {
 
     it('makes no copies of long text that repeats', () => {
         const long = '文'.repeat(1_024);
-        const pool = pool_of(Array.from({ length: 4_096 }, () => long));
-        expect((pool as unknown as { pages: string[][] }).pages[0][4_095]).toBe(long);
+        // The last page is not full, and is held to the same average.
+        const pool = pool_of(Array.from({ length: 4_096 + 256 }, () => long));
+        const { pages } = pool as unknown as { pages: string[][] };
+        expect([pages[0][4_095], pages[1][255]]).toEqual([long, long]);
     });
 });
