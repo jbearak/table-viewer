@@ -320,6 +320,24 @@ describe('reads of an alignment', () => {
         expect(Math.max(...counts)).toBe(rows);
     });
 
+    // In a read over several row groups the reader copies the level of every row.
+    it.each([['from the first row', 0], ['further down', 5000]])('takes few rows across row groups where long levels start %s', async (_where, start) => {
+        const [rows, group] = [12_000, 1000];
+        const levels = ['a', 'b', 'x'.repeat(20_000), 'y'.repeat(20_000)];
+        const level = (row: number) => row % 2 + (row < start ? 0 : 2);
+        const column = (edited: number): ParquetVariables => [{ name: 's', type: 'categorical', levels,
+            values: Array.from({ length: rows }, (_, row) => row === edited ? 0 : level(row)) }];
+        const [original, modified] = [await parquet(column(-1), group), await parquet(column(9999), group)];
+        const read = vi.spyOn(ParquetReader.prototype, 'readColumns');
+        const alignment = await align_sheet(original, modified, matched);
+        expect(alignment).toMatchObject({ changedCells: 1, changedRowIndices: [9999] });
+        const reads = read.mock.calls.map(([, range]) => ({ start: range!.start!, count: range!.count! }));
+        const copied = reads.map((at) => Math.floor(at.start / group) === Math.floor((at.start + at.count - 1) / group) ? 0
+            : Array.from({ length: at.count }, (_, i) => levels[level(at.start + i)].length).reduce((sum, length) => sum + length));
+        expect(Math.max(...copied)).toBeLessThanOrEqual(256 * 20_000);
+        expect(Math.max(...reads.map(({ count }) => count))).toBeGreaterThan(700);
+    });
+
     it('lets go of the text of rows that were too many to compare at once', async () => {
         const rows = 2000;
         const text = (row: number) => `${row} `.padEnd(5000, 'x');
