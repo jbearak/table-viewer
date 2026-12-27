@@ -72,7 +72,10 @@ describe('R data files', () => {
         expect(read).toMatchObject(others);
         expect(read.answer).toEqual([answer[0], answer[1], NA]);
         expect(read.micro[0][1]).toBe(micro[0][1]);
-        expect(i64).toHaveLength(3);
+        // A negative integer64 is a NaN of its own, which text cannot keep, and 16 digits can miss the last one.
+        expect(read.i64[1]).toEqual(i64[1]);
+        if (name === 'hex') expect(read.i64[0]).toEqual(i64[0]);
+        else expect(read.i64[0][0]).toMatch(/^90071992547409\d\d$/u);
     });
 
     it.each(['xz', 'bzip2'])('decompresses many blocks of long_%s.rds', async (name) => {
