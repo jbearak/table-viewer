@@ -76,7 +76,15 @@ describe('open supported formats', () => {
             ['basic.tsv', 'selector.TsV'],
             ['all_types_v118.dta', 'selector.DtA'],
             ['parquet/pyarrow_default.parquet', 'selector.PaRqUeT'],
+            ['r/types_gzip.rds', 'selector.RdS'],
+            ['r/one.rda', 'selector.RdA'],
         ] as const;
+        const SINGLE_SHEETS: ReadonlyMap<string, string> = new Map([
+            ['selector.DtA', 'Sheet1'],
+            ['selector.PaRqUeT', 'Sheet1'],
+            ['selector.RdS', 'Sheet1'],
+            ['selector.RdA', 'cars'],
+        ]);
 
         try {
             for (const [fixture, target_name] of cases) {
@@ -86,10 +94,11 @@ describe('open supported formats', () => {
 
                 const opened = await wait_for(() => has_custom_tab('tableViewer.editor'));
                 assert.ok(opened, `expected Table Viewer to be discovered for ${target_name}`);
-                if (target_name === 'selector.DtA' || target_name === 'selector.PaRqUeT') {
+                const sheet = SINGLE_SHEETS.get(target_name);
+                if (sheet !== undefined) {
                     const loaded = await vscode.commands.executeCommand<boolean>(
                         'tableViewer.openWorkbookAtSheet',
-                        { uri: target.toString(), sheetName: 'Sheet1' },
+                        { uri: target.toString(), sheetName: sheet },
                     );
                     assert.strictEqual(
                         loaded,

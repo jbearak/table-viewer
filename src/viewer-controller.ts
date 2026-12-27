@@ -3698,6 +3698,9 @@ export function profile_for(file_path: string, config?: ConfigPort): ViewerProfi
                 const { FileParquetDataSource } = await import('./data-source/file-parquet-source');
                 return FileParquetDataSource.open_observed(path, include_digest, is_cancelled);
             });
+        case 'rds':
+        case 'rda':
+            return { editing: false, build_source: (raw, path) => build_source_from_buffer(raw, path) };
         case 'xlsx':
         case 'xls':
             return excel_profile(format);

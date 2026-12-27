@@ -86,7 +86,7 @@ describe('extension runtime manifest', () => {
             type: 'number',
             default: 256,
             minimum: 1,
-            description: 'File-size threshold in MiB above which Table Viewer asks for confirmation before opening an xlsx, xls, csv, tsv, parquet, or dta file. For xls files, it applies to the file size or estimated memory.',
+            description: 'File-size threshold in MiB above which Table Viewer asks for confirmation before opening an xlsx, xls, csv, tsv, parquet, dta, rds, or rda file. For xls files, it applies to the file size or estimated memory.',
         });
     });
 

@@ -1,7 +1,7 @@
 {
   "name": "table-viewer",
   "displayName": "Table Viewer: Edit & Compare Spreadsheets and Datasets",
-  "description": "View and diff Excel, Parquet, Stata, CSV, and TSV tables; edit XLSX, CSV, and TSV",
+  "description": "View and diff Excel, Parquet, Stata, R, CSV, and TSV tables; edit XLSX, CSV, and TSV",
   "keywords": [
     "excel",
     "xlsx",
@@ -10,6 +10,8 @@
     "parquet",
     "stata",
     "dta",
+    "rds",
+    "rda",
     "spreadsheet",
     "diff",
     "compare",
@@ -127,22 +129,22 @@
       "scm/resourceState/context": [
         {
           "command": "tableViewer.openTableDiff",
-          "when": "scmProvider == git && scmResourceGroup == workingTree && resourceExtname =~ /\\.(csv|tsv|xlsx|xls|parquet|dta)$/i",
+          "when": "scmProvider == git && scmResourceGroup == workingTree && resourceExtname =~ /\\.(csv|tsv|xlsx|xls|parquet|dta|rds|rda)$/i",
           "group": "inline"
         },
         {
           "command": "tableViewer.openTableDiff",
-          "when": "scmProvider == git && scmResourceGroup == workingTree && resourceExtname =~ /\\.(csv|tsv|xlsx|xls|parquet|dta)$/i",
+          "when": "scmProvider == git && scmResourceGroup == workingTree && resourceExtname =~ /\\.(csv|tsv|xlsx|xls|parquet|dta|rds|rda)$/i",
           "group": "navigation"
         },
         {
           "command": "tableViewer.openStagedTableDiff",
-          "when": "scmProvider == git && scmResourceGroup == index && resourceExtname =~ /\\.(csv|tsv|xlsx|xls|parquet|dta)$/i",
+          "when": "scmProvider == git && scmResourceGroup == index && resourceExtname =~ /\\.(csv|tsv|xlsx|xls|parquet|dta|rds|rda)$/i",
           "group": "inline"
         },
         {
           "command": "tableViewer.openStagedTableDiff",
-          "when": "scmProvider == git && scmResourceGroup == index && resourceExtname =~ /\\.(csv|tsv|xlsx|xls|parquet|dta)$/i",
+          "when": "scmProvider == git && scmResourceGroup == index && resourceExtname =~ /\\.(csv|tsv|xlsx|xls|parquet|dta|rds|rda)$/i",
           "group": "navigation"
         }
       ],
@@ -171,7 +173,7 @@
         "displayName": "Table Viewer",
         "selector": [
           {
-            "filenamePattern": "*.{[xX][lL][sS][xX],[xX][lL][sS],[cC][sS][vV],[tT][sS][vV],[pP][aA][rR][qQ][uU][eE][tT],[dD][tT][aA]}"
+            "filenamePattern": "*.{[xX][lL][sS][xX],[xX][lL][sS],[cC][sS][vV],[tT][sS][vV],[pP][aA][rR][qQ][uU][eE][tT],[dD][tT][aA],[rR][dD][sS],[rR][dD][aA]}"
           }
         ],
         "priority": "default"
@@ -223,7 +225,7 @@
           "type": "number",
           "default": 256,
           "minimum": 1,
-          "description": "File-size threshold in MiB above which Table Viewer asks for confirmation before opening an xlsx, xls, csv, tsv, parquet, or dta file. For xls files, it applies to the file size or estimated memory."
+          "description": "File-size threshold in MiB above which Table Viewer asks for confirmation before opening an xlsx, xls, csv, tsv, parquet, dta, rds, or rda file. For xls files, it applies to the file size or estimated memory."
         }
       }
     }

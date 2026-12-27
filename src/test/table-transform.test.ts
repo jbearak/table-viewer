@@ -1424,12 +1424,22 @@ describe('table transforms', () => {
             sort: [],
             filters: [{
                 ...filter('between', '1'),
-                secondValue: 'Infinity',
+                secondValue: 'NaN',
             }],
         })).rejects.toMatchObject({
             name: 'InvalidNumericFilterOperandError',
             operand: 'secondValue',
         });
+    });
+
+    it('sorts and filters infinite numbers as numbers, before Stata missing values', async () => {
+        const source = new Source(
+            ['.a', 'Infinity', '10', '-Infinity', '9', '.'].map((raw) => [cell(raw, 'number')]),
+        );
+        const sorted = await compute_transform(source, 0, { sort: [{ colIndex: 0, direction: 'asc' }], filters: [] });
+        expect(Array.from(sorted.indices!)).toEqual([3, 4, 2, 1, 5, 0]);
+        const equal = await compute_transform(source, 0, { sort: [], filters: [filter('equals', 'Infinity')] });
+        expect(Array.from(equal.indices!)).toEqual([1]);
     });
 
     it('cancels cooperatively during allocation and source acquisition', async () => {

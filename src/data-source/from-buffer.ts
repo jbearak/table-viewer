@@ -47,7 +47,7 @@ export function csv_source_from_buffer(
 /**
  * Build a DataSource for raw file bytes, dispatched on the path's
  * `parser_format_for` — the same dispatch `profile_for` makes: CSV/TSV (first
- * row is the header), Stata, Parquet, OOXML `.xlsx`, and BIFF `.xls` for
+ * row is the header), Stata, Parquet, R, OOXML `.xlsx`, and BIFF `.xls` for
  * everything else.
  */
 export async function build_source_from_buffer(
@@ -67,6 +67,11 @@ export async function build_source_from_buffer(
         case 'parquet': {
             const { ParquetDataSource } = await import('./parquet-source');
             return ParquetDataSource.create(raw);
+        }
+        case 'rds':
+        case 'rda': {
+            const { RDataSource } = await import('./r-source');
+            return RDataSource.create(raw);
         }
         case 'xlsx':
         case 'xls': {

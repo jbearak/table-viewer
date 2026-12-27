@@ -4,7 +4,7 @@ Review and compare spreadsheets, tables, and datasets, with editing for common f
 
 ![Table Viewer comparing two recipe tables, with added, deleted, moved, and changed rows](docs/images/app-recipe-diff.png)
 
-Table Viewer supports editing modern Excel (`.xlsx`), `.csv`, and `.tsv` files, plus read-only viewing and diffing of legacy Excel (`.xls`) workbooks, Stata (`.dta`) datasets, and Parquet (`.parquet`) files. It is built for reviewing, exploring, comparing, and annotating tables. Available as a standalone desktop app and a VS Code extension.
+Table Viewer supports editing modern Excel (`.xlsx`), `.csv`, and `.tsv` files, plus read-only viewing and diffing of legacy Excel (`.xls`) workbooks, Stata (`.dta`) datasets, Parquet (`.parquet`) files, and R data files (`.rds` and `.rda`). It is built for reviewing, exploring, comparing, and annotating tables. Available as a standalone desktop app and a VS Code extension.
 
 What you do while reviewing a table — sorting, filtering, hiding columns, resizing, highlighting cells — is stored alongside the file rather than inside it, so the file on disk is untouched and your sorts, filters, and highlights are still there the next time you open it, even if the file was regenerated in the meantime. Table Viewer also reloads on its own when the file changes on disk.
 
@@ -21,7 +21,7 @@ Install Table Viewer from the extension registry used by your editor:
 - **Visual Studio Code:** open [Table Viewer in the Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=jbearak.table-viewer) and click **Install**.
 - **Editors that use Open VSX:** open [Table Viewer on Open VSX](https://open-vsx.org/extension/jbearak/table-viewer) and click **Install**.
 
-You can also open your editor's **Extensions** view and search for the exact extension ID `jbearak.table-viewer`. After installation, open an `.xlsx`, `.xls`, `.csv`, `.tsv`, `.dta`, or `.parquet` file; Table Viewer registers itself as an editor for those file types.
+You can also open your editor's **Extensions** view and search for the exact extension ID `jbearak.table-viewer`. After installation, open an `.xlsx`, `.xls`, `.csv`, `.tsv`, `.dta`, `.parquet`, `.rds`, or `.rda` file; Table Viewer registers itself as an editor for those file types.
 
 ### macOS desktop app
 
@@ -67,7 +67,7 @@ It also removes other friction from reading tables:
 - **Highlighting a cell takes a trip through formatting menus.** Here you right-click a cell and pick a color. Highlights are annotations, not formatting: they survive saves, reloads, and file replacement.
 - **Many-sheet workbooks are painful**: when tabs overflow Excel's bottom bar you can't even scroll — you click left/right buttons to expose tabs. Table Viewer's sheet tabs scroll, and can be laid out vertically.
 - **Remote files must be downloaded first.** As a VS Code extension, Table Viewer works the same over SSH as locally, and uses your editor's theme and font.
-- **Diffing a spreadsheet in Git shows you a wall of text.** Click a changed `.xlsx`, `.xls`, `.csv`, `.tsv`, `.dta`, or `.parquet` file in VS Code's Source Control or Timeline view and Table Viewer opens the comparison as a table: added and deleted rows banded, changed cells showing before and after in place. The desktop app also compares any two files.
+- **Diffing a spreadsheet in Git shows you a wall of text.** Click a changed `.xlsx`, `.xls`, `.csv`, `.tsv`, `.dta`, `.parquet`, `.rds`, or `.rda` file in VS Code's Source Control or Timeline view and Table Viewer opens the comparison as a table: added and deleted rows banded, changed cells showing before and after in place. The desktop app also compares any two files.
 - **Comparing a Git LFS file shows you the pointer, not the table.** An LFS-tracked file is stored in Git as a small pointer naming the real object, so the version you want to compare against is often not on your machine at all. Table Viewer recognizes the pointer on either side of a comparison and offers to download the object.
 
 **Limitations:** Table Viewer is *not* a full spreadsheet editor. You can't create files or sheets. You can insert, delete, and move rows and columns in `.xlsx`, CSV, and TSV worksheets, but an `.xlsx` sheet with an Excel table, a chart, notes, a PivotTable, or an array formula can't be restructured; see [Inserting, deleting, and moving rows and columns](docs/rows-and-columns.md). Formula editing and recalculation intentionally support a documented subset of Excel; see [Excel formula support](docs/excel-formulas.md).
@@ -75,7 +75,7 @@ It also removes other friction from reading tables:
 ## Features
 
 **Viewing**
-- Opens `.xlsx`, `.xls`, `.csv`, `.tsv`, `.dta`, and `.parquet` files
+- Opens `.xlsx`, `.xls`, `.csv`, `.tsv`, `.dta`, `.parquet`, `.rds`, and `.rda` files
 - Multi-sheet workbooks with horizontal or vertical tab orientation
 - Merged cells with colspan/rowspan rendering
 - `.xlsx` rich-text runs and whole-cell bold, italic, underline, and strikethrough styling
@@ -83,7 +83,7 @@ It also removes other friction from reading tables:
 - Conservatively detects Excel column-name rows, with remembered per-sheet controls for promoting the first non-hidden row or a chosen row, including column names inherited from simple two-row vertical merges
 - Uses an active Excel Header Row as a logical table for formulas such as `=SUM([Revenue])` and `=[@Revenue]*2`, without requiring an Excel table region
 - Hover briefly over horizontally truncated or vertically clipped cell content to see the displayed value in a tooltip
-- Hover over a Stata or Parquet column header to see the variable label, type, and value label set, and, for Parquet, the null count and range of values from the file's footer
+- Hover over a Stata or Parquet column header to see the variable label, type, and value label set, and, for Parquet, the null count and range of values from the file's footer; for an R data file, the variable label and type
 - Stable, multi-column sorting with missing values kept last
 - Per-column filters for text, comparisons, ranges, distinct-value checklists, and empty/non-empty values
 
@@ -109,7 +109,7 @@ It also removes other friction from reading tables:
 - Useful for inspecting the exact number behind a formatted display
 
 **Table diffs**
-- Compare two Excel, Stata, Parquet, CSV, or TSV files in a read-only table view — neither file is modified
+- Compare two Excel, Stata, Parquet, R, CSV, or TSV files in a read-only table view — neither file is modified
 - See added, deleted, moved, and changed rows, with before-and-after values highlighted within changed cells
 - Aligns inserted, deleted, and moved rows so one structural change does not make every later row look modified
 - An optional **Only changed rows** toggle hides rows that are the same in both files
@@ -125,7 +125,7 @@ It also removes other friction from reading tables:
 
 **Selection and copy**
 - Click, drag, or shift-click to select cells
-- Arrow keys to navigate. In read-only files (`.xls`, `.dta`, Parquet, comparisons, previews), `h`/`j`/`k`/`l` navigate too; in a file you can edit, typing a letter starts editing the selected cell
+- Arrow keys to navigate. In read-only files (`.xls`, `.dta`, Parquet, R, comparisons, previews), `h`/`j`/`k`/`l` navigate too; in a file you can edit, typing a letter starts editing the selected cell
 - `Ctrl+C` / `Cmd+C` to copy selected cells as tab-separated text
 - In `.xlsx` workbooks, Copy keeps the unrounded number. For example, a value of `1.2345` displayed as `1.23` copies as `1.2345`, and `50%` copies as `0.5`. Copy leaves out zeros added by a number format, currency symbols and unit labels. Text cells keep their original spelling.
 - Right-click context menus for copying, selecting or hiding rows and columns, and choosing an Excel row as the header
@@ -205,7 +205,7 @@ It also removes other friction from reading tables:
 
 In the desktop app, choose **File → Compare Files…** and select an original (before) file and a modified (after) file. The comparison is read-only and neither file is changed.
 
-In VS Code, click a changed Excel, Stata, Parquet, CSV, or TSV file in the Source Control or Timeline view and Table Viewer opens the comparison.
+In VS Code, click a changed Excel, Stata, Parquet, R, CSV, or TSV file in the Source Control or Timeline view and Table Viewer opens the comparison.
 
 Added rows are banded in green, deleted rows in red, and moved rows in purple. Within a changed row, each changed cell shows its original value in red and the new value in green. The green and red follow your theme's Git decoration colors, so they match the added and deleted files in the Source Control view.
 
@@ -226,9 +226,11 @@ You can change the header row while you have unsaved changes. Your edits stay in
 
 **Parquet files** open automatically as single read-only tables, with dates, times, time zones, and 64-bit integers shown as they are stored. Columns Table Viewer cannot show, such as lists and structs, are left out with a warning naming them. See [Parquet files](docs/parquet-files.md).
 
+**R data files** (`.rds` and `.rda`) open automatically as read-only tables, one sheet for each data frame or matrix in the file. See [R data files](docs/r-data-files.md).
+
 ## Default editor behavior
 
-Table Viewer registers as the default editor for Excel (`.xlsx`, `.xls`), Stata (`.dta`), Parquet (`.parquet`), CSV, and TSV files. `.xlsx`, CSV, and TSV files are editable; legacy `.xls` workbooks, `.dta` datasets, and `.parquet` files are read-only. If another viewer is registered for one of these formats, VS Code may ask which editor you'd like to use.
+Table Viewer registers as the default editor for Excel (`.xlsx`, `.xls`), Stata (`.dta`), Parquet (`.parquet`), R (`.rds`, `.rda`), CSV, and TSV files. `.xlsx`, CSV, and TSV files are editable; legacy `.xls` workbooks, `.dta` datasets, `.parquet` files, and R data files (`.rds`, `.rda`) are read-only. If another viewer is registered for one of these formats, VS Code may ask which editor you'd like to use.
 
 To open a CSV/TSV file as plain text, use **Open in Text Editor** in the table editor's title bar, or right-click its tab and choose **Reopen Editor With… → Text Editor**. To change the default for a file type, choose **Configure Default Editor** from the same editor picker.
 
