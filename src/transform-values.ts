@@ -57,6 +57,20 @@ export function stata_missing_rank(value: string): number | undefined {
     return tag >= 1 && tag <= 26 ? tag : undefined;
 }
 
+/** An infinite number as a source spells it: `Inf` in an R data file, `Infinity` in a Parquet one. */
+export function infinite_number(value: string): number | undefined {
+    switch (value) {
+        case 'Inf':
+        case 'Infinity':
+            return Number.POSITIVE_INFINITY;
+        case '-Inf':
+        case '-Infinity':
+            return Number.NEGATIVE_INFINITY;
+        default:
+            return undefined;
+    }
+}
+
 export function canonical_numeric_string(value: string): boolean {
     if (value.trim() !== value) return false;
     if (!/^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(value)) {
@@ -78,7 +92,9 @@ export function cell_can_be_numeric(
         return false;
     }
     if (cell?.rawType === 'number') {
-        return Number.isFinite(Number(raw)) || stata_missing_rank(raw) !== undefined;
+        return Number.isFinite(Number(raw))
+            || stata_missing_rank(raw) !== undefined
+            || infinite_number(raw) !== undefined;
     }
     // CSV marks every cell as string; still treat pure canonical number text
     // as numeric, matching acquire_transform_column.

@@ -28,6 +28,7 @@ import {
 } from './types';
 import {
     cell_can_be_numeric,
+    infinite_number,
     filter_value,
     raw_value,
     stata_missing_rank,
@@ -741,7 +742,8 @@ async function sort_by_rank(
 /**
  * A number's text and the double it rounds to, which settles nearly every
  * comparison: rounding never puts two values in the wrong order, it can only
- * make them equal (see {@link same_number}). A Stata missing value is Infinity.
+ * make them equal (see {@link same_number}). A Stata missing value is Infinity,
+ * which the exact keys put after an infinite number.
  */
 interface ComparedNumber {
     readonly raw: string;
@@ -751,7 +753,7 @@ interface ComparedNumber {
 }
 
 function sort_number(raw: string): number {
-    return stata_missing_rank(raw) === undefined ? Number(raw) : Infinity;
+    return stata_missing_rank(raw) === undefined ? infinite_number(raw) ?? Number(raw) : Infinity;
 }
 
 /**
@@ -1192,7 +1194,9 @@ function numeric_operand_is_usable(
     return strict
         ? numeric_operand_text(value)
         : value.trim() !== ''
-            && (Number.isFinite(Number(value)) || stata_missing_rank(value) !== undefined);
+            && (Number.isFinite(Number(value))
+                || stata_missing_rank(value) !== undefined
+                || infinite_number(value) !== undefined);
 }
 
 function compile_numeric_filter_operand(
@@ -1322,9 +1326,14 @@ function parse_canonical_decimal(value: string): ExactDecimal | undefined {
     };
 }
 
+/** More digits than any double has before its decimal point. */
+const INFINITE_MAGNITUDE = 1_000_000n;
+
 function build_numeric_sort_key(value: string): NumericSortKey {
     const missing_rank = stata_missing_rank(value);
     if (missing_rank !== undefined) return { stataMissingRank: missing_rank };
+    const infinite = infinite_number(value);
+    if (infinite !== undefined) return { sign: infinite > 0 ? 1 : -1, digits: '1', magnitude: INFINITE_MAGNITUDE };
     const exact = parse_canonical_decimal(value);
     if (exact) return exact;
 
@@ -1397,6 +1406,7 @@ function numeric_operand_text(value: string | undefined): boolean {
     return value !== undefined
         && (
             stata_missing_rank(value) !== undefined
+            || infinite_number(value) !== undefined
             || (value.trim() !== '' && Number.isFinite(Number(value)))
         );
 }

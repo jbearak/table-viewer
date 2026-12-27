@@ -20,6 +20,8 @@ const FIXTURE_FOR: Record<string, string> = {
     xls: 'basic.xls',
     parquet: 'parquet/pyarrow_default.parquet',
     dta: 'all_types_v118.dta',
+    rds: 'r/list.rds',
+    rda: 'r/objects.rda',
 };
 
 describe('table formats', () => {

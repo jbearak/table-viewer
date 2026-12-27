@@ -194,7 +194,8 @@ export interface SheetMeta {
      * can far exceed (a Parquet DELTA_BYTE_ARRAY prefix, one Stata strL every
      * row points at). The host measures each page of such a sheet before it is
      * posted and asks the grid for smaller pages when one is too heavy (see
-     * panel-core.ts `row_page_size_reply`). Set only by Parquet and .dta.
+     * panel-core.ts `row_page_size_reply`). R data files set it too, whose
+     * estimate is the average row's. Set only by Parquet, .dta and R files.
      */
     pagedByMeasuredText?: true;
     /**

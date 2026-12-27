@@ -5,7 +5,7 @@
 // an exhaustive `switch` makes adding a format a compile error until every
 // dispatch handles it.
 
-export type TableFormatId = 'csv' | 'tsv' | 'xlsx' | 'xls' | 'parquet' | 'dta';
+export type TableFormatId = 'csv' | 'tsv' | 'xlsx' | 'xls' | 'parquet' | 'dta' | 'rds' | 'rda';
 
 export interface TableFormat {
     readonly id: TableFormatId;
@@ -29,6 +29,9 @@ export const TABLE_FORMATS: readonly TableFormat[] = Object.freeze([
     { id: 'xls', extension: 'xls', description: 'Legacy Excel workbook', singleTable: false, editable: false },
     { id: 'parquet', extension: 'parquet', description: 'Apache Parquet file', singleTable: true, editable: false },
     { id: 'dta', extension: 'dta', description: 'Stata dataset', singleTable: true, editable: false },
+    // One object, which can be a list of tables.
+    { id: 'rds', extension: 'rds', description: 'R data file', singleTable: false, editable: false },
+    { id: 'rda', extension: 'rda', description: 'R data file with named objects', singleTable: false, editable: false },
 ] as const satisfies readonly TableFormat[]);
 
 const XLS_FORMAT = TABLE_FORMATS.find(({ id }) => id === 'xls')!;

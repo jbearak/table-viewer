@@ -149,6 +149,8 @@ describe('portable Windows file associations', () => {
             xls: 'Viewer',
             parquet: 'Viewer',
             dta: 'Viewer',
+            rds: 'Viewer',
+            rda: 'Viewer',
         };
         const expected_associations = Object.fromEntries(
             WINDOWS_FILE_ASSOCIATIONS.map(({ extension, description }) => [
