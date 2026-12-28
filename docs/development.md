@@ -240,3 +240,11 @@ npm install --save https://github.com/jbearak/pqparser/releases/download/vX.Y.Z/
 ```
 
 The release notes give the commit it was built from, the toolchain, and the tarball's SHA-256.
+
+## r-data-parser
+
+Table Viewer reads `.rds` and `.rda` files with [@jbearak/r-data-parser](https://github.com/jbearak/r-data-parser), which Manuscript Markdown shares. It is installed from its GitHub release as pqparser is, and its README says how to release it. The package reads R's format, and `src/data-source/r-source.ts` decides what of it is a sheet and how each column shows.
+
+```sh
+npm install --save https://github.com/jbearak/r-data-parser/releases/download/vX.Y.Z/jbearak-r-data-parser-X.Y.Z.tgz
+```

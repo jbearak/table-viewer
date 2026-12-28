@@ -1,5 +1,9 @@
 // Read-only source for R data files: an .rds file holds one object, an .rda
 // file named ones. Each data frame or matrix is a sheet.
+import {
+    classesOf, isNA, isVector, naTag, NA_INTEGER, numberAt, numberText, readRDataAsync, textAt, vectorLength,
+    type RList, type RNumbers, type RValue, type RVector,
+} from '@jbearak/r-data-parser';
 import { MAX_WORKBOOK_CELLS, MAX_WORKBOOK_SHEETS } from '../spreadsheet-safety';
 import { cancellation_checkpoint } from '../work-slices';
 import { capped_column_details, list_text } from './column-details';
@@ -16,8 +20,6 @@ import type {
     WorkbookMeta,
 } from './interface';
 import { temporal_text, type TemporalColumn } from './parquet-temporal';
-import { decompress_r_data } from './r-decompress';
-import { is_na, is_too_much_text, na_tag, NA_INTEGER, r_number_text, read_r_data, type RNumbers, type RValue } from './r-unserialize';
 
 const MAX_R_ROWS = 2_000_000;
 const MAX_R_COLUMNS = 10_000;
@@ -63,66 +65,25 @@ function text_attribute(value: RValue, name: string): readonly (string | null)[]
 function texts_of(value: RValue | undefined): readonly (string | null)[] {
     if (value?.type === 'character') return value.values;
     // More than any table has rows or columns names nothing that is shown.
-    if (value?.type !== 'number_text' || vector_length(value) > MAX_R_ROWS) return [];
-    return Array.from({ length: vector_length(value) }, (_, index) => number_text_at(value, index));
-}
-
-/** One string of a vector R left as numbers to be written out; null for `NA`. */
-function number_text_at({ numbers, scipen, decimal_mark }: Extract<RValue, { type: 'number_text' }>, index: number): string | null {
-    const number = number_at(numbers, index);
-    if (numbers.type === 'integer' || (numbers.type === 'sequence' && numbers.of === 'integer')) {
-        return number === NA_INTEGER ? null : String(number);
-    }
-    if (numbers.type === 'double' && is_na(numbers.values, index)) return null;
-    const text = r_number_text(number, scipen);
-    return decimal_mark === '.' ? text : text.replace('.', decimal_mark);
-}
-
-function classes_of(value: RValue): readonly (string | null)[] {
-    return text_attribute(value, 'class');
+    if (value?.type !== 'numberText' || vectorLength(value) > MAX_R_ROWS) return [];
+    return Array.from({ length: vectorLength(value) }, (_, index) => textAt(value, index));
 }
 
 function dimensions_of(value: RValue): readonly number[] {
     const dim = value.attributes?.get('dim');
     // R stores consecutive ones, as in 2:3, as a sequence.
-    if (dim?.type === 'sequence') return Array.from({ length: Math.min(dim.length, 3) }, (_, index) => number_at(dim, index));
+    if (dim?.type === 'sequence') return Array.from({ length: Math.min(dim.length, 3) }, (_, index) => numberAt(dim, index));
     return dim?.type === 'integer' || dim?.type === 'double' ? [...dim.values] : [];
 }
 
-type RList = Extract<RValue, { type: 'list' }>;
-
 function is_data_frame(value: RValue): boolean {
-    return value.type === 'list' && classes_of(value).includes('data.frame');
-}
-
-type RVector = Extract<RValue, { type: 'logical' | 'integer' | 'double' | 'complex' | 'character' | 'raw' | 'sequence' | 'number_text' }>;
-
-function is_vector(value: RValue): value is RVector {
-    switch (value.type) {
-        case 'logical':
-        case 'integer':
-        case 'double':
-        case 'complex':
-        case 'character':
-        case 'raw':
-        case 'sequence':
-        case 'number_text':
-            return true;
-        default:
-            return false;
-    }
-}
-
-function vector_length(value: RVector): number {
-    if (value.type === 'sequence') return value.length;
-    if (value.type === 'number_text') return vector_length(value.numbers);
-    return value.type === 'complex' ? value.values.length / 2 : value.values.length;
+    return value.type === 'list' && classesOf(value).includes('data.frame');
 }
 
 function is_matrix(value: RValue): value is RVector {
-    if (!is_vector(value)) return false;
+    if (!isVector(value)) return false;
     const dimensions = dimensions_of(value);
-    return dimensions.length === 2 && dimensions.every((size) => size >= 0) && dimensions[0] * dimensions[1] === vector_length(value);
+    return dimensions.length === 2 && dimensions.every((size) => size >= 0) && dimensions[0] * dimensions[1] === vectorLength(value);
 }
 
 const VECTOR_NAMES = {
@@ -133,36 +94,32 @@ const VECTOR_NAMES = {
 function described(value: RValue): string {
     if (is_data_frame(value)) return 'a data frame';
     if (value.type === 'other') {
-        const [name] = classes_of(value);
-        return name ? `an object of class ${name}` : value.what;
+        const [name] = classesOf(value);
+        return name ? `an object of class ${name}` : value.description;
     }
-    if (is_vector(value)) {
+    if (isVector(value)) {
         const dimensions = dimensions_of(value).length;
         if (dimensions === 2) return 'a matrix';
         if (dimensions > 2) return 'an array';
-        const [name] = classes_of(value);
+        const [name] = classesOf(value);
         if (name) return `a vector of class ${name}`;
-        const kind = value.type === 'sequence' ? value.of : value.type === 'number_text' ? 'character' : value.type;
+        const kind = value.type === 'sequence' ? value.of : value.type === 'numberText' ? 'character' : value.type;
         return `${kind === 'integer' ? 'an' : 'a'} ${VECTOR_NAMES[kind]} vector`;
     }
-    const [name] = classes_of(value);
+    const [name] = classesOf(value);
     if (name) return `an object of class ${name}`;
     return value.type === 'null' ? 'NULL' : value.type === 'symbol' ? 'a symbol' : 'a list';
 }
 
 // ----------------------------------------------------------------- columns
 
-function number_at(vector: RNumbers, row: number): number {
-    return vector.type === 'sequence' ? vector.start + row * vector.step : vector.values[row];
-}
-
 /** The number at `row`, or the cell for a missing one. */
 function number_or_missing(vector: RNumbers, row: number): number | RawCell {
-    const value = number_at(vector, row);
+    const value = numberAt(vector, row);
     if (vector.type === 'integer') return value === NA_INTEGER ? NA_VALUE : value;
     if (!Number.isNaN(value) || vector.type !== 'double') return value;
-    if (!is_na(vector.values, row)) return NAN_VALUE;
-    const tag = na_tag(vector.values, row);
+    if (!isNA(vector.values, row)) return NAN_VALUE;
+    const tag = naTag(vector.values, row);
     // As in a .dta file, which haven reads `.a` from.
     return tag === undefined
         ? NA_VALUE
@@ -170,7 +127,7 @@ function number_or_missing(vector: RNumbers, row: number): number | RawCell {
 }
 
 function number_text(value: number): string {
-    return Number.isFinite(value) ? String(value) : r_number_text(value);
+    return Number.isFinite(value) ? String(value) : numberText(value);
 }
 
 function number_raw(vector: RNumbers): (row: number) => RawCell {
@@ -225,10 +182,10 @@ function clock_text(value: number, unit: 's' | 'ms' | 'us', raw: string): string
 /** `labels`, as haven attaches them: values named by what they mean. */
 function value_labels(value: RVector): ReadonlyMap<string, string> | undefined {
     const attribute = value.attributes?.get('labels');
-    if (attribute === undefined || !is_vector(attribute)) return undefined;
+    if (attribute === undefined || !isVector(attribute)) return undefined;
     const raw = attribute.type === 'character'
         ? (row: number) => attribute.values[row]
-        : attribute.type === 'number_text' ? (row: number) => number_text_at(attribute, row)
+        : attribute.type === 'numberText' ? (row: number) => textAt(attribute, row)
         : attribute.type === 'integer' || attribute.type === 'double' || attribute.type === 'sequence'
             ? (row: number) => number_raw(attribute)(row).raw
             : undefined;
@@ -259,7 +216,7 @@ function text_parts(values: readonly (string | null)[]): UnlabelledParts {
 }
 
 function number_parts(vector: RNumbers, value: RVector): UnlabelledParts {
-    const classes = classes_of(value);
+    const classes = classesOf(value);
     const base = { cell_bytes: NUMBER_BYTES, raw: number_raw(vector) };
     const formatted = (type: string, format: (number: number, raw: string) => string): UnlabelledParts => ({
         ...base,
@@ -273,7 +230,7 @@ function number_parts(vector: RNumbers, value: RVector): UnlabelledParts {
     if (classes.includes('factor') && vector.type !== 'double') {
         const levels = value.attributes?.get('levels');
         // Levels left as numbers are written one by one: a factor may use few of a great many.
-        const level_count = levels?.type === 'character' || levels?.type === 'number_text' ? vector_length(levels) : 0;
+        const level_count = levels?.type === 'character' || levels?.type === 'numberText' ? vectorLength(levels) : 0;
         const longest = levels?.type === 'character'
             ? levels.values.reduce((most, level) => Math.max(most, level?.length ?? 0), 0) : NUMBER_BYTES;
         const count = `${level_count.toLocaleString('en-US')} ${level_count === 1 ? 'level' : 'levels'}`;
@@ -281,10 +238,10 @@ function number_parts(vector: RNumbers, value: RVector): UnlabelledParts {
             type: `${classes.includes('ordered') ? 'ordered factor' : 'factor'}, ${count}`,
             cell_bytes: NUMBER_BYTES + 2 * longest,
             raw: (row) => {
-                const index = number_at(vector, row) - 1;
+                const index = numberAt(vector, row) - 1;
                 if (!(index >= 0 && index < level_count)) return NA_TEXT;
                 const level = levels?.type === 'character' ? levels.values[index]
-                    : levels?.type === 'number_text' ? number_text_at(levels, index) : null;
+                    : levels?.type === 'numberText' ? textAt(levels, index) : null;
                 return level === null ? NA_LEVEL : { raw: level, rawType: 'string' };
             },
         };
@@ -351,7 +308,7 @@ function unlabelled_parts(value: RVector): UnlabelledParts {
                 raw: (row) => {
                     const real = value.values[2 * row];
                     const imaginary = value.values[2 * row + 1];
-                    if (is_na(value.values, 2 * row) || is_na(value.values, 2 * row + 1)) return NA_VALUE;
+                    if (isNA(value.values, 2 * row) || isNA(value.values, 2 * row + 1)) return NA_VALUE;
                     const sign = imaginary < 0 ? '' : '+';
                     return { raw: `${number_text(real)}${sign}${number_text(imaginary)}i`, rawType: 'string' };
                 },
@@ -362,12 +319,12 @@ function unlabelled_parts(value: RVector): UnlabelledParts {
                 cell_bytes: NUMBER_BYTES,
                 raw: (row) => ({ raw: value.values[row].toString(16).padStart(2, '0'), rawType: 'string' }),
             };
-        case 'number_text':
+        case 'numberText':
             return {
                 type: 'character',
                 cell_bytes: 4 * NUMBER_BYTES,
                 raw: (row) => {
-                    const text = number_text_at(value, row);
+                    const text = textAt(value, row);
                     return text === null ? NA_TEXT : { raw: text, rawType: 'string' };
                 },
             };
@@ -432,7 +389,7 @@ class TableReader {
             this.tables.push(this.data_frame(this.unused(name), value));
         } else if (is_matrix(value)) {
             this.tables.push(this.matrix(this.unused(name), value));
-        } else if (value.type === 'list' && !in_list && classes_of(value).length === 0 && dimensions_of(value).length === 0
+        } else if (value.type === 'list' && !in_list && classesOf(value).length === 0 && dimensions_of(value).length === 0
             && value.values.some((item) => is_data_frame(item) || is_matrix(item))) {
             if (value.values.length < value.length) this.read_of_list = value.values.length;
             const names = text_attribute(value, 'names');
@@ -468,7 +425,7 @@ class TableReader {
         const left_out: string[] = [];
         frame.values.forEach((value, index) => {
             const column_name = names[index] ?? '';
-            if (is_vector(value) && vector_length(value) === rows && !lacks_text(value)) {
+            if (isVector(value) && vectorLength(value) === rows && !lacks_text(value)) {
                 columns.push(column_of(column_name, value, vector_parts(value)));
             } else {
                 left_out.push(`"${column_name}" (${lacks_text(value) ? 'more text than can be shown' : described(value)})`);
@@ -483,8 +440,8 @@ class TableReader {
     }
 
     private first_length(frame: RList): number {
-        const first = frame.values.find(is_vector);
-        return first === undefined ? 0 : vector_length(first);
+        const first = frame.values.find(isVector);
+        return first === undefined ? 0 : vectorLength(first);
     }
 
     private matrix(name: string, matrix: RVector): RTable {
@@ -496,7 +453,7 @@ class TableReader {
         const own_names = texts_of(column_names);
         const parts = vector_parts(matrix);
         const columns: RColumn[] = [];
-        if (row_names !== undefined && is_named(row_names) && vector_length(row_names) === rows) {
+        if (row_names !== undefined && is_named(row_names) && vectorLength(row_names) === rows) {
             columns.push(column_of(ROW_NAMES, row_names, { ...vector_parts(row_names), type: 'row names' }));
         }
         for (let column = 0; column < count; column++) {
@@ -510,7 +467,7 @@ class TableReader {
 function is_named(names: RValue): names is RVector {
     switch (names.type) {
         case 'character':
-        case 'number_text':
+        case 'numberText':
             return true;
         case 'sequence':
             return names.start !== 1 || names.step !== 1;
@@ -520,6 +477,11 @@ function is_named(names: RValue): names is RVector {
         default:
             return false;
     }
+}
+
+/** Whether a value stands for strings that were not kept, so that what it says is unknown. */
+function is_too_much_text(value: RValue | undefined): boolean {
+    return value?.type === 'other' && value.kind === 'dropped';
 }
 
 /** Whether the levels or value labels of a column were not kept, without which it would show wrong. */
@@ -536,11 +498,11 @@ function too_much_text(): Error {
 
 /** Rows that `row.names` counts: R writes the row numbers 1 to n as `c(NA, -n)`. */
 function row_names_length(names: RValue): number {
-    if (!is_vector(names)) return 0;
+    if (!isVector(names)) return 0;
     if (names.type === 'integer' && names.values.length === 2 && names.values[0] === NA_INTEGER) {
         return Math.abs(names.values[1]);
     }
-    return vector_length(names);
+    return vectorLength(names);
 }
 
 // ------------------------------------------------------------------ source
@@ -573,13 +535,9 @@ export class RDataSource implements DataSource {
 
     static async create(file: Uint8Array): Promise<RDataSource> {
         try {
-            const { named, value, unknown_encoding } = await read_r_data(await decompress_r_data(file));
+            const { objects, unknownEncoding } = await readRDataAsync(file, { keep: 'tables', pause: () => cancellation_checkpoint(() => false) });
             const reader = new TableReader();
-            if (value.type === 'pairlist' && named) {
-                for (const [index, object] of value.values.entries()) await reader.add(value.tags[index] ?? '', object);
-            } else if (!named) {
-                await reader.add('', value);
-            }
+            for (const { name, value } of objects) await reader.add(name, value);
             const { tables, warnings, left_out } = reader;
             if (tables.length === 0) {
                 throw new Error(left_out.length === 0
@@ -596,8 +554,8 @@ export class RDataSource implements DataSource {
             } else if (reader.read_of_list !== undefined) {
                 warnings.unshift(`Only the first ${reader.read_of_list.toLocaleString('en-US')} items of the list were read. Tables after them are not shown.`);
             }
-            if (unknown_encoding !== undefined) {
-                warnings.push(`Some text may be wrong: the file says it is in ${unknown_encoding}, which Table Viewer cannot read.`);
+            if (unknownEncoding !== undefined) {
+                warnings.push(`Some text may be wrong: the file says it is in ${unknownEncoding}, which Table Viewer cannot read.`);
             }
             return new RDataSource(tables, tables.length === 1 && tables[0].name === '', warnings);
         } catch (error) {
