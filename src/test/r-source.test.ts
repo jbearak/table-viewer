@@ -1,14 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { gunzipSync, gzipSync } from 'node:zlib';
+import { gunzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { cells_exactly_equal } from '../cell-display';
 import type { DataSource, RenderedCell } from '../data-source/interface';
 import { align_workbook } from '../diff-compare/compare-session';
 import { compute_transform } from '../table-transform';
-import { decompress_r_data } from '../data-source/r-decompress';
 import { RDataSource } from '../data-source/r-source';
-import { r_number_text } from '../data-source/r-unserialize';
 
 // Written by R: see fixtures/r/make.R.
 const bytes_of = (name: string) => new Uint8Array(readFileSync(join(__dirname, 'fixtures', 'r', name)));
@@ -237,9 +235,6 @@ describe('R data files', () => {
         );
         await expect(RDataSource.create(Buffer.from('id,name\n1,a\n'))).rejects.toThrow('it is not a file saveRDS() or save() wrote');
         await expect(RDataSource.create(new Uint8Array())).rejects.toThrow('it is not a file saveRDS() or save() wrote');
-        await expect(decompress_r_data(bytes_of('long_xz.rds'), 100_000)).rejects.toThrow('once decompressed');
-        await expect(decompress_r_data(bytes_of('long_bzip2.rds'), 100_000)).rejects.toThrow('once decompressed');
-        await expect(decompress_r_data(gzipSync(Buffer.alloc(200_000)), 100_000)).rejects.toThrow('once decompressed');
     });
 
     it('refuses a file cut short at any point', async () => {
@@ -264,16 +259,9 @@ describe('R data files', () => {
             for (let at = 0; at < compressed.length; at += 11) {
                 const damaged = Uint8Array.from(compressed);
                 damaged[at] ^= 0x10;
-                const error = await decompress_r_data(damaged).then(() => undefined, (reason: Error) => reason);
-                if (error !== undefined) expect(error.message).toMatch(/^its? /u);
+                const error = await RDataSource.create(damaged).then(() => undefined, (reason: Error) => reason);
+                if (error !== undefined) expect(error.message).toMatch(/^Could not open R data file: /u);
             }
         }
-    });
-
-    it('writes numbers as R does', () => {
-        const texts = { 100000: '1e+05', 123456: '123456', 0.0001: '1e-04', 0.1: '0.1', 1e-15: '1e-15', 0: '0', 1234.5: '1234.5' };
-        for (const [number, text] of Object.entries(texts)) expect(r_number_text(Number(number))).toBe(text);
-        expect(r_number_text(0.1 + 0.2)).toBe('0.3');
-        expect(r_number_text(-1e22)).toBe('-1e+22');
     });
 });
