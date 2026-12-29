@@ -294,7 +294,7 @@
     "minimatch": "11.0.13",
     "semver@~7.7.3": "7.8.6",
     "serialize-javascript": "7.1.4",
-    "tar": "8.1.0"
+    "tar": "8.1.12"
   },
   "devDependencies": {
     "@playwright/test": "^1.61.1",
